@@ -1,29 +1,23 @@
 # 小剧组 · Little Crew
 
 > **类型**：主文档 · 项目入口
-> **时效**：2026-11-16 · 0.8.6
+> **时效**：2026-11-18 · 0.8.6
 > **权威**：✅ 权威（入口/命令）；状态以 `docs/16` 为准
 > **一句话**：快速上手、测试命令、环境要求；平台做"剧组职位 + 统一 IR + 可数验收"。
 
 **当前版本 `0.8.6`**（正式发布）· Apache-2.0 · Python 3.12+
 
-> 基于多智能体协作的 **AIGC 漫剧生成平台**
->
-> 以 ComfyUI 节点化架构与 API 为执行底座，自研统一中间表示（Unified IR），
-> 用**剧组职位组织智能体**、用**可数验收**代替自我签收的可视化编排与服务平台。
+> 基于多智能体协作的 **AIGC 漫剧生成平台**：以 ComfyUI 节点化架构与 API 为执行底座，
+> 自研统一中间表示（Unified IR），用**剧组职位组织智能体**、用**可数验收**代替自我签收。
 
-> **当前状态**：核心 10 层已实现，**已具备端到端出片能力与对外接口** ——
-> 跑通过一集 20 镜、120 秒的可播放成片，并有缓存提速（1889×）、
-> 断点续跑、白模空间控制、验收门禁（拦截率 100% / 误杀率 0%）的实测数据；
-> CLI 与 HTTP 接口均可用。
-> **已删除**：自研 Transformer 三模块（C2，2026-11-13 整条删除、代码 0 行）。
-> **边界**：角色身份度量（IPAdapter/ArcFace）未接入；真运动视频（H3 ~315s/镜）默认关。
-> 详见策划书 **§5.10「未完成清单」** 与 [`docs/12-答辩一页纸.md`](docs/12-答辩一页纸.md)。
-> 详见 [`CHANGELOG.md`](CHANGELOG.md) 的「已知限制」。
+> **当前状态（2026-11-18 · 0.8.6 已发布）**：**20 个职业**（全部插件声明 20/20：19 核心 + 总导演；白模/总导演按需、默认不跑）；
+> 全量 **3409/3409 + 架构守卫 PASS**；60s 短片实测 **33 镜 / 202.5s / 8.5MB**，全云端一集 **≈¥1.65**。
+> **边界**：角色身份度量（IPAdapter/ArcFace）未接入；真运动视频默认关。
+> 详见 [`docs/16`](docs/16-当前状态与目标.md)、[`docs/12`](docs/12-答辩一页纸.md) 与 [`CHANGELOG.md`](CHANGELOG.md)「已知限制」。
 
 ---
 
-> **密钥只在仓库外**：`D:\AI\ds.8\api key\little-crew.env`（或 `LC_SECRETS_FILE`）；`config/.env` 只放非密钥配置。详见 `docs/21`。
+> **密钥只在仓库外**：`D:\AI\ds.8\api key\little-crew.env`（或 `LC_SECRETS_FILE`）；`config/.env` 只放非密钥配置。详见 [`docs/21-部署与外部服务.md`](docs/21-部署与外部服务.md)。
 
 ## 这个项目要解决什么
 
@@ -52,18 +46,12 @@ cd "<项目根>"
 python tests\run_all.py
 ```
 
-预期输出（2026-11-18：**3409/3409 通过** + 架构守卫 PASS；下面逐套件数字只是样例，以实跑为准）：
+预期输出（以实跑为准：2026-11-18 为 **3409/3409 + 架构守卫 PASS**，实跑 299.92s）：
 
 ```
- [v] IR 规范化与哈希                36 项
- [v] 编译器与能力矩阵                145 项
- [v] 真实环境回归                   19 项
- [v] 模型授权门禁                   33 项
- [v] 三层调用协议                   27 项
- [v] 三级内容缓存                   42 项
- ...（共 22 个功能套件，另有架构守卫）
- [v] 架构依赖守卫                      —
-结果：全部通过 —— 功能用例 1153/1153，外加架构守卫 PASS
+ [v] …（全部功能套件；逐套件项数以 tests/run_all.py 为准）
+ [v] 架构依赖守卫
+结果：全部通过 —— 功能用例 3409/3409，外加架构守卫 PASS
 ```
 
 **核心层运行期零第三方依赖**，只需 Python 3.12+。
@@ -92,18 +80,18 @@ Windows 上用 `make.ps1`（与 `Makefile` 一一对应）：
 容器里只跑**平台本体**（不含 ComfyUI/TTS/权重），外部服务用环境变量指过去：
 
 ```bash
-docker build -t little-crew:dev .
+docker build -t little-crew:0.8.6 .      # 实测镜像 269MB
 docker run --rm -p 8787:8787 \
   -e COMFYUI_ENDPOINT=http://host.docker.internal:8188 \
   -e BREEZE_TTS_ENDPOINT=http://host.docker.internal:8110 \
-  -v "$PWD/outputs:/app/outputs" little-crew:dev
+  -v "$PWD/outputs:/app/outputs" little-crew:0.8.6
 ```
 
-API 可选鉴权：设 `LITTLE_CREW_API_TOKEN` 后必须带 `Authorization: Bearer <token>`
+API 鉴权：**默认不鉴权**；设 `LITTLE_CREW_API_TOKEN` 后必须带 `Authorization: Bearer <token>`
 （`/healthz` 免鉴权）。任务表落盘在 `outputs/.api-runs/runs.json`，重启不丢 runId。
 
-覆盖「编译 → 提交 → WS 进度 → 回收 → 产物校验 → 对账」六段链路（18 项）。
-**无 ComfyUI 时自动跳过**，不会在他人机器上造成假失败。
+覆盖「编译 → 提交 → WS 进度 → 回收 → 产物校验 → 对账」六段链路。**无 ComfyUI 时自动跳过**，
+不会在他人机器上造成假失败。
 
 ---
 
@@ -125,18 +113,14 @@ API 可选鉴权：设 `LITTLE_CREW_API_TOKEN` 后必须带 `Authorization: Bear
 
 ```
 Little_Crew/
-├── src/little_crew/          【源码】唯一的代码位置，按层组织
-│   ├── version.py           [0] 叶子  版本单一来源
-│   ├── config.py            [0] 叶子  运行期配置读取
-│   ├── ir/  governance/     [0] 叶子  统一 IR、模型授权门禁
-│   ├── capability/          [1]      ComfyUI 能力矩阵与漂移检测
-│   ├── models/              [2]      模型规格、路由、双通道
-│   ├── compiler/            [3]      IR → 执行图编译器
-│   ├── agent/               [3]      名册、三层协议、编排、定妆表
-│   ├── review/              [4]      断言算子、三态门禁、返工、L2/L3
-│   ├── runtime/             [4]      通道、缓存、检查点、一集流水线
-│   ├── api/                 [5]      HTTP 接口（长任务异步 + SSE）
-│   └── cli/                 [5]      命令行入口
+├── src/little_crew/          【源码】唯一代码位置，按层组织（详见 ARCHITECTURE.md §2）
+│   ├── version.py/config.py        [0] 版本单一来源 / 运行期配置
+│   ├── ir/  governance/            [0]/[1] 统一 IR、模型授权门禁
+│   ├── capability/  models/        [2] ComfyUI 能力矩阵 / 模型规格与通道
+│   ├── compiler/  agent/           [3] IR → 执行图 / 名册与三层协议
+│   ├── review/  runtime/           [4] 断言算子与门禁 / 通道·缓存·一集流水线
+│   ├── api/  cli/                  [5] HTTP 接口 / 命令行
+│   └── plugin/  plugins/           插件机制 / 插件实现（19 核心职位 + 总导演）
 ├── tests/                   【测试脚手架】runner + 架构守卫
 ├── config/                  【配置】project.toml · .env · env/ 快照
 ├── docs/                    【文档】设计 · 调研 · 规范
@@ -154,53 +138,28 @@ Little_Crew/
 ## 快速上手
 
 ```powershell
-# 1. 探测环境（两个通道是否可用、关键节点是否在位）
-python -m little_crew.cli probe
-
-# 2. 跑单镜（最小可复现单元）
-python -m little_crew.cli shot "一位穿米色风衣的少女走在白天的山间小路上"
-
-# 3. 跑一集（不带 --script 时用内置样例剧本，可直接成功）
-python -m little_crew.cli episode --limit 2
-
-# 4. 起 HTTP 服务（默认绑 127.0.0.1 —— 本服务无鉴权，勿轻易改）
-python -m little_crew.api
+python -m little_crew.cli probe        # 1. 探测环境（两个通道是否可用、关键节点是否在位）
+python -m little_crew.cli shot "一位穿米色风衣的少女走在白天的山间小路上"  # 2. 跑单镜
+python -m little_crew.cli episode --limit 2   # 3. 跑一集（无 --script 时用内置样例剧本）
+python -m little_crew.api                     # 4. 起 HTTP 服务（默认 127.0.0.1、默认不鉴权，勿轻易改）
 ```
 
-**退出码是分类的**：`0` 成功 / `1` 业务失败 / `2` **环境不可用** / `3` 用法错误。
-`1` 与 `2` 的区别让 CI 能分流"该修代码"与"该去装东西"。
-
-所有命令支持 `--json`，输出可直接被 `jq` 消费。
+**退出码是分类的**：`0` 成功 / `1` 业务失败 / `2` **环境不可用** / `3` 用法错误 ——
+`1` 与 `2` 的区别让 CI 能分流"该修代码"与"该去装东西"。所有命令支持 `--json`。
 
 ---
 
 ## 实现状态
 
-```
-[0] ir            ✅   36 测试   IR 规范与规范化哈希
-[0] config        ✅     —       运行期配置读取（层 0，零内部依赖）
-[1] governance    ✅   33 测试   模型授权门禁
-[2] models        ✅   43 测试   模型规格、路由、双通道
-[2] capability    ✅ 真实环境    ComfyUI 能力矩阵与漂移检测（970 节点）
-[3] compiler      ✅  145 测试   IR → 执行图编译器（含 Z-Image 分离加载）
-[3] agent         ✅  287 测试   名册+协议+编排+定妆表+镜头→IR 桥接
-[4] runtime       ✅  387 测试   通道+缓存+检查点+一集流水线+视频合成
-[4] review        ✅  105 测试   断言算子+三态门禁+返工闭环+L2 一致性描述子
-[5] api           ✅   35 测试   8 个端点（长任务异步 + SSE），标准库零依赖
-[5] cli           ✅   35 测试   4 个子命令，退出码分类
-```
-
-**1153 项功能测试（22 个套件）+ 架构守卫（依赖方向 + 存储规范）全通过。**
+**11 个分层包全部 ✅ 已实现**：`version.py` + `ir` / `governance` / `models` / `capability` /
+`compiler` / `agent` / `review` / `runtime` / `api` / `cli`；另有包根模块 `config.py` / `net.py`
+与 `plugin` / `plugins` 包根豁免。**全量 3409/3409 + 架构守卫（依赖方向 + 存储规范）PASS**；
+逐包项数以 `tests/run_all.py` 为准，本文不再抄写。
 
 ### ⚠️ 一处要如实说明的能力边界
 
-`review` 层的 **L2 一致性描述子**能抓配色/光照/构图漂移（受控退化实验
-**归因 12/12 正确**），但**测的不是身份**：同一角色在不同构图下的分数
-（0.66）与不同场景的分数**区间重叠**，没有阈值能把两者分开。
-
-所以它只做 **`audit`**（如实记录、不阻断）。
-
-**把能力缺失伪装成"发现了缺陷"，比不做度量更糟** —— 详见策划书 §5.9.3。
+`review` 的 **L2 一致性描述子**能抓配色/光照/构图漂移，但**测的不是身份**，只做 `audit`
+（如实记录、不阻断）。完整负结果与边界见 [`docs/12`](docs/12-答辩一页纸.md) §四。
 
 ---
 
@@ -212,7 +171,7 @@ python -m little_crew.api
 | **内存** | **15.8 GB** | ⚠️ **真正瓶颈**：无法训练角色 LoRA → **一致性必须参考图优先** |
 | H3 视频时长 | **上限 10 秒**（12s 必 OOM，降分辨率无效） | 单镜时长上限 10s，>10s 自动拆段 |
 | 单集 GPU 时间 | **4~7.5 小时**（60 镜） | 缓存/检查点/两阶段草稿是**生死线**，不是优化项 |
-| 单集现金成本 | **≈ ¥5** | 瓶颈是时间不是钱 |
+| 单集现金成本 | **≈ ¥1.65**（33 镜全云端，¥0.05/张） | 瓶颈是时间不是钱 |
 
 详见 [`docs/02-模型调研与适配方案.md`](docs/02-模型调研与适配方案.md) 第 1 章与第 3 章。
 

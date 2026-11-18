@@ -44,8 +44,8 @@ def main() -> int:
     check("A3 ★★★ docs/README 索引引用两张图",
           "13-职位流程与出图链路.png" in readme
           and "14-完整形态链路.png" in readme, "")
-    check("A4 ★★★ 图注是当前口径（19 职位 / 三道闸）",
-          "19 职位" in readme and "三道闸" in readme, "")
+    check("A4 ★★★ 图注是当前口径（20 职业 / 三道闸）",
+          "20 职业" in readme and "三道闸" in readme, "")
 
     print(); print("B. 演示素材")
     need = ["README.md", "01-报告页总览.jpg", "02-流水线图.jpg",

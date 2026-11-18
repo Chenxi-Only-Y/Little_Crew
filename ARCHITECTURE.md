@@ -1,11 +1,11 @@
 # 项目架构总纲
 
 > **类型**：主文档 · 架构
-> **时效**：2026-11-14 · beta.31
+> **时效**：2026-11-18 · 0.8.6
 > **权威**：✅ 权威（分层与依赖方向）
-> **一句话**：11 个包的分层、依赖方向与新增模块登记；依赖方向由 `tests/test_architecture.py` 机器强制。
+> **一句话**：11 个分层包（守卫 12 层）的分层、依赖方向与新增模块登记；依赖方向由 `tests/test_architecture.py` 机器强制。
 
-> **本文回答一个问题**：这个项目由哪些部分组成、各自职责边界在哪、彼此怎么通信、按什么顺序实现。
+> **本文回答一个问题**：这个项目由哪些部分组成、各自职责边界在哪、彼此怎么通信。
 >
 > 配套文档：《[设计文档](docs/01-平台设计文档.md)》（做什么、为什么）·《[模型调研与适配](docs/02-模型调研与适配方案.md)》（接什么模型）
 
@@ -19,7 +19,7 @@
      三层智能体协议（L1 决策 / L2 协作 / L3 执行）
 ```
 
-**分层铁律**：`ir` 与 `governance` 是叶子层，不得依赖任何兄弟包；
+**分层铁律**：`ir` 是叶子层（零内部依赖，不得依赖任何兄弟包）；
 其余各层只能依赖序号比它小的层。**该约束由 `tests/test_architecture.py` 机器强制。**
 
 ---
@@ -30,24 +30,24 @@
 
 | 轴 | 含义 | 落在哪 | 数量 |
 |---|---|---|---|
-| **轴 A：代码分层** | 源码包的组织与依赖方向 | `src/little_crew/*` 各子包 | 9 层 |
+| **轴 A：代码分层** | 源码包的组织与依赖方向 | `src/little_crew/*` 各子包 | **11 个分层包** + 包根豁免（`plugin/`、`plugins/`）；守卫 `LAYER_ORDER` 共 **12 层**（`version`/`config` 为 0 层） |
 | **轴 B：运行时分层** | 智能体调用链的层级 | `agent` 包内的 `Layer` 枚举 | 3 层（L1/L2/L3） |
 
 **轴 A 是"代码住在哪"，轴 B 是"运行时谁调用谁"。**
 
 一个例子说清二者关系：
 
-- `little_crew.compiler`（轴 A 的第 2 层）**不是**智能体，它是**纯函数库**——给定 IR 与环境快照，返回执行图。
+- `little_crew.compiler`（轴 A 的 [3] 层）**不是**智能体，它是**纯函数库**——给定 IR 与环境快照，返回执行图。
 - 运行时，`image_gen` Agent（轴 B 的 L2）在一次推理循环里调用 `comfy.submit` 工具（轴 B 的 L3）；
-  那个 L3 工具**内部**会去调 `little_crew.compiler.compile()`（轴 A 的第 2 层）。
+  那个 L3 工具**内部**会去调 `little_crew.compiler.compile()`（轴 A 的 [3] 层）。
 
 ```
 轴 B（运行时调用树）              轴 A（代码依赖）
   L1 master_director
-    └─ L2 image_gen ──────────► 用 little_crew.agent.protocol（第 2 层）
-         └─ L3 comfy.submit ──► 用 little_crew.compiler（第 2 层）
-                                 └─► 用 little_crew.capability（第 1 层）
-                                      └─► 用 little_crew.ir（第 0 层）
+    └─ L2 image_gen ──────────► 用 little_crew.agent.protocol（[3] 层）
+         └─ L3 comfy.submit ──► 用 little_crew.compiler（[3] 层）
+                                 └─► 用 little_crew.capability（[2] 层）
+                                      └─► 用 little_crew.ir（[0] 层）
 ```
 
 > **为什么必须分清**：轴 B 的 R1–R4 规则（L3 不得回调上层）保证 **L3 永远确定性**；
@@ -55,51 +55,37 @@
 
 ---
 
-## 2. 代码分层：11 个包
+## 2. 代码分层：11 个分层包（守卫 12 层）
 
 ```
 Little_Crew/
 ├── src/little_crew/
-│   ├── version.py              [0] 版本与标识的单一来源（包根豁免层序）
+│   ├── version.py              [0] 版本与标识的单一来源（登记为层，包根豁免层序）
+│   ├── config.py               [0] 运行期配置读取（同上）
+│   ├── net.py                      跨层 HTTP/TLS 策略（包根豁免，不登记为层）
 │   ├── ir/                     [0] 叶子：统一 IR 规范与规范化
-│   ├── governance/             [1] 叶子：模型授权门禁
+│   ├── governance/             [1] 模型授权门禁
 │   ├── models/                 [2] 模型规格与通道声明 ← 双通道抽象的落点
 │   ├── capability/             [2] ComfyUI 环境能力矩阵与漂移检测
 │   ├── compiler/               [3] IR -> 执行图/请求编译器 + 模型路由
-│   ├── agent/                  [3] 三层调用协议
-│   ├── runtime/                [4] 执行层（通道/队列/缓存/检查点/GPU 调度）
-│   │   ├── channels/               通道实现：comfy.py · http.py
-│   │   ├── cloud_render.py         **云端整集渲染**（图生图 + 锚点，用户显式选）
-│   │   ├── run_options.py          一集运行选项的**公共装配层**（demo/CLI/API 共用）
-│   │   ├── llm_crew.py             规则桩 → 真实 LLM 的绑定层（跨族/成对替换）
-│   │   ├── character_sheets*.py    角色四视图设定板（题面/生成/精检/检查）
-│   │   ├── post_production.py      后期统筹（`post.plan`，确定性规则）
-│   │   └── sudorelay_edits.py      图生图（保图微调）通道
-│   ├── review/                 [4] 验收层（断言算子/门禁/返工闭环）
-│   │   ├── operators/              确定性断言算子
-│   │   ├── qc_inspector.py         质检员（逐镜抽审 → 返工 → 复验）
-│   │   ├── sheet_qc.py             设定板 12 条质检（挑错器，非放行器）
-│   │   └── cover_designer.py       封面设计师（选帧 / 生成 / 叠标题）
+│   ├── agent/                  [3] 三层调用协议（+ 名册，从插件注册表构建）
+│   ├── review/                 [4] 验收层（断言算子/门禁/返工闭环/质检/封面）
+│   ├── runtime/                [4] 执行层（通道/队列/缓存/检查点/GPU 调度/一集流水线）
 │   ├── api/                    [5] 对外 HTTP 接口
 │   └── cli/                    [5] 命令行入口
 │
 │   （包根豁免层序、不是"层"）
 │   ├── plugin/                 插件机制：manifest 能力 + **职位声明** / 注册 / 卸载 / 默认插件
 │   └── plugins/                插件实现：core_crew（19 核心职位）· series_showrunner（总导演，第 20 职位）
-├── tests/
-│   ├── run_all.py              一键全量测试
-│   ├── test_architecture.py    架构守卫（机器强制依赖方向）
-│   ├── test_model_routing.py   跨层集成：模型路由与双通道
-│   └── bump_version.py         发版工具（版本号单一来源的保障）
-├── config/                     配置（见 STRUCTURE.md §2 的五分类）
-├── docs/                       设计 · 调研 · 规范文档
-├── research/                   调研归档（只读，不参与构建）
-├── ARCHITECTURE.md             本文
-├── STRUCTURE.md                文件放哪、配置怎么写
-├── CHANGELOG.md                本版做了什么、有何限制
-├── README.md                   项目入口
+├── tests/                      一键全量 + 架构守卫 + 跨层集成 + 发版工具
+├── config/ · docs/ · research/ · assets/ · outputs/ · logs/
+├── ARCHITECTURE.md · STRUCTURE.md · CHANGELOG.md · HANDOFF.md · README.md
 └── pyproject.toml              打包配置（Apache-2.0，运行期零第三方依赖）
 ```
+
+> **口径**：**11 个分层包** = `version.py` + `ir`/`governance`/`models`/`capability`/`compiler`/
+> `agent`/`review`/`runtime`/`api`/`cli`；`config.py`/`net.py` 是包根模块，`plugin/`、`plugins/`
+> 是包根豁免。架构守卫 `LAYER_ORDER` 共 **12 层**（`version`/`config` 为 0 层）。
 
 > **本文只管"代码怎么分层"，不管"文件放哪"。**
 > 目录职责、配置分类、新增文件的决策流程见 [`STRUCTURE.md`](STRUCTURE.md)。
@@ -113,16 +99,19 @@ Little_Crew/
 
 | # | 包 | 职责 | 明确**不做**什么 | 状态 |
 |---|---|---|---|---|
-| 0 | `ir` | IR 结构定义、六步规范化、内容哈希、种子派生、三级缓存键 | 不碰网络、不碰文件、不知道 ComfyUI 的存在 | ✅ 已实现 36 测试 |
-| 1 | `governance` | 模型授权事实登记与门禁判定（地区/营收/AUP/归属标注） | 不关心模型怎么跑、不管管线 | ✅ 已实现 33 测试 |
-| 2 | `models` | **模型规格与通道声明**：模型画像、能力/资源/成本/实测、任务档案 | 不含节点名（那是 `capability` 的事）、不做路由决策（那是 `compiler/router` 的事） | ✅ 已实现（含于 36 测试） |
-| 2 | `capability` | `/object_info` 解析、能力矩阵、环境哈希、三态漂移检测、**ComfyUI 接口契约知识** | 不生成图、不做模型选型决策 | ✅ 已实现（含于 94 测试） |
-| 3 | `compiler` | 编译规则表、拓扑排序、端口映射与类型强制、降级链、约束注册表、阈值联动、**模型路由** | 不发起执行、不写数据库 | ✅ 已实现 94 测试 |
-| 3 | `agent` | 三原语（Registry/Envelope/Blackboard）、R1–R4 层边界强制、有界推理循环 | 不含业务逻辑、不知道漫剧是什么 | ✅ 已实现 27 测试 |
-| 4 | `runtime` | **执行通道**（ComfyUI / HTTP）、任务队列与租约、三级缓存、渲染检查点、产物时效清单、GPU 调度 | 不做质量判定 | ⚠️ 通道已实现，其余待实现 |
-| 4 | `review` | 断言算子库、硬/软门禁、跨模型盲读编排、返工闭环、交付证据链 | 不生成内容 | ⬜ 待实现 |
-| 5 | `api` | HTTP 路由、鉴权、SSE/WebSocket 进度推送 | 不含业务逻辑（薄壳） | ⬜ 待实现 |
-| 5 | `cli` | 命令行：探测环境、编译 IR、跑单镜、跑一集 | 同上 | ⬜ 待实现 |
+| 0 | `ir` | IR 结构定义、六步规范化、内容哈希、种子派生、三级缓存键 | 不碰网络、不碰文件、不知道 ComfyUI 的存在 | ✅ 已实现 |
+| 1 | `governance` | 模型授权事实登记与门禁判定（地区/营收/AUP/归属标注） | 不关心模型怎么跑、不管管线 | ✅ 已实现 |
+| 2 | `models` | **模型规格与通道声明**：模型画像、能力/资源/成本/实测、任务档案 | 不含节点名（那是 `capability` 的事）、不做路由决策（那是 `compiler/router` 的事） | ✅ 已实现 |
+| 2 | `capability` | `/object_info` 解析、能力矩阵、环境哈希、三态漂移检测、**ComfyUI 接口契约知识** | 不生成图、不做模型选型决策 | ✅ 已实现 |
+| 3 | `compiler` | 编译规则表、拓扑排序、端口映射与类型强制、降级链、约束注册表、阈值联动、**模型路由** | 不发起执行、不写数据库 | ✅ 已实现 |
+| 3 | `agent` | 三原语（Registry/Envelope/Blackboard）、R1–R4 层边界强制、有界推理循环 | 不含业务逻辑、不知道漫剧是什么 | ✅ 已实现 |
+| 4 | `runtime` | **执行通道**（ComfyUI / HTTP）、任务队列与租约、三级缓存、渲染检查点、产物时效清单、GPU 调度、一集流水线 | 不做质量判定 | ✅ 已实现（3409/3409 套件覆盖） |
+| 4 | `review` | 断言算子库（13 个算子）、硬/软门禁、跨模型盲读编排、返工闭环、交付证据链 | 不生成内容 | ✅ 已实现（3409/3409 套件覆盖） |
+| 5 | `api` | HTTP 路由、可选 Bearer 鉴权、SSE 进度推送 | 不含业务逻辑（薄壳） | ✅ 已实现（3409/3409 套件覆盖） |
+| 5 | `cli` | 命令行：探测环境、编译 IR、跑单镜、跑一集 | 同上 | ✅ 已实现（3409/3409 套件覆盖） |
+
+> **状态口径**：11 个分层包**全部已实现**，测试覆盖以 `tests/run_all.py` 为准
+> （2026-11-18 全量 **3409/3409 + 架构守卫 PASS**）—— 逐层项数不再手抄。
 
 ### 2.1.1 模型双通道：本地与 API 是**同一抽象的两个 endpoint**
 
@@ -234,6 +223,69 @@ widget 端口（INT/FLOAT/STRING/COMBO）缺失 -> ComfyUI 用节点默认值 ->
 这是"不自我签收"原则在代码结构上的体现：产出与判定必须分属不同包，
 从物理上杜绝"同一个模块既生成又判定"。
 
+### 2.5 2026-11 新增模块（与入口对应）
+
+| 模块 | 层 | 作用 | 入口 |
+|---|---|---|---|
+| `runtime/character_sheets.py` + `character_sheet_prompt.py` | runtime | 四视图设定板（12 槽模板 + 5 画风 + 比例档） | `--char-sheets` |
+| `runtime/sudorelay_edits.py` | runtime | 图生图保图微调（只修细节、不改设计） | `--char-sheet-refine` |
+| `review/sheet_qc.py` | review | 设定板 12 条 VLM 质检（fail 可信、pass ≠ 合格） | `--char-sheet-qc` |
+| `review/cover_designer.py` | review | 封面设计师（拼图选帧 / 图生图生成 / ffmpeg 叠标题） | `--cover` |
+| `runtime/post_production.py` | runtime | 后期统筹：字幕/转场/BGM/音轨策略/响度 → `post.plan` | 成片阶段自动 |
+| `runtime/cloud_render.py` | runtime | 云端整集图生图（每镜锚点锁脸、并行、失败不阻断） | `--render-path cloud` |
+| `runtime/run_options.py` | runtime | 运行选项公共装配（demo / CLI / API 同一份） | 三个入口 |
+| `runtime/llm_crew.py` | runtime | 规则桩 ↔ 真实 LLM 的绑定（跨族纪律、成对替换） | `--llm` |
+| `runtime/boundary_retake.py` | runtime | 边界重拍：`hint_from_diffs` + `run_retake_loop`（重试≤2，仍红升级人工） | `--retake-red` |
+| `runtime/series_bible.py` | runtime | 系列台账：按集增量 + 跨进程合并锁（允许并行开场景视图） | 并行/多集 |
+| `tools/cost_report.py` | tools | 从 workdir 提调用数并按单价算现金 | 成本报告 |
+| `tools/compare_local_cloud.py` | tools | 同镜本地 vs 云端对照（不重跑云端） | B3 对照 |
+| `tools/measure_tokens.py` | tools | 代表性调用实测 token 与成本 | 成本测算 |
+
+> 依赖方向仍由 `tests/test_architecture.py` 机器强制：review(4) 不 import runtime(4+)；
+> 公共逻辑下沉到 `runtime/run_options.py` 与 `net.py`，避免三处各写一份（历史教训：漂移）。
+
+### 2.6 2026-11-18 新增：插件职位声明（全职业插件化 20/20）
+
+**问题**：19 个剧组职位原先硬编码在 `agent/roster.py` 的 `_specs()` 里。
+"新职业一律插件化"的纪律因此只在功能层成立，**职位层没有入口**。
+
+**改法（单一来源 + 注册表驱动）**：
+
+```
+PluginManifest.positions        职位声明（AgentSpec 列表）+ default_roster 标志
+        │
+        ▼
+PluginRegistry.positions() / default_roster() / position_owner()
+        │                               │
+        ▼                               ▼
+agent/roster.py                  runtime/pipeline_graph.py（无限画布）
+ · DEFAULT_ROSTER = 注册表中        · build_graph(roster=None) 默认读注册表
+   default_roster=True 的职位        · 节点带 plugin / inDefaultRoster
+ · positions() = 全量（含插件职位）     → 加载插件后画布自动多节点
+        │
+        ├── runtime/crew_profile.py（编制：MANDATORY 由 spec.mandatory 派生）
+        └── runtime/position_order.py（依赖图：仍由 produces/requires + EXPLICIT_AFTER 推）
+```
+
+| 模块 | 作用 |
+|---|---|
+| `plugin/__init__.py` | `PluginManifest.positions` + `default_roster`；注册表职位索引（跨插件重复 `agent_id` 拒绝）；`DEFAULT_PLUGIN_MODULES` + `ensure_default_plugins()`（幂等） |
+| `agent/crew_spec.py` | 类型单一来源：`Department/Stage/ExecutionKind/STAGE_ORDER/AgentSpec`（原样从 roster 迁出） |
+| `agent/roster.py` | 不再硬编码职位：导入期确保默认插件 → `DEFAULT_ROSTER`（19 快照）+ `positions()`（运行时全量） |
+| `plugins/core_crew.py` | 19 个核心职位（`default_roster=True`） |
+| `plugins/series_showrunner.py` | 第 20 个职位：总导演/Showrunner（插件专属、按需启用，**不进**默认 19 职位名册） |
+
+**20/20 口径**：全部 20 个职业都由插件 `positions` 声明（19 核心 + 1 总导演）。**插件化 ≠ 默认都跑**：白模预演为可选阶段、总导演系列层按需。
+默认单集名册仍 19 —— 插件专属职位加载后才进注册表/画布，不影响既有单集流水线。
+
+**边界与不变量**：
+- 核心（`agent/` 等）只 import `little_crew.plugin`（机制，包根豁免），**不 import 具体插件**；
+  默认插件的模块名只出现在机制层的 `DEFAULT_PLUGIN_MODULES` 一处（字符串，不做反向 import）；
+- `DEFAULT_ROSTER` 是**模块级快照**：插件卸载不会改变它，保证默认流水线稳定；
+- 插件清单校验：`provides` 与 `positions` 至少一个非空；职位条目必须有非空 `agent_id`；
+- 自检：`runtime/core_crew_check.py`（50 项）+ `plugin_check` / `crew_profile_check` /
+  `position_order_check` / `pipeline_graph_check` 扩展用例。
+
 ---
 
 ## 3. 依赖方向（机器强制）
@@ -255,7 +307,7 @@ widget 端口（INT/FLOAT/STRING/COMBO）缺失 -> ComfyUI 用节点默认值 ->
            capability ───┘
 ```
 
-**允许的依赖边**（已实现部分，由守卫实测输出）：
+**允许的依赖边**（示例；完整清单由 `tests/test_architecture.py` 运行时打印）：
 
 ```
 agent     -> ir
@@ -316,40 +368,18 @@ agent         ──►  LayerRuntime(registry, blackboard).invoke(cap, payload,
                    -> (CallResult, CallEnvelope)
 ```
 
-### 4.2 待实现的层间契约（接口先定，实现后补）
+### 4.2 尚未实现的层间契约
 
-```python
-# runtime 对外（供 api / cli 调用）
-class RunOrchestrator:
-    def submit_episode(self, episode_id: str, plan: EpisodePlan) -> RunHandle: ...
-    def watch(self, run_id: str) -> Iterator[ProgressEvent]: ...
-    def resume(self, run_id: str) -> RunHandle: ...        # 断点续跑
-    def freshness(self, episode_id: str) -> FreshnessReport: ...  # 产物时效清单
+原「待实现的层间契约」一节列出的 runtime / review 接口已在 0.8.* 落地，不再算"待实现"；
+实际类名与签名以代码为准（`runtime/episode.py` 的 `EpisodeRunner`、`runtime/cache.py` 的
+`ContentCache`、`runtime/checkpoint.py` 的 `RenderCheckpoint`、`review/gate_runner.py` 的 `GateRunner`）。
 
-# runtime 内部
-class ContentCache:
-    def lookup(self, key: str) -> CachedArtifact | None: ...
-    def store(self, key: str, artifact: Artifact) -> None: ...
-    def invalidate_by_catalog(self, catalog_hash: str) -> int: ...
-    #: ⚠️ 命中统计必须**分开**：平台命中 vs ComfyUI 命中（见下）
-    def stats(self) -> CacheStats: ...
+仍**未实现**的是：
 
-class RenderCheckpoint:
-    def record_submitted(self, prompt_id: str, node_exec: NodeExecution) -> None: ...
-    def reconcile(self, comfy: ComfyClient) -> ReconcileReport: ...
-
-class GpuScheduler:
-    """按模型分批调度 —— 8GB 显存同时只能加载一个模型（实测约束）"""
-    def plan_batches(self, tasks: list[Task]) -> list[ModelBatch]: ...
-
-# review 对外
-class GateRunner:
-    def evaluate(self, artifact: Artifact, constraints: list[Constraint]) -> GateReport: ...
-    def assert_operators(self) -> dict[str, AssertOperator]: ...
-
-# 编译规则表扩展（不动编译器）
-def register_model_rules(table: CompileRuleTable, spec: ModelSpec) -> CompileRuleTable: ...
-```
+| 契约 | 状态 | 说明 |
+|---|---|---|
+| **反向编译**（执行图 → IR） | ❌ 未实现 | 当前只有 IR → 执行图单向；源码中无对应入口 |
+| **图执行回读**（ComfyUI 实际执行结果结构化读回） | ❌ 未实现 | 当前按产物文件与通道消息回收 |
 
 ### 4.2.1 三条来自源码核实的 runtime 硬约束
 
@@ -417,121 +447,42 @@ review.GateRunner.evaluate(artifact) ───────► KEEP / RETRY / ESC
 
 ```powershell
 cd "<项目根>"
-
-# 方式一：用项目自带 venv（推荐，.idea 已指向它）
-& ".\.venv\Scripts\python.exe" tests\run_all.py
-
-# 方式二：装为可编辑包，之后可直接 python -m
-& ".\.venv\Scripts\python.exe" -m pip install -e .
+& ".\.venv\Scripts\python.exe" tests\run_all.py      # 方式一：用项目自带 venv（推荐）
+& ".\.venv\Scripts\python.exe" -m pip install -e .   # 方式二：装为可编辑包
 ```
 
-> 本机 `python`（`D:\Python`）与项目 `.venv` 都是 3.12.13。
-> `.venv` 目前只装了 pip —— 核心层零依赖，暂时不需要更多。
-> 引入 `runtime` 层依赖时用 `.venv` 安装，**不要污染系统 Python**。
+> 本机 `python` 与项目 `.venv` 都是 3.12.13；核心层零依赖，`.venv` 只装了 pip（不要污染系统 Python）。
 
 ### 5.2 跑测试
 
-**22 个功能套件 + 1 个架构守卫**，共 1153 项。套件清单与期望项数
-的**单一来源**是 [`tests/run_all.py`](tests/run_all.py) —— 这里不再重复列举，
-因为手抄清单**必然漂移**（本文档此前就写着"四个套件"，而实际早已是 23 个）。
-
-一键全跑：
+全量：**3409/3409 + 架构守卫 PASS**（2026-11-18 最终实跑 299.92s）。
+套件清单与期望项数的**单一来源**是 [`tests/run_all.py`](tests/run_all.py) —— 本文不再抄写，
+因为手抄清单**必然漂移**。
 
 ```powershell
-python tests\run_all.py
+python tests\run_all.py                 # 一键全量：功能套件 + 架构守卫
+python tests\test_e2e_comfy.py          # 端到端真机（无 ComfyUI 时自动跳过）
+python tests\test_agent_collab.py       # 多智能体协作
+python tests\test_model_routing.py      # 模型路由与双通道
+python tests\test_architecture.py       # 架构 + 存储守卫（非功能测试）
+python -m little_crew.runtime.episode_check   # 单层自检示例（各层 check 模块）
 ```
 
-跨层集成套件（`tests/*.py`）：
+> **为什么不用 pytest**：核心层刻意保持**零第三方依赖**（包括测试），任何只有 Python 3.12
+> 的机器都能验证——包括离线环境与答辩现场；需要 httpx 等依赖时再引入，见 `pyproject.toml`。
 
-```powershell
-python tests\test_e2e_comfy.py        # 端到端真机（无 ComfyUI 时自动跳过）
-python tests\test_agent_collab.py     # 多智能体协作
-python tests\test_model_routing.py    # 模型路由与双通道
-python tests\test_architecture.py     # 架构 + 存储守卫（非功能测试）
-```
+### 5.3 编码约定
 
-单层自检（各层自带，命名不统一，以实际文件为准）：
-
-```powershell
-python -m little_crew.runtime.episode_check     # 一集流水线
-python -m little_crew.review.check              # 确定性验收门禁
-python -m little_crew.review.embed_check        # L2 一致性描述子
-python -m little_crew.cli.check                 # 命令行与 HTTP 接口
-```
-
-> **为什么不用 pytest**：核心层刻意保持**零第三方依赖**，包括测试。
-> 这样在任何只有 Python 3.12 的机器上都能验证正确性——包括离线环境与答辩现场。
-> 未来 `runtime`/`api` 层需要 httpx 等依赖时再引入 pytest，见 `pyproject.toml` 的 `[dev]`。
-
-### 5.3 编码约定（**踩过坑，必须遵守**）
-
-**规则（与 shell 版本无关，一律照此执行）：**
-
-1. 读写源码**优先用编辑器工具**，不用 shell 的文本命令
-2. 必须用脚本处理文本时，**一律用 .NET 显式编码**：
-
-   ```powershell
-   $u8 = New-Object System.Text.UTF8Encoding($false)      # $false = 不写 BOM
-   $t  = [System.IO.File]::ReadAllText($path, $u8)
-   # ... 处理 ...
-   [System.IO.File]::WriteAllText($path, $t, $u8)
-   ```
-
-3. ⚠️ **不要依赖 `cd` 影响 .NET 的当前目录** —— `[System.IO.File]` 用的是**进程**工作目录，
-   不是 PowerShell 的 `$PWD`。脚本里一律用**绝对路径**（本项目已因此踩过两次）
-
-**为什么必须写死这条规则**（而不是"看 shell 版本决定"）：本项目历史上损坏过一次
-4 个测试文件 —— 用 `Get-Content -Raw` + `Set-Content -Encoding utf8` 往返处理 UTF-8 源码，
-中文被双重编码，部分标点**不可逆丢失**，只能逐文件重写。
-
-**一个关键细节**：DSH harness 的 `pwsh` 工具会按以下顺序解析 shell ——
-
-```
-① 显式配置的 pwshPath
-② C:\Program Files\PowerShell\7\pwsh.exe          （MSI 版）
-③ PATH 中每一项拼接 \pwsh.exe                      （Microsoft Store 版走这条）
-④ C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe   （5.1，最后兜底）
-```
-
-因此**同一个会话内 shell 版本可能因环境变量而变化**。上面第 1–3 条与版本无关，
-在任何版本下都安全。
-
-支持上述结论的 harness 源码注释（`app.asar` 内 `resolvePwshPath`）：
-Store 的应用执行别名是 reparse point，harness 特意用 `lstatSync` 而非 `statSync`
-来识别它（`stat` 会因目标 ACL 报 EACCES）。
+读写源码优先用编辑器工具；必须用脚本处理文本时，一律用 .NET 显式 UTF-8 编码、
+绝对路径（`[System.IO.File]` 用进程工作目录，不是 PowerShell 的 `$PWD`）。
+完整规则与"为什么"（曾损坏 4 个测试文件、pwsh 解析顺序）见 [`STRUCTURE.md`](STRUCTURE.md) §5。
 
 ---
 
 ## 6. 实施顺序
 
-按依赖方向自底向上，**每层完成即可独立验收**：
-
-```
-已完成 ████████████████████████  全部 11 层
-         ir · config · governance · models · capability · compiler
-         agent · review · runtime · api · cli
-                                  （1153 项测试全通过 + 架构守卫 PASS）
-
-已删除 ────────────────────────  C2 自研 Transformer 三模块（2026-11-13 移除）
-                                 一致性图像层（角色锚点图）
-                                 R13 其余职位的真实 LLM 实现
-                                 → 见 docs/00-项目策划书.md §5.10
-```
-
-| 阶段 | 内容 | 可验收标志 |
-|---|---|---|
-| **R1 runtime（客户端）** | ComfyUI HTTP/WebSocket 客户端、`/object_info` 真实探测 | 连上真实 ComfyUI，打印完整能力矩阵与环境哈希 |
-| **R2 runtime（缓存）** | 三级内容寻址缓存、`cacheKey` 落库 | 同一 IR 二次生成命中 Tier-1，0 秒返回 |
-| **R3 runtime（续跑）** | 渲染检查点、`reconcile` 对账、断点续跑 | 强制 kill 进程后重启，不重复烧 GPU |
-| **R4 runtime（调度）** | 队列/租约/幂等、按模型分批的 GPU 调度 | 一次跑完 60 镜且无模型反复加载 |
-| **V1 review** | 断言算子库（11 种）、硬门禁 | 注入缺陷样本全部被拦 |
-| **V2 review** | 软门禁、跨模型盲读编排、返工闭环 | 缺陷自动返工并留证据链 |
-| **I1 api** | HTTP 路由 + 进度推送 | 前端能看到镜头级进度 |
-| **I2 cli** | `probe` / `compile` / `shot` / `episode` 四个命令 | 命令行跑通一集 |
-
-> **R1–R4 建议合并为一轮"执行层"**，因为它们的接口互相咬合。
-> 但**验收顺序不能乱**：先客户端（能看到环境），再缓存（省钱），再续跑（抗中断），最后调度（提效率）。
-> 这个顺序的理由是：本机一集需 4~7.5 小时 GPU 时间（实测），**续跑能力必须先于调度优化**。
+**已全部完成**（11 个分层包落地；2026-11-18 全量 3409/3409 + 架构守卫 PASS）。
+各轮验收记录见 [`CHANGELOG.md`](CHANGELOG.md)；仍未实现的层间能力见 §4.2。
 
 ---
 
@@ -555,66 +506,6 @@ Store 的应用执行别名是 reparse point，harness 特意用 `lstatSync` 而
 | v1.1 | 2026-10-11 | 项目迁入 `小剧组·Little_Crew/`，脚手架从 `platform/` 上移至项目根；`src/` 只保留源码；§2 目录树与 §5 构建命令同步更新。**目录职责与配置规范移交 [`STRUCTURE.md`](STRUCTURE.md)**，本文专注代码分层 |
 | v1.2 | 2026-10-11 | **ComfyUI 接口契约修正**（源码级核实，依据 `research/comfyui-internals/`）：① 新增 `capability/comfy_interfaces.py` 作为接口契约知识的唯一位置（失效钩子已知表 + 确定性三分类 + 端口类型表）；② 修正"种子需强制重算"的过度判断 —— 种子在 `inputs` 里，ComfyUI 签名已覆盖；③ 修复**把文件路径喂给 IMAGE 端口**的缺陷（新增 `image.file` 规则 + `_coerce_for_port` 自动注入 `LoadImage` + 路径派生确定性节点 id）；④ 环境哈希纳入钩子存在性（ABI 变化），新增 `FINGERPRINT_HOOK_CHANGED` 漂移；⑤ 新增 §4.2.1 三条 runtime 硬约束。测试 69 → 89 项 |
 | v1.3 | 2026-10-11 | **降噪修正**：新增官方确定性节点白名单 `KNOWN_PURE_CLASS_TYPES` 与第三方节点在册表 `THIRD_PARTY_NODES_IN_USE`，区分"未收录"与"确实未知"；确定性存疑告警改为**按 `class_type` 去重**并声明影响范围。实测同一镜头图的告警由 **9 条降至 1 条**，且保留的那条是真实的（`IPAdapterAdvanced` 钩子未核实）。测试 89 → 94 项 |
+| v1.4 | 2026-11-18 | 口径统一为 **11 个分层包 / 守卫 12 层**；§2.1 状态改为全部已实现；§2.5/§2.6 从文末移入 §2；删已实现的"待实现契约"与实施顺序表；测试计数口径改为指向 `tests/run_all.py` |
 
-
-## 2.5 2026-11-13 / 14 新增模块（与入口对应）
-
-| 模块 | 层 | 作用 | 入口 |
-|---|---|---|---|
-`runtime/character_sheets.py` + `character_sheet_prompt.py` | runtime | 四视图设定板（12 槽模板 + 5 画风 + 比例档） | `--char-sheets` |
-`runtime/sudorelay_edits.py` | runtime | 图生图保图微调（只修细节、不改设计） | `--char-sheet-refine` |
-`review/sheet_qc.py` | review | 设定板 12 条 VLM 质检（fail 可信、pass ≠ 合格） | `--char-sheet-qc` |
-`review/cover_designer.py` | review | 封面设计师（拼图选帧 / 图生图生成 / ffmpeg 叠标题） | `--cover` |
-`runtime/post_production.py` | runtime | 后期统筹：字幕/转场/BGM/音轨策略/响度 → `post.plan` | 成片阶段自动 |
-`runtime/cloud_render.py` | runtime | 云端整集图生图（每镜锚点锁脸、并行、失败不阻断） | `--render-path cloud` |
-`runtime/run_options.py` | runtime | 运行选项公共装配（demo / CLI / API 同一份） | 三个入口 |
-`runtime/llm_crew.py` | runtime | 规则桩 ↔ 真实 LLM 的绑定（跨族纪律、成对替换） | `--llm` |
-`tools/cost_report.py` | tools | 从 workdir 提调用数并按单价算现金 | 成本报告 |
-`tools/compare_local_cloud.py` | tools | 同镜本地 vs 云端对照（不重跑云端） | B3 对照 |
-`tools/measure_tokens.py` | tools | 代表性调用实测 token 与成本 | 成本测算 |
-
-> 依赖方向仍由 `tests/test_architecture.py` 机器强制：review(4) 不 import runtime(4+)；
-> 公共逻辑下沉到 `runtime/run_options.py` 与 `net.py`，避免三处各写一份（历史教训：漂移）。
-
-## 2.6 2026-11-18 新增：插件职位声明（全职业插件化 20/20）
-
-**问题**：19 个剧组职位原先硬编码在 `agent/roster.py` 的 `_specs()` 里。
-"新职业一律插件化"的纪律因此只在功能层成立，**职位层没有入口**。
-
-**改法（单一来源 + 注册表驱动）**：
-
-```
-PluginManifest.positions        职位声明（AgentSpec 列表）+ default_roster 标志
-        │
-        ▼
-PluginRegistry.positions() / default_roster() / position_owner()
-        │                               │
-        ▼                               ▼
-agent/roster.py                  runtime/pipeline_graph.py（无限画布）
- · DEFAULT_ROSTER = 注册表中        · build_graph(roster=None) 默认读注册表
-   default_roster=True 的职位        · 节点带 plugin / inDefaultRoster
- · positions() = 全量（含插件职位）     → 加载插件后画布自动多节点
-        │
-        ├── runtime/crew_profile.py（编制：MANDATORY 由 spec.mandatory 派生）
-        └── runtime/position_order.py（依赖图：仍由 produces/requires + EXPLICIT_AFTER 推）
-```
-
-| 模块 | 作用 |
-|---|---|
-| `plugin/__init__.py` | `PluginManifest.positions` + `default_roster`；注册表职位索引（跨插件重复 `agent_id` 拒绝）；`DEFAULT_PLUGIN_MODULES` + `ensure_default_plugins()`（幂等） |
-| `agent/crew_spec.py` | 类型单一来源：`Department/Stage/ExecutionKind/STAGE_ORDER/AgentSpec`（原样从 roster 迁出） |
-| `agent/roster.py` | 不再硬编码职位：导入期确保默认插件 → `DEFAULT_ROSTER`（19 快照）+ `positions()`（运行时全量） |
-| `plugins/core_crew.py` | 19 个核心职位（`default_roster=True`） |
-| `plugins/series_showrunner.py` | 第 20 个职位：总导演/Showrunner（插件专属，**不进**默认 19 职位名册） |
-
-**20/20 口径**：全部 20 个职位都由插件 `positions` 声明（19 核心 + 1 总导演）。
-默认单集名册仍 19 —— 插件专属职位加载后才进注册表/画布，不影响既有单集流水线。
-
-**边界与不变量**：
-- 核心（`agent/` 等）只 import `little_crew.plugin`（机制，包根豁免），**不 import 具体插件**；
-  默认插件的模块名只出现在机制层的 `DEFAULT_PLUGIN_MODULES` 一处（字符串，不做反向 import）；
-- `DEFAULT_ROSTER` 是**模块级快照**：插件卸载不会改变它，保证默认流水线稳定；
-- 插件清单校验：`provides` 与 `positions` 至少一个非空；职位条目必须有非空 `agent_id`；
-- 自检：`runtime/core_crew_check.py`（50 项）+ `plugin_check` / `crew_profile_check` /
-  `position_order_check` / `pipeline_graph_check` 扩展用例。
 

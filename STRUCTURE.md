@@ -1,7 +1,7 @@
 # 项目结构与配置规范
 
 > **类型**：主文档 · 规范
-> **时效**：2026-11-14 · beta.31
+> **时效**：2026-11-18 · 0.8.6
 > **权威**：✅ 强制约定（新增文件放哪）
 > **一句话**：目录职责、配置五分类、新增文件的决策流程；动文件前先查本文。
 
@@ -50,18 +50,25 @@ Little_Crew/
 ├── .idea/                        【IDE 配置】不入库
 ├── src/little_crew/               【源码】唯一的代码位置
 │   ├── version.py                【版本单一来源】三类版本的定义与边界
-│   ├── ir/  governance/          [0] 叶子层：零内部依赖
-│   ├── capability/               [1]
-│   ├── models/  compiler/        [2]/[3]
-│   ├── agent/                    [3]  名册（注册表构建）、协议、编排、定妆表
-│   ├── review/  runtime/         [4]  门禁 / 执行
-│   ├── api/  cli/                [5]  对外接口
+│   ├── config.py                 【包根模块】运行期配置读取（登记为层 0）
+│   ├── net.py                    【包根模块】跨层 HTTP/TLS 策略（不登记为层）
+│   ├── ir/                       [0] 统一 IR 规范与规范化（叶子，零内部依赖）
+│   ├── governance/               [1] 模型授权门禁
+│   ├── capability/  models/      [2] 环境能力矩阵 / 模型规格与通道
+│   ├── compiler/  agent/         [3] IR → 执行图 / 名册（注册表构建）、协议、编排
+│   ├── review/  runtime/         [4] 门禁 / 执行
+│   ├── api/  cli/                [5] 对外接口
 │   ├── plugin/                   【插件机制】manifest（能力 + 职位声明）/ 注册 / 卸载 / 默认插件
 │   └── plugins/                  【插件实现】core_crew（19 核心职位）/ series_showrunner（总导演）
 ├── tests/                        【测试脚手架】不含业务逻辑
 ├── config/                       【配置】只放"会随部署变化"的配置
 ├── docs/                         【文档】设计、调研、规范
-├── research/                     【调研归档】只读，不参与构建
+├── research/                     【调研归档】只读，不参与构建（无 README 索引；全部主题以 `ls research/` 为准）
+│   ├── series/                   2026-11 系列层证据（B2 自动循环 / 台账锁 / 试点）
+│   ├── deploy/                   部署证据（0.8.6 镜像构建与容器冒烟）
+│   ├── experiments/              实验批次（2026-11：scene-views / A 组等）
+│   ├── regression/               20 集批量回归证据（逐日快照）
+│   ├── episodes/  demo/          成片证据 / 答辩演示素材（截图、幻灯片）
 │   ├── github-survey/            第三方项目源码快照（src-*/ 不入库）
 │   ├── blender-previs/           白模预演脚本 + p3-evidence/ 证据图
 │   ├── h3-controlnet/            官方样片归档
@@ -73,7 +80,8 @@ Little_Crew/
 │   ├── threshold-calibration/    通过阈值的 10 次实测标定（raw/summary/README）
 │   ├── cast-consistency/         新算子的真实发生率测量（163 镜，0% 命中）
 │   ├── audio-track/              H3 音画同出的实测 + 3 镜有声成片
-│   └── lighting-effect/          灯光方案改动画面的 A/B（亮度/对比/人眼复核）
+│   ├── lighting-effect/          灯光方案改动画面的 A/B（亮度/对比/人眼复核）
+│   └── …（其余主题如 agent-ab / script-batch / storyboard-model / token-usage 等，按主题归档）
 ├── outputs/                      【产物】不入库（证据图不放这里，见 §1.0.2）
 ├── logs/                         【日志】不入库
 ├── ARCHITECTURE.md               【架构总纲】代码怎么分层、依赖方向
@@ -105,7 +113,7 @@ Little_Crew/
 
 | 守卫 | 检查什么 |
 |---|---|
-| `storage_main()` | ① 项目根只能有白名单里的条目（30 个条目，含 `LICENSE`、`HANDOFF.md` 与 4 个打包/任务入口文件）<br>② `outputs/` 下不得留 `*_nowm` 这类对照实验中间物<br>③ `research/` 里不得有自己的 Python 包（第三方快照 `src-*/` 豁免） |
+| `storage_main()` | ① 项目根只能有白名单里的条目（**白名单 30 个条目**，含 `LICENSE`、`HANDOFF.md` 与 4 个打包/任务入口文件等历史豁免；⚠️ 这是**白名单口径，不是实际根项数**——实际根目录约 25 项）<br>② `outputs/` 下不得留 `*_nowm` 这类对照实验中间物<br>③ `research/` 里不得有自己的 Python 包（第三方快照 `src-*/` 豁免） |
 
 同一文件里既有**依赖方向守卫**（R1–R3），又有**存储规范守卫** ——
 两者的共同点是：**它们检查的不是功能，而是项目本身是否还在正轨上。**
@@ -132,12 +140,9 @@ Little_Crew/
 
 分界线是 **"它是否被写进了文档作为判定依据"**。
 
-> 实例：`research/blender-previs/p3-evidence/` —— 那 8 张对照图是
-> 策划书 §3.8 与 CHANGELOG 里多项结论（"控制有效"、"灰度优于深度"、
-> "模糊控制信号最优"）的**唯一实物依据**。
-> 它们**都靠看图得出**，不是指标算出来的 ——
-> 恰恰因为那轮里两个自动指标都是错的（见该目录 README）。
-> 只留文字结论、不留原始图，等于结论无法复核。
+> 实例：`research/blender-previs/p3-evidence/` 的 8 张对照图是策划书 §3.8 与 CHANGELOG
+> 多项结论（"控制有效"/"灰度优于深度"/"模糊控制信号最优"）的**唯一实物依据**；
+> 它们靠看图得出、不是指标算出来的（那轮两个自动指标都是错的，见该目录 README）—— 只留文字结论等于无法复核。
 
 | 目录 | 允许放 | **禁止**放 |
 |---|---|---|
@@ -195,7 +200,7 @@ Little_Crew/
 
 | 类型 | 位置 | 命名 | 是否入库 | 例子 |
 |---|---|---|---|---|
-| **①a 秘密凭据（首选）** | **项目外** `D:\AI\_secrets\` | `little-crew.env` | ❌ 且**位置在项目外** | `LLM_API_KEY=sk-...` |
+| **①a 秘密凭据（首选）** | **项目外** `D:\AI\ds.8\api key\` | `little-crew.env` | ❌ 且**位置在项目外** | `LLM_API_KEY=sk-...` |
 | **①b 部署专用覆盖** | `config/.env`（可选） | 固定名 `.env` | ❌ 绝不入库 | `COMFYUI_ENDPOINT=http://127.0.0.1:8188` |
 | **② 秘密模板** | `config/.env.example` | 固定名 | ✅ 入库（值为空或占位） | `LLM_API_KEY=` |
 | **③ 项目可调参数** | `config/project.toml` | `*.toml` | ✅ 入库 | 分辨率档位、单镜时长上限、预算、并发数、种子基点 |
@@ -217,8 +222,8 @@ Little_Crew/
 **所以改成：凭据放项目外，从位置上就不可能进版本库。**
 
 ```
-D:\AI\_secrets\little-crew.env     ← 凭据（本项目之外）
-D:\AI\_secrets\little-crew.env.example  ← 模板（可入库/可分享）
+D:\AI\ds.8\api key\little-crew.env          ← 凭据（本项目之外，`LC_SECRETS_FILE` 可改）
+D:\AI\ds.8\api key\little-crew.env.example  ← 模板（可入库/可分享）
 ```
 
 **加载方式**（`src/little_crew/config.py`）：
@@ -281,17 +286,17 @@ D:\AI\_secrets\little-crew.env.example  ← 模板（可入库/可分享）
 
 | 位置 | 写法 | 说明 |
 |---|---|---|
-| `src/little_crew/version.py` | `VERSION = "0.4.0-alpha.35"` | **单一来源**，人类可读 |
-| 同上 | `PEP440_VERSION = "0.4.0a1"` | 打包体系要求的点号写法 |
-| `pyproject.toml` | `version = "0.4.0a1"` | 必须用 PEP 440 写法 |
-| `config/project.toml` | `version = "0.4.0-alpha.35"` | 供运行时读取与界面展示 |
-| `CHANGELOG.md` | `## [0.4.0-alpha.35]` | 每次发版追加一节 |
+| `src/little_crew/version.py` | `VERSION = "0.8.6"` | **单一来源**，人类可读 |
+| 同上 | `PEP440_VERSION = "0.8.6"` | 打包体系要求的 PEP 440 写法（预发布时如 `0.8.7-alpha.1` ↔ `0.8.7a1`） |
+| `pyproject.toml` | `version = "0.8.6"` | 必须用 PEP 440 写法 |
+| `config/project.toml` | `version = "0.8.6"` | 供运行时读取与界面展示（由发版工具同步） |
+| `CHANGELOG.md` | `## [0.8.6]` | 每次发版追加一节 |
 
 **三类"版本"必须严格区分，不可互相代替：**
 
 | 类别 | 例子 | 是否参与缓存键 |
 |---|---|---|
-| **应用版本** | `0.4.0-alpha.35` | ❌ **绝不** |
+| **应用版本** | `0.8.6` | ❌ **绝不** |
 | **协议版本** | `little_crew.ir/v1`、`little_crew.compile/v1`、`little_crew.catalog/v1`、`little_crew.interfaces/v1` | ✅ **必须** |
 | **业务版本** | 模型/权重/引擎版本 | ✅ 作为产物时效清单字段 |
 
@@ -307,13 +312,13 @@ D:\AI\_secrets\little-crew.env.example  ← 模板（可入库/可分享）
 **发版工具**：改版本号不要手改四处，用
 
 ```powershell
-python tests\bump_version.py 0.4.0-alpha.2 0.4.0-alpha.3
+python tests\bump_version.py 0.8.6 0.8.7
 ```
 
 它会：① 按 PEP 440 换算打包写法 ② 同步上表全部位置 ③ 同步 `CHANGELOG` 之外
 的测试计数 ④ **校验一致性并给出 PASS/FAIL**。幂等，可安全重复运行。
 
-> 之所以要做成工具：版本号散落在 5 处且其中一处必须用**不同写法**（PEP 440）。
+> 之所以要做成工具：版本号散落在 5 处且打包体系要求 **PEP 440 写法**（预发布时与人类可读写法不同）。
 > 手改必然漏，而"版本号不一致"这类缺陷**不会导致任何功能失败** ——
 > 它会安静地让 `pip install` 装上错误的版本、让缓存键计算与预期不符。
 
@@ -323,23 +328,11 @@ python tests\bump_version.py 0.4.0-alpha.2 0.4.0-alpha.3
 
 ```
 我要加一个东西
-  │
-  ├─ 是 Python 代码？
-  │    ├─ 是 → src/little_crew/<层>/        （层归属查 ARCHITECTURE.md §2.1）
-  │    └─ 是测试脚手架 → tests/
-  │
-  ├─ 是配置？
-  │    ├─ 含密钥 → config/.env（并同步 .env.example）
-  │    ├─ 随部署变 → config/*.toml
-  │    └─ 环境快照 → config/env/*.json
-  │
-  ├─ 是文档？
-  │    ├─ 设计/方案/规范 → docs/NN-名称.md（序号递增）
-  │    └─ 架构/结构约定 → 根目录 ARCHITECTURE.md / STRUCTURE.md
-  │
-  ├─ 是调研原文或第三方源码 → research/<主题>/
-  │
-  └─ 是生成物 → outputs/
+  ├─ Python 代码 → src/little_crew/<层>/（层归属查 ARCHITECTURE.md §2.1）；测试脚手架 → tests/
+  ├─ 配置 → 含密钥：项目外秘密文件（§2.0）；随部署变：config/*.toml；环境快照：config/env/*.json
+  ├─ 文档 → docs/NN-名称.md（序号递增）；架构/结构约定 → 根目录 ARCHITECTURE.md / STRUCTURE.md
+  ├─ 调研原文或第三方源码 → research/<主题>/
+  └─ 生成物 → outputs/
 ```
 
 ---
@@ -379,7 +372,7 @@ cd "<项目根>"
 
 | 场景 | 命令 |
 |---|---|
-| 全量验证（1153 项 + 架构守卫） | `tests\run_all.py` |
+| 全量验证（3409 项 + 架构守卫） | `tests\run_all.py` |
 | 单层自检 | `python -m little_crew.<层>.check` |
 | 仅架构守卫 | `python tests\test_architecture.py` |
 
@@ -398,12 +391,8 @@ cd "<项目根>"
 用 `Get-Content -Raw` + `Set-Content -Encoding utf8` 往返处理 UTF-8 源码，中文被双重编码，
 部分标点**不可逆丢失**，只能逐文件重写。
 
-> **本机 shell 说明**：DSH harness 的 `pwsh` 工具按此顺序解析 shell：
-> ① 配置的 `pwshPath` → ② `C:\Program Files\PowerShell\7\pwsh.exe`（MSI 版）
-> → ③ PATH 中的 `pwsh.exe`（**Microsoft Store 版走这条**）
-> → ④ Windows PowerShell 5.1（最后兜底）。
->
-> 因此**同一会话内 shell 版本可能随环境变量变化**，上面 1–3 条与版本无关，任何版本下都安全。
+> **本机 shell 说明**：DSH harness 的 `pwsh` 解析顺序为 `pwshPath` → MSI 版 → PATH（Store 版）→
+> Windows PowerShell 5.1（兜底）；同一会话内版本可能随环境变量变化，上面 1–3 条在任何版本下都安全。
 
 
 ---
@@ -415,3 +404,4 @@ cd "<项目根>"
 | v1.0 | 2026-10-11 | 首版。确立两条总原则、目录职责表、五类配置归属、新增文件决策流程、代码层速查、开发工作流与编码约定 |
 | v1.1 | 2026-10-11 | 项目定名《小剧组 · Little Crew》并设为 `0.4.0-alpha.1`；包名 `comicdrama` → `little_crew`；新增 **§2.4 版本号约定**（单一来源、三类版本分离、协议版本变更义务）；目录树补充 `version.py` 与 `CHANGELOG.md` |
 | v1.2 | 2026-10-11 | 新增 **§1.1 外部工具链：一律放项目外** —— 明确 ComfyUI / 模型权重 / 系统工具的位置归属与三条硬理由；编码约定改为**与 shell 版本无关**的硬规则（原描述依赖"本机 pwsh 是 5.1"，现已不准确），新增"不要依赖 `cd` 影响 .NET 当前目录"一条 |
+| v1.3 | 2026-11-18 | 秘密凭据路径改为 `D:\AI\ds.8\api key\little-crew.env`；版本示例更新为 `0.8.6` 时代写法；补全 research 主要主题目录；根白名单标注"条目数含历史豁免，非实际根项数"；测试计数 1153 → 3409；压缩与 ARCHITECTURE/README 重复的段落 |

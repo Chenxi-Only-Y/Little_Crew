@@ -1,73 +1,38 @@
 # 交接与续跑（HANDOFF）
 
-> 上下文到上限时先读这份，再继续。最后更新：2026-11-18。
+> **类型**：主文档 · 交接
+> **时效**：2026-11-18 · 0.8.6
+> **权威**：✅ 权威（续跑入口）；状态以 [`docs/16`](docs/16-当前状态与目标.md) 为准
+> **一句话**：上下文到上限时先读这份——当前状态、待做队列、规范与限制、关键文件。
 
 ## 当前状态
 
-- 版本：**0.8.6**（版本线停在 0.8.*，不升 0.9/1.0）
-- HEAD：**收口提交**（= `git log -1 --format=%h`；最后一个**代码**提交 = `a5296aa`（API 竞态修复））
-- 未推送提交：**0**（`origin/main` = `bb41496`，与本地同步；2026-11-18 用户指示"推"后已推送）
-- 全量：**3409/3409** + 架构守卫 PASS（2026-11-18 三次实跑：247.26s / 230.18s / **最终 299.92s**）
-- dirty：0（本提交后）
-- 镜像/tag：**`little-crew:0.8.6`（269MB，ID `8648993f1b9a`，二次重建后重新冒烟：/healthz 200、
-  roster=19、doctor blocking=0）**；tag **`v0.8.6`** 指向 `bb41496` 并**已推送**到 origin
-  （原远端 tag 指向旧的 `aaccdaf`，同日按用户"推"指示**强制更新**；仓库为个人项目、同一 0.8.6 收口）；
-  证据 `research/deploy/2026-11-18/`
-- 本轮提交：**`feat(#7)` → `feat(#8)` → `feat(B1)` → `chore(release)` → `fix(api)` → `docs`**
-  （前三条为三项功能，HANDOFF 在第一条已更新到当时的终态；后续按需同步）
+- 版本：**0.8.6**（版本线停在 0.8.*，不升 0.9/1.0）；tag **`v0.8.6` 已推送**；已完成项见 [`CHANGELOG.md`](CHANGELOG.md) 0.8.* 与 [`docs/16`](docs/16-当前状态与目标.md)
+- HEAD：**以 `git log --oneline -1` 为准**（本文件不写死哈希）；最后一个**代码**提交是 `fix(api)`（API 完成时间竞态修复），其后为收口/文档提交
+- 未推送提交：**以 `git log origin/main..HEAD` 为准**（本文件不写死 origin 哈希）
+- 全量：**3409/3409 + 架构守卫 PASS**（2026-11-18 最终实跑 **299.92s**）
+- dirty：**0**
+- 镜像：**`little-crew:0.8.6`（269MB）**，二次重建后重新冒烟通过：`/healthz` 200、容器 roster=19、doctor blocking=0（证据 `research/deploy/2026-11-18/`）\n- 文档：2026-11-18 完成一轮整理（docs 合计 ~9100→~4100 行；删 `附录A-小地图.md`、`04-云API接入调研` 并入 `03 §11.7`；口径统一为 **20 个职业**（全部插件声明 20/20，白模/总导演按需、默认不跑）。索引见 `docs/README`
 
-## 已完成（不要重做）
+## 待做队列
 
-- B1/B2/B3/B4/B5/A1/A2/A3/A4/A5 全部完成（详见 CHANGELOG 0.8.*）
-- #6 门禁定位+修复：云端出图落盘前归一 engine_resolution（832x480）；
-  CH01 复跑 gate kept 2/2、retry 0 ✅
-- **#7 B2 自动循环（2026-11-18）**：边界审红 → VLM/契约 diff **自动生成 hint** → 只补拍边界镜
-  → 复审；**重试上限 2**；仍红/契约红/无判官/无 shot **一律诚实升级人工**；
-  接进 `series_run --retake-red --retake-max`（主+续跑分支）。
-  自检 `boundary_retake_check` **70/70**；真实 VLM 判词→hint 真机一次（¥0.05）；
-  证据 `research/series/b2-retake-loop-2026-11-18/`
-- **#8 并行写台账锁（2026-11-18）**：系列台账改**按集增量 + 跨进程合并锁**
-  （`O_CREAT|O_EXCL` 锁文件+原子写+陈旧锁可破+幂等）→ **允许并行开场景视图**。
-  真实 3 集 `--mode parallel --scene-views`：3/3、¥0.30、墙钟 124.5s、**0 丢更新**；
-  压力 1320 次并发合并 0 丢更新；自检 `series_bible_check` 27→**44/44**；
-  证据 `research/series/ledger-lock-2026-11-18/`
-- **B1 全职业插件化 20/20（2026-11-18）**：插件 API 加 `positions` 声明 + `default_roster`；
-  19 职位迁 `plugins/core_crew`；总导演 `series_showrunner` 声明**第 20 职位**；
-  名册/编制/依赖图/无限画布**从注册表构建**（默认仍是 19，卸载不影响默认流水线）。
-  自检 `core_crew_check` **50/50**
-- 基线卫生：`HANDOFF.md` 入项目根白名单（此前架构守卫一直 FAIL）；3 个套件期望数同步实际。
-- **API 完成时间竞态修复（2026-11-18）**：`api/server.py` `_wrap()` 改为**先写 `finished_at`
-  再写终态/落盘**（旧顺序会让轮询读到"已完成但没有耗时"）；`cli.check` 新增 **D15b** 确定性
-  守卫（落盘瞬间检查终态必须有 finishedAt），对照探针验证旧顺序必被抓；`cli.check` 72/72
-- **收尾（2026-11-18）**：全量 **3409/3409** PASS（最终复跑 299.92s）· Docker 镜像
-  **`little-crew:0.8.6`**（首次 300.1s；修复 API 竞态后**二次重建** 454.1s，269MB + 重新冒烟通过）·
-  **`tag v0.8.6`** 指向 `bb41496` · 旧镜像 `little-crew:0.4.1` 已删 · 证据 `research/deploy/2026-11-18/`
-- **发布（2026-11-18，用户指示"推"）**：`git push origin main` → `5021dfc..bb41496`；
-  `tag v0.8.6` 已推送（远端旧 tag `aaccdaf` → 强制更新到 `bb41496`）；未推送提交 **0**
-
-## 待做队列（按序）
-
-1. ~~#7 B2 自动循环~~ ✅ / ~~#8 并行台账锁~~ ✅ / ~~B1 全职业插件化 20/20~~ ✅ / ~~全量回归+镜像+tag~~ ✅
-2. ~~发布动作~~ ✅（2026-11-18 用户指示"推"：main `5021dfc..bb41496` + tag `v0.8.6` 已推送上 origin）
-3. **本轮遗留验证（4 项；非阻塞，见 `docs/20`「本轮遗留」/`docs/22 §七`/`docs/16 §3.4`）**：
-   - [ ] B2 自动循环真机闭环（补拍后**真 VLM 复审** + 真云端出图）≈¥0.3~0.5
-   - [ ] #7×#8 组合真跑（`parallel + scene-views + retake-red + boundary-vlm`）≈¥0.3
-   - [ ] 并行"**生成新场景**"（E15 只命中全复用）≈¥0.6~1.2
-   - [ ] **20 集批量回归重跑**（E0 数字仍是 2026-11-16 旧代码）**¥6.9 / ≈34min**
-4. **人工项（按用户要求挂起）**：E1 用户盲判 / A1·A2 人工评分 / A9 视觉闸标注集 /
-   8 分钟真人录屏 / 人工 Gate 主观评分 / 答辩包定稿
+1. **本轮遗留验证 4 项**（非阻塞；名称与验收方式见 `docs/20`「本轮遗留」）：
+   B2 自动循环真机闭环 ≈¥0.3~0.5 · #7×#8 组合真跑 ≈¥0.3 ·
+   并行"生成新场景" ≈¥0.6~1.2 · 20 集批量回归重跑 **¥6.9 / ≈34min**（E0 数字仍是 2026-11-16 旧代码）
+2. **人工挂起 6 项**（按用户要求挂起）：E1 用户盲判 · A1/A2 人工评分 · A9 视觉闸标注集 ·
+   8 分钟真人录屏 · 人工 Gate 主观评分 · 答辩包定稿
 
 ## 规范与限制（必须遵守；之前口头约定）
 
 ### 密钥/安全
 - API key 只在 `D:\AI\ds.8\api key\little-crew.env`；**不得进仓库/镜像/日志/截图**
-- 项目内 `config/.env` 键值留空；`secrets_check` 必须通过
+- `config/.env` 只放非密钥配置；`secrets_check` 必须通过
 - 不同步 `ds.8` 其他目录到别的电脑；只同步 `Little_Crew/`
 
 ### 工作区
-- 一次性脚本放 `D:\AI\ds.8\附加脚本\scripts\`（命名 `YYYYMMDD_用途.py`），不进项目
-- 草稿/临时产物放 `outputs/` 或临时目录；项目只留产品代码/测试/文档/研究证据
-- `outputs/` 不进 git；证据进 `research/`；`research/script-rounds` 自动噪声要回滚（如 E100.json）
+- 一次性脚本放 `D:\AI\ds.8\附加脚本\scripts\`，不进项目；草稿/产物放 `outputs/`，证据进 `research/`
+- `outputs/` 不进 git；`research/script-rounds` 自动噪声要回滚（如 E100.json）
+- 项目根白名单、脚本去处与证据归档判据 → [`STRUCTURE.md`](STRUCTURE.md) §1.0
 
 ### 版本/发布
 - 版本线固定在 **0.8.***；镜像只在项目收尾统一重建（不随每个补丁重建）
@@ -77,7 +42,7 @@
 ### 架构纪律
 - 分层依赖：ir→governance→models/capability→agent/compiler→runtime/review→api/cli
 - `agent` 不得 import `runtime`；`review` 不得 import `runtime`
-- 新职业/功能**一律插件化**：接口+注册+可卸载+默认不影响 19 职位
+- 新职业/功能**一律插件化**：接口+注册+可卸载；**插件化 ≠ 默认都跑**（白模预演可选、总导演系列层按需），默认不影响默认单集 19 职位
 - 插件只能依赖核心公开模块；核心不得 import 具体插件
 
 ### 场景/章节纪律
@@ -92,20 +57,19 @@
 - 未真跑不得写“已验证”；失败/限制如实记录
 - 人工项（盲判/评分/录屏/答辩包）按用户要求挂起
 
----
-
 ## 关键文件
 
 - 门禁报告：`<workdir>/delivery/gate.report.json`
 - 场景台账：`series/series.json`；shot 记录：`assets/shots/<shotId>/shot.json`
-- 边界重拍：`runtime/boundary_retake.py`（`hint_from_diffs` / `run_retake_loop`）+ `tools/retake_shot.py`（`--ref-frame` 是关键）
-- 台账锁：`runtime/series_bible.py`（`_lock` / `locked_merge` / `merge_episode`）+ `runtime/episode.py` 回写段
-- 插件：`plugin/__init__.py`（`positions` / `ensure_default_plugins`）· `plugins/core_crew.py`（19 职位）· `plugins/series_showrunner.py`（第 20 职位）· `agent/crew_spec.py` · `agent/roster.py`
-- 本轮证据：`research/series/b2-retake-loop-2026-11-18/`、`research/series/ledger-lock-2026-11-18/`
-- 待办清单：`docs/20-待办清单.md`
+- **#7 边界重拍**：`runtime/boundary_retake.py`（`hint_from_diffs` / `run_retake_loop`）· `runtime/boundary_retake_check.py` · `tools/series_run.py`（`--retake-red`）
+- **#8 台账锁**：`runtime/series_bible.py`（`_lock` / `locked_merge` / `merge_episode`）· `runtime/episode.py` 回写段
+- **B1 插件化**：`plugin/__init__.py`（`positions` / `ensure_default_plugins`）· `plugins/core_crew.py`（19 核心职位）· `plugins/series_showrunner.py`（第 20 职位）· `agent/crew_spec.py` · `agent/roster.py`
+- 待办清单：`docs/20-待办清单.md`；本轮证据：`research/series/b2-retake-loop-2026-11-18/`、`research/series/ledger-lock-2026-11-18/`
 
 ## 纪律（收口三条）
 
-- 新职业/功能一律插件化（接口+注册+可卸载+默认不影响 19 职位）
+- 新职业/功能一律插件化（接口+注册+可卸载；部分职业默认不跑：白模 previs、总导演 showrunner）
 - 版本 0.8.*；镜像只在收尾重建
 - 不把未验证的补丁混进提交；失败要如实写
+
+> 最后更新：2026-11-18 · 下次交接前请更新「当前状态」与「待做队列」。
