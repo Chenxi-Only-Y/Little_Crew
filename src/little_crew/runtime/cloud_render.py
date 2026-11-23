@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import nullcontext
 import json
 import time
 from pathlib import Path
@@ -100,7 +101,7 @@ def content_key(*, prompt: str, anchor: str, model: str, size: str,
 
 def render_one(shot: Any, anchor: str, out_dir: str | Path, *,
                model: str = DEFAULT_MODEL, size: str = DEFAULT_SIZE,
-               extra: str = "") -> dict:
+               extra: str = "", authorize=None) -> dict:
     """渲染单个关键镜（图生图；无锚点时退回文生图）。返回记录。**不抛**。"""
     out = Path(str(out_dir))
     out.mkdir(parents=True, exist_ok=True)
@@ -127,25 +128,30 @@ def render_one(shot: Any, anchor: str, out_dir: str | Path, *,
         return {"shotId": sid, "ok": False, "error": "缺少 SUDORELAY_API_KEY"}
     t0 = time.time()
     try:
-        if anchor and Path(anchor).is_file():
-            data = Path(anchor).read_bytes()
-            ctype = "image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
-            raw = net.post_multipart(
-                "https://api.sudorelay.com/v1/images/edits",
-                {"model": model, "prompt": prompt, "size": size, "n": "1"},
-                {"image": (f"ref.{ctype.split('/')[-1]}", data)},
-                headers={"Authorization": f"Bearer {key}",
-                         "User-Agent": "OpenAI/Python 1.0"}, timeout=600)
-        else:
-            body = json.dumps({"model": model, "prompt": prompt,
-                               "size": size, "n": 1}).encode()
-            req = net.urllib.request.Request(
-                "https://api.sudorelay.com/v1/images/generations", data=body,
-                method="POST", headers={"Authorization": f"Bearer {key}",
-                                        "Content-Type": "application/json",
-                                        "User-Agent": "OpenAI/Python 1.0"})
-            with net.urlopen(req, timeout=600) as resp:
-                raw = resp.read()
+        with net.request_budget(None) if authorize else nullcontext():
+            if anchor and Path(anchor).is_file():
+                data = Path(anchor).read_bytes()
+                ctype = "image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+                if authorize:
+                    authorize(model)
+                raw = net.post_multipart(
+                    "https://api.sudorelay.com/v1/images/edits",
+                    {"model": model, "prompt": prompt, "size": size, "n": "1"},
+                    {"image": (f"ref.{ctype.split('/')[-1]}", data)},
+                    headers={"Authorization": f"Bearer {key}",
+                             "User-Agent": "OpenAI/Python 1.0"}, timeout=600)
+            else:
+                body = json.dumps({"model": model, "prompt": prompt,
+                                   "size": size, "n": 1}).encode()
+                req = net.urllib.request.Request(
+                    "https://api.sudorelay.com/v1/images/generations", data=body,
+                    method="POST", headers={"Authorization": f"Bearer {key}",
+                                            "Content-Type": "application/json",
+                                            "User-Agent": "OpenAI/Python 1.0"})
+                if authorize:
+                    authorize(model)
+                with net.urlopen(req, timeout=600) as resp:
+                    raw = resp.read()
         obj = json.loads(raw.decode("utf-8", errors="replace"))
         item = (obj.get("data") or [{}])[0]
         img = None
@@ -185,9 +191,11 @@ DEFAULT_WORKERS = 4
 def render_plan(shots: Iterable[Any], plan_rows: Iterable[Mapping[str, Any]],
                 anchors: Mapping[str, str], out_dir: str | Path, *,
                 model: str = DEFAULT_MODEL, extra: str = "",
-                workers: int = DEFAULT_WORKERS) -> dict:
+                workers: int = DEFAULT_WORKERS, authorize=None) -> dict:
     """按计划渲一批关键镜（**云端并行**）。返回 `{ok, rendered, failed, records}`。"""
     from concurrent.futures import ThreadPoolExecutor
+
+    from little_crew.agent.llm import map_with_usage
 
     by_id = {str(getattr(s, "shot_id", "") if not isinstance(s, Mapping)
                  else s.get("shot_id") or ""): s for s in shots}
@@ -205,14 +213,15 @@ def render_plan(shots: Iterable[Any], plan_rows: Iterable[Mapping[str, Any]],
 
     def _one(item):
         sid, shot, anchor, row = item
-        rec = render_one(shot, anchor, out_dir, model=model, extra=extra)
+        options = {"authorize": authorize} if authorize is not None else {}
+        rec = render_one(shot, anchor, out_dir, model=model, extra=extra, **options)
         rec["score"] = row.get("score")
         rec["reasons"] = row.get("reasons")
         return rec
 
     if workers > 1 and len(its) > 1:
         with ThreadPoolExecutor(max_workers=min(workers, len(its))) as ex:
-            records += list(ex.map(_one, its))
+            records += map_with_usage(ex, _one, its)
     else:
         records += [_one(it) for it in its]
     ok = [r for r in records if r.get("ok")]

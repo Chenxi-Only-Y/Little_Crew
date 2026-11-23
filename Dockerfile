@@ -8,20 +8,7 @@
 #   Breeze TTS（可选）     BREEZE_TTS_ENDPOINT=http://host.docker.internal:8110
 #   （视频模型原生音频时不需要 TTS；云端渲染只需 DASHSCOPE/SUDORELAY key）
 #
-# 为什么这样切：模型与服务动辄几十 GB，塞进镜像既不可维护，也和
-# "本地/云端可切换"的通道设计冲突 —— 平台本体必须能独立部署与升级。
-# 这样做是有意的：模型动辄几十 GB，塞进镜像既不可维护，也和"本地/云端可切换"的
-# 通道设计冲突 —— 平台本体应当能独立部署与升级。
-#
-# 构建：  docker build -t little-crew:dev .
-# 运行：  docker run --rm -p 8787:8787 \
-#           -e COMFYUI_ENDPOINT=http://host.docker.internal:8188 \
-#           -e BREEZE_TTS_ENDPOINT=http://host.docker.internal:8110 \
-#           -e DEEPSEEK_API_KEY=sk-... \
-#           -v %cd%/outputs:/app/outputs \
-#           little-crew:dev
-#
-# 注意：Windows 宿主上用 host.docker.internal 访问本机服务。
+# 构建、凭据与宿主机设置见 docs/21-部署与外部服务.md。
 
 # 构建参数（国内网络可换镜像源；默认官方源）：
 #   docker build --build-arg APK_MIRROR=mirrors.aliyun.com \
@@ -32,7 +19,7 @@ FROM ${BASE_IMAGE}
 
 LABEL org.opencontainers.image.title="Little Crew" \
       org.opencontainers.image.description="AIGC 漫剧生成平台（API 与 CLI）" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.licenses="Apache-2.0"
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -45,11 +32,12 @@ WORKDIR /app
 ARG PIP_INDEX_URL=""
 COPY pyproject.toml README.md LICENSE /app/
 COPY src/ /app/src/
+COPY config/providers.custom.json /app/config/providers.custom.json
 RUN if [ -n "$PIP_INDEX_URL" ]; then \
-        pip install --no-cache-dir --index-url "$PIP_INDEX_URL" -e . ; \
+        pip install --no-cache-dir --index-url "$PIP_INDEX_URL" -e ".[media]" ; \
     else \
-        pip install --no-cache-dir -e . ; \
-    fi && python -c "import little_crew; print('little_crew import OK')"
+        pip install --no-cache-dir -e ".[media]" ; \
+    fi && python -c "from PIL import Image; from little_crew.runtime.run_options import pick_main_spec; pick_main_spec(render_path='cloud')"
 
 # 可选：把 ffmpeg 带上（成片合成需要）。
 # `APK_MIRROR` 用于国内网络（默认官方源）：只替换源域名，不改任何依赖版本。

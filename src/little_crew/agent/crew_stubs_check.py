@@ -440,7 +440,7 @@ def _contract() -> None:
     expect = {"screenwriter", "dramaturge", "story_editor",
               "storyboard_artist", "review_board", "scene_designer",
               "compliance_officer"}
-    check("H2 覆盖的正是名册里的 7 个核心职位",
+    check("H2 保持 7 个兼容规则入口",
           set(CORE_CREW_STUBS) == expect, str(sorted(set(CORE_CREW_STUBS) ^ expect)))
 
     # 所有桩都必须是 impl(*, envelope, runtime) 签名
@@ -460,9 +460,11 @@ def _contract() -> None:
           not bad, str(bad))
 
     # 桩的产出键必须落在名册声明的 produces 内
+    from little_crew.agent.roles.core_crew import LEGACY_REVIEWERS
     from little_crew.agent.roster import DEFAULT_ROSTER
 
-    spec = {a.agent_id: a for a in DEFAULT_ROSTER}
+    spec = {**{a.agent_id: a for a in DEFAULT_ROSTER},
+            **{agent: role.SPEC for agent, role in LEGACY_REVIEWERS.items()}}
     mism: list[str] = []
     for name in CORE_CREW_STUBS:
         declared = set(spec[name].produces)

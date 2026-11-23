@@ -114,3 +114,7 @@ research/**/async-probe/cache/
 
 # 回归产物（每集工作目录很大）：只提交 stories/summary，工作目录放 outputs
 research/regression/*/eps/
+
+/frontend/node_modules/
+/frontend/dist/
+/frontend/.vite/

@@ -57,6 +57,15 @@ def main() -> int:
         r4 = SC.check(Path(td) / "empty", "render")
         check("B5 ★★★ 没 checkpoint -> 拒绝并说明", r4["ok"] is False
               and "没有 checkpoint" in r4["reason"], r4["reason"])
+        old_hash = SC.input_hash("旧剧本", {"shotLimit": 2})
+        current = {"episodeId": "E1", "inputHash": old_hash}
+        legacy = SC.check(wd, "storyboard", inputs=current)
+        SC.save(wd, "script", {"draft": {"scenes": []}}, meta=current, invalidate_after=True)
+        changed = {**current, "inputHash": SC.input_hash("改稿", {"shotLimit": 2})}
+        check("B6 仅输入相同才重放，重新写剧本清除旧分镜",
+              not legacy["ok"] and SC.check(wd, "storyboard", inputs=current)["ok"]
+              and not SC.check(wd, "storyboard", inputs=changed)["ok"]
+              and SC.done_stages(wd) == ["script"], "")
 
     print(); print("C. 重放代理")
     class _Inner:

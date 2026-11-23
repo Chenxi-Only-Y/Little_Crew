@@ -22,6 +22,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from little_crew.agent.roles import role_implementation
+
 from little_crew.agent.crew_demo import DEMO_SOURCE_LAVENDER
 from little_crew.agent.crew_stubs import default_crew_stubs
 from little_crew.agent.orchestrator import FAILURE_ACTIONS, CrewOrchestrator
@@ -140,6 +142,11 @@ def _comfy_compiler(ch, endpoint: str):
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
+    except (AttributeError, OSError, ValueError):
+        pass
+
     ap = argparse.ArgumentParser(description="跑通一集")
     ap.add_argument("--limit", type=int, default=None,
                     help="只跑前 N 镜（默认全跑）")
@@ -208,6 +215,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="档位决策不用 LLM（退回频率启发式）")
     ap.add_argument("--scene-views", action="store_true", dest="scene_views",
                     help="场景空间视图（Tier1 空景锚点 / Tier2 四视图；按上游信号自动选档）")
+    ap.add_argument("--scene-concepts", action="store_true",
+                    help="显式启用云端逐场终稿概念图（每场一张）")
     ap.add_argument("--scene-cards", default="", dest="scene_cards",
                     help="场景卡文件（{sceneId:{space,materials,props,palette,era}}）；"
                          "跨集复用/手工固定场景用")
@@ -358,13 +367,30 @@ def main(argv: list[str] | None = None) -> int:
                     help="只出图，不合成 MP4")
     args = ap.parse_args(argv)
 
-    try:
-        sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
-    except Exception:  # noqa: BLE001
-        pass
-
     root = Path(__file__).resolve().parents[3]
     work = root / args.workdir
+    source = LAVENDER_LEGEND
+    if args.story_file:
+        story_path = Path(args.story_file)
+        try:
+            source = story_path.read_text(encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            print(f"剧本读取失败：{exc}", file=sys.stderr)
+            return 1
+        print(f"  剧本来源：{story_path}（{len(source)} 字，{source.count('[场')} 场）")
+
+    from little_crew.runtime.stage_checkpoint import input_hash
+
+    options = {key: value for key, value in vars(args).items()
+               if key not in {"from_stage", "workdir", "fresh", "stop_after", "allow_reuse", "story_file"}}
+    for key in ("episode_brief", "scene_cards", "camera_map", "costume_map"):
+        value = options.get(key)
+        if value:
+            try:
+                options[key] = Path(value).read_text(encoding="utf-8")
+            except (OSError, ValueError):
+                pass
+    stage_inputs = {"episodeId": args.episode_id, "inputHash": input_hash(source, options)}
 
     # ---- 防串集（2026-10-20 加；判据抽到 `runtime.episode`，与 CLI 共用）----
     #
@@ -402,6 +428,8 @@ def main(argv: list[str] | None = None) -> int:
     from little_crew.runtime import crew_profile as _cp
 
     _crew = _cp.resolve(
+        feature_roles=[role for enabled, role in (
+            (args.voice, "dialogue_editor"), (args.llm_previs, "previs")) if enabled],
         profile=str(getattr(args, "crew_profile", "standard") or "standard"),
         add=[x for x in str(getattr(args, "crew_add", "") or "").split(",")
              if x.strip()],
@@ -422,15 +450,24 @@ def main(argv: list[str] | None = None) -> int:
         args.char_sheets = False
     if not _cp.feature_allowed(_crew, "cover_designer"):
         args.cover = False
-    if not _cp.feature_allowed(_crew, "dialogue_editor"):
-        args.voice = False
+    if args.voice and not _cp.feature_allowed(_crew, "dialogue_editor"):
+        print("运行选项无效：--voice 需要启用 dialogue_editor", file=sys.stderr)
+        return 3
     if not _cp.feature_allowed(_crew, "camera_operator"):
         args.video_mode = False
     if not _cp.feature_allowed(_crew, "previs"):
         args.llm_previs = False
 
+    from little_crew.runtime.run_options import apply_media_options, media_options
+
+    try:
+        media = media_options(voice=args.voice, vision_review=args.vision_review and not args.no_vision_review,
+                              vision_max=args.vision_max, lipsync=args.lipsync)
+    except ValueError as exc:
+        print(f"运行选项无效：{exc}", file=sys.stderr)
+        return 3
+
     if args.llm:
-        from little_crew.agent.crew_llm import DramaturgeLlm, ScreenwriterLlm
         from little_crew.agent.llm import LlmClient
 
         writer = LlmClient(args.llm_model)
@@ -448,13 +485,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  ❌ 编剧与剧评人用了同一个模型（{writer.model_id}）—— "
                   f"跨模型族盲读要求两者不同族")
             return 1
-        stubs["screenwriter"] = ScreenwriterLlm(client=writer)
-        stubs["dramaturge"] = DramaturgeLlm(client=reviewer)
+        stubs["screenwriter"] = role_implementation("screenwriter", "llm")(client=writer)
+        stubs["dramaturge"] = role_implementation("dramaturge", "llm")(client=reviewer)
         # ⚠️ **换实现要成对换**：分镜师按规则桩的产出形态（正则解析
         # `[场N]`/`@角色`）设计的，而 LLM 编剧产出的是 `scenes` 结构化
         # 数组 —— 桩读不懂，结果是"跑满 3 轮但分镜 0 个"。
-        from little_crew.agent.storyboard_llm import StoryboardArtistLlm
-
         # 分镜师是**创作**职位，用生成方同族即可（它不是审核方）
         #
         # ---- 导演（若启用）----
@@ -466,44 +501,29 @@ def main(argv: list[str] | None = None) -> int:
         # 所以这里只绑定实现；由 `EpisodeRunner._run_director()` 在剧本定稿后
         # 调它、并把拿到的 plan 交给分镜师。
         if args.llm_director:
-            from little_crew.agent.director_llm import DirectorLlm
-
-            stubs["director"] = DirectorLlm(client=writer)
+            stubs["director"] = role_implementation("director", "llm")(client=writer)
             print("  导演：**真实 LLM**（定基调与每场镜头预算）")
         if args.llm_previs:
-            from little_crew.agent.previs_agent_llm import PrevisAgentLlm
-
-            stubs["previs"] = PrevisAgentLlm(client=writer)
+            stubs["previs"] = role_implementation("previs", "llm")(client=writer)
             print("  白模预演师：**真实 LLM**（判断每镜机位与站位，交 Blender 出白模）")
         if args.llm_art:
-            from little_crew.agent.production_designer_llm import (
-                ProductionDesignerLlm,
-            )
-
-            stubs["production_designer"] = ProductionDesignerLlm(client=writer)
+            stubs["production_designer"] = role_implementation("production_designer", "llm")(client=writer)
             print("  美术指导：**真实 LLM**（定总体基调与美术 bible）")
         if args.llm_scene:
-            from little_crew.agent.scene_designer_llm import SceneDesignerLlm
-
-            stubs["scene_designer"] = SceneDesignerLlm(client=writer)
+            stubs["scene_designer"] = role_implementation("scene_designer", "llm")(client=writer)
             print("  场景设计师：**真实 LLM**（逐场场景卡：空间/材质/道具/色板/年代）")
         if args.llm_schedule:
-            from little_crew.agent.line_producer_llm import LineProducerLlm
-
-            stubs["line_producer"] = LineProducerLlm(client=writer)
+            stubs["line_producer"] = role_implementation("line_producer", "llm")(client=writer)
             print("  制片主任：**真实 LLM**（按实测单价排期 + 标风险镜）")
         if getattr(args, "llm_compliance", False):
-            from little_crew.agent.compliance_audit import ComplianceAudit as _CA
-
-            stubs["compliance_officer"] = _CA(client=reviewer)
+            stubs["compliance_officer"] = role_implementation("compliance_officer", "vision")(
+                client=reviewer)
             print("  合规官：**视觉初审已启用**（授权+交付审计照常，终审仍交人工/法务）")
         if args.llm_gaffer:
-            from little_crew.agent.gaffer_llm import GafferLlm
-
-            stubs["gaffer"] = GafferLlm(client=writer)
+            stubs["gaffer"] = role_implementation("gaffer", "llm")(client=writer)
             print("  灯光师：**真实 LLM**（定每场的光与影调）")
 
-        stubs["storyboard_artist"] = StoryboardArtistLlm(client=writer)
+        stubs["storyboard_artist"] = role_implementation("storyboard_artist", "llm")(client=writer)
     # ---- A 类审查职位：通用批评家（2026-10-18）----
     #
     # ⚠️ **`story_editor` 是 `script.draft` 的门禁审核者之一**
@@ -518,8 +538,6 @@ def main(argv: list[str] | None = None) -> int:
         if not args.llm:
             print("  ⚠️ --llm-critics 需要 --llm（否则没有客户端），已忽略")
         else:
-            from little_crew.agent.critic_llm import CriticLlm
-
             # ⚠️ **文风编辑用第三个模型族**（2026-10-19 加入 GLM）。
             #
             # 在此之前 `dramaturge` 与 `story_editor` 都是 MiMo ——
@@ -548,16 +566,17 @@ def main(argv: list[str] | None = None) -> int:
                     _judge = ""
             if _judge:
                 critic_client = LlmClient(_judge)
-                critic = CriticLlm("story_editor", client=critic_client)
+                critic = role_implementation("story_editor", "llm")(client=critic_client)
                 stubs["story_editor"] = critic
                 print(f"  文风编辑：**真实 LLM 批评家**"
                       f"（{_judge} / {cross_family(args.llm_model, _judge)['judgeFamily']} 族 / 盯文风一致性）")
 
     # ---- 配乐（`composer`，2026-11-09 重接：决策函数已单测）----
     try:
-        from little_crew.runtime.composer_agent import ComposerAgent
+        from little_crew.runtime.music_bed import resolve
 
-        stubs["composer"] = ComposerAgent(
+        stubs["composer"] = role_implementation("composer", "rules")(
+            resolve_music=resolve,
             ffmpeg=getattr(args, "ffmpeg", "") or "ffmpeg")
         print("  配乐：composer 已绑定（素材优先，程序垫音兜底）")
     except Exception as _e_cp:                                  # noqa: BLE001
@@ -566,9 +585,10 @@ def main(argv: list[str] | None = None) -> int:
     # ---- 摄影（`camera_operator`，2026-11-08 首次绑定）----
     # 名册声明 `shot.image -> shot.video`；只在视频模式真正渲染片段。
     try:
-        from little_crew.runtime.camera_operator_agent import CameraOperatorAgent
+        from little_crew.runtime.video_operator import render
 
-        stubs["camera_operator"] = CameraOperatorAgent(
+        stubs["camera_operator"] = role_implementation("camera_operator", "rules")(
+            render_clip=render,
             backend="h3" if getattr(args, "h3", False) else "kenburns",
             ffmpeg=getattr(args, "ffmpeg", "") or "ffmpeg")
         print("  摄影：camera_operator 已绑定（kenburns/h3）")
@@ -580,18 +600,14 @@ def main(argv: list[str] | None = None) -> int:
     # **不调模型** —— 断句与停顿是可数的事，让模型重写只会引入抖动。
     if getattr(args, "voice", False):
         try:
-            from little_crew.agent.dialogue_editor_agent import DialogueEditorAgent
-
-            stubs["dialogue_editor"] = DialogueEditorAgent()
+            stubs["dialogue_editor"] = role_implementation("dialogue_editor", "rules")()
             print("  对白编辑：dialogue_editor 已绑定（确定性，不调模型）")
         except Exception as _e_de:                              # noqa: BLE001
             print(f"  ⚠️ dialogue_editor 绑定失败：{type(_e_de).__name__}: {_e_de}")
 
     # ---- 后期统筹（`post_production`，2026-11-13 合并原剪辑师+合成剪辑）----
     try:
-        from little_crew.runtime.post_production import PostProduction as _PostProd
-
-        stubs["post_production"] = _PostProd()
+        stubs["post_production"] = role_implementation("post_production", "rules")()
         print("  后期统筹：post_production 已绑定（确定性，不调模型）")
     except Exception as _e_pp:                                # noqa: BLE001
         print(f"  ⚠️ 后期统筹装配失败：{type(_e_pp).__name__}: {_e_pp}")
@@ -601,13 +617,12 @@ def main(argv: list[str] | None = None) -> int:
     # 与文风编辑一样**跨族**：审查方不能与生成方同族。
     if getattr(args, "llm", False):
         try:
-            from little_crew.agent.critic_llm import CriticLlm as _CL
             from little_crew.runtime.model_family import pick_judge as _pj
 
             _rb_pick = _pj(args.llm_model)
             if _rb_pick["ok"]:
-                stubs["review_board"] = _CL(
-                    "review_board", client=LlmClient(_rb_pick["model"]))
+                stubs["review_board"] = role_implementation("review_board", "llm")(
+                    client=LlmClient(_rb_pick["model"]))
                 print(f"  成片整体审：review_board 已绑定"
                       f"（{_rb_pick['model']} / 跨族）")
             else:
@@ -623,9 +638,7 @@ def main(argv: list[str] | None = None) -> int:
     # 后果：① 分镜拿不到预算 ② 接口清单的「预算偏差」永远没有输入
     #      （真跑里 `inputs.planScenes = 0` 才被发现）。
     if args.llm:
-        from little_crew.agent.director_llm import DirectorLlm
-
-        stubs["director"] = DirectorLlm(client=LlmClient(args.llm_model))
+        stubs["director"] = role_implementation("director", "llm")(client=LlmClient(args.llm_model))
         print("  导演：**真实 LLM**（产出 episode.plan，喂给分镜师的预算）")
 
     if not args.llm:
@@ -644,9 +657,9 @@ def main(argv: list[str] | None = None) -> int:
                         "dramaturge": "mimo", "story_editor": "glm",
                         "review_board": "qwen"})
     # 质检员（2026-11-12）：看图判崩没崩，产物 `qc.report` 由 run() 消费。
-    # 实现放在 `review/qc_inspector.py`（它要调 vision_review；放 agent/ 会反向依赖）。
+    # 装配时把单镜视觉检查注入场记职位。
     try:
-        from little_crew.review.qc_inspector import QcInspector as _QC
+        from little_crew.review.vision_review import review
 
         _qc_client = None
         if args.llm:
@@ -656,8 +669,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print("  质检员：未绑（没有 LLM 客户端，视觉闸退回直调）")
         if _qc_client is not None:
-            stubs["continuity_supervisor"] = _QC(client=_qc_client,
-                                        max_shots=int(getattr(args, "vision_max", 12) or 12))
+            stubs["continuity_supervisor"] = role_implementation("continuity_supervisor", "vision")(
+                review_images=review, client=_qc_client,
+                max_shots=media["vision_max_shots"])
     except Exception as _e_qc0:                                # noqa: BLE001
         print(f"  ⚠️ 质检员装配失败：{type(_e_qc0).__name__}: {_e_qc0}")
 
@@ -752,38 +766,41 @@ def main(argv: list[str] | None = None) -> int:
     # ---------- 跑 ----------
     runner = _Runner(orch, renderer, episode_id=args.episode_id,
                      title=args.title, backend=backend)
-    runner.voice_enabled = bool(args.voice)
+    apply_media_options(runner, media)
+    runner.checkpoint_inputs = stage_inputs
     # ---- 续跑（2026-11-08）----
     _resume_info = None
     if getattr(args, "from_stage", ""):
         from little_crew.runtime import stage_checkpoint as _sc0
 
-        _wd0 = Path(args.workdir)
+        _wd0 = work
         _chk = _sc0.check(_wd0, args.from_stage,
-                          inputs={"episodeId": args.episode_id})
+                          inputs=stage_inputs)
         print(f"  续跑自 {args.from_stage}：{_chk['reason']}")
-        if _chk["ok"]:
+        if _chk["ok"] and _chk["reuse"]:
+            reuse = set(_chk["reuse"])
+
+            def replay(stage, key):
+                return _sc0.payload_of(_wd0, stage, key) if stage in reuse else None
+
             _resume_info = {
                 "from": args.from_stage,
-                "draft": _sc0.payload_of(_wd0, "script", "draft"),
-                "shotList": _sc0.payload_of(_wd0, "storyboard", "shotList"),
-                "irHashes": _sc0.payload_of(_wd0, "render", "irHashes") or {},
-                "irJson": _sc0.payload_of(_wd0, "render", "irJson") or {},
+                "draft": replay("script", "draft"),
+                "shotList": replay("storyboard", "shotList"),
+                "irHashes": replay("render", "irHashes") or {},
+                "irJson": replay("render", "irJson") or {},
                 # 预演产物（2026-11-12）：有就复用，不重跑白模
-                "previs": {"firsts": _sc0.payload_of(_wd0, "previs", "firsts") or {},
-                           "resolution": (_sc0.payload_of(_wd0, "previs", "resolution")
-                                          or [640, 384])},
+                "previs": {"firsts": replay("previs", "firsts") or {},
+                           "resolution": replay("previs", "resolution") or [640, 384]},
                 "reuse": _chk["reuse"], "recompute": _chk["recompute"],
             }
             runner.resume_data = _resume_info
-            runner.force_accept_script = True
             print(f"    复用 {_chk['reuse']} · 重算 {_chk['recompute']}")
         else:
             print("  ⚠️ 续跑条件不满足，改为完整跑一遍")
 
     runner.human_gate_enabled = bool(args.human_gate)
     runner.gate_auto = str(getattr(args, 'gate_auto', '') or '')
-    runner.vision_review_enabled = bool(args.vision_review) and not bool(args.no_vision_review)
 
     runner.character_sheets_enabled = bool(getattr(args, "char_sheets", False))
     runner.character_sheets_limit = int(getattr(args, "char_sheet_limit", 6) or 6)
@@ -796,8 +813,8 @@ def main(argv: list[str] | None = None) -> int:
 
     runner.target_seconds = float(getattr(args, "target_seconds", 0.0) or 0.0)
     runner.shots_target = int(getattr(args, "shots_target", 0) or 0)
-    runner.vision_max_shots = int(getattr(args, "vision_max", 12) or 12)
     _th = _set_th(float(getattr(args, "script_threshold", 0.0) or 0.0))
+    runner.script_threshold = _th or None
     if _th > 0:
         print(f"  剧本阈值：{_th:.0f}（默认 65；阻断级意见仍照旧阻断）")
     runner.style_hint = str(getattr(args, "style_hint", "") or "")
@@ -862,8 +879,9 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as _e_cam:                              # noqa: BLE001
         print(f"  ⚠️ 相机参数无效：{_e_cam}")
 
-    runner.scene_views_enabled = bool(getattr(args, "scene_views", False))
-    runner.scene_views_hero_max = int(getattr(args, "scene_views_hero_max", 2) or 2)
+    runner.scene_views_enabled = args.scene_views and not args.dry_run
+    runner.scene_concepts_enabled = args.scene_concepts and not args.dry_run
+    runner.scene_views_hero_max = args.scene_views_hero_max
     from little_crew.runtime.run_options import parse_scene_tiers as _pst
     runner.scene_views_tiers = _pst(getattr(args, "scene_views_tiers", ""))
     runner.scene_views_llm = not bool(getattr(args, "scene_views_no_llm", False))
@@ -915,11 +933,13 @@ def main(argv: list[str] | None = None) -> int:
     runner.stop_after = str(args.stop_after or "")
     if runner.stop_after:
         print(f"  ⏸ 按要求停在「{runner.stop_after}」后")
+    from little_crew.config import blender_endpoint, blender_executable
+
     runner.blender_exe = str(args.blender or "")
     runner.use_white_model = bool(args.use_white_model)
     runner.comfy_input_dir = (Path(args.comfy_input) if args.comfy_input else None)
-    if args.use_white_model and not args.blender:
-        print("  ⚠️ --use-white-model 需要 --blender（否则渲不出控制图）")
+    if args.use_white_model and not (blender_executable(runner.blender_exe) or blender_endpoint()):
+        print("  ⚠️ --use-white-model 需要配置 Blender 白模服务，或传入 --blender")
     if args.use_white_model and not args.comfy_input:
         print("  ⚠️ --use-white-model 需要 --comfy-input（控制图必须投放进 ComfyUI 的 input/）")
     if args.video_mode:
@@ -955,17 +975,7 @@ def main(argv: list[str] | None = None) -> int:
     #
     # 所以这里捕获三类收尾：Ctrl+C、异常、主动停（`--stop-after`）。
     try:
-        # ---- 剧本来源（2026-11-14）----
-        # 默认内置传说；`--story-file` 换成任意 UTF-8 剧本文本（[场N] 格式）。
-        _src = LAVENDER_LEGEND
-        if getattr(args, "story_file", ""):
-            _sf = Path(args.story_file)
-            if not _sf.is_file():
-                print(f"  ❌ 剧本文件不存在：{_sf}")
-                return 1
-            _src = _sf.read_text(encoding="utf-8")
-            print(f"  剧本来源：{_sf}（{len(_src)} 字，{_src.count('[场')} 场）")
-        res = runner.run(_src, limit=args.limit)
+        res = runner.run(source, limit=args.limit)
     except (KeyboardInterrupt, StopRequested) as exc:
         from little_crew.runtime.episode import StopRequested as _SR  # noqa: F401
         from little_crew.runtime.partial_report import (
@@ -1173,6 +1183,9 @@ def main(argv: list[str] | None = None) -> int:
     # 与产品 CLI 共用同一份实现（`runtime.episode.write_delivery`）——
     # 报告页按 `<work>/delivery/` 读三份文件，两边必须一致（审计 M-28）。
     out_dir = write_delivery(work, result=res, manifest=m, evidence=ev)
+    report = work / "report" / "index.html"
+    if report.is_file():
+        print(f"  交付报告：{report.resolve()}")
 
     print()
     print("=" * 78)

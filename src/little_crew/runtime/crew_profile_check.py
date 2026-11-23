@@ -53,7 +53,7 @@ def main() -> int:
     check("A4 ★★★ 商用模式手删合规官 -> 拒绝",
           (not r_bad["ok"]) and any("合规官" in e for e in r_bad["errors"]), "")
     check("A5 ★★★ MANDATORY 由名册 spec.mandatory 派生（单一真源）",
-          CP.MANDATORY == ("screenwriter", "storyboard_artist")
+          CP.MANDATORY == ("screenwriter", "storyboard_artist", "first_frame_designer")
           and CP.MANDATORY == tuple(
               s.agent_id for s in DEFAULT_ROSTER
               if getattr(s, "mandatory", False)), str(CP.MANDATORY))

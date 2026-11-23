@@ -99,7 +99,7 @@ def card_hash(card: Mapping[str, Any] | None) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
 
 
-def load(base: str | Path) -> dict[str, Any]:
+def load(base: str | Path, *, strict: bool = False) -> dict[str, Any]:
     """读 series.json；不存在返回空台账。"""
     p = Path(str(base)) / "series.json"
     if not p.is_file():
@@ -108,8 +108,12 @@ def load(base: str | Path) -> dict[str, Any]:
                 "usage": [], "createdAt": ""}
     try:
         d = json.loads(p.read_text(encoding="utf-8"))
-        return d if isinstance(d, dict) else {}
-    except Exception:                                        # noqa: BLE001
+        if not isinstance(d, dict):
+            raise ValueError("series.json 必须是 JSON 对象")
+        return d
+    except (OSError, ValueError):
+        if strict:
+            raise
         return {"schema": SCHEMA, "episodes": [], "scenes": {}, "cast": {},
                 "usage": []}
 
@@ -244,14 +248,14 @@ def _lock(base: str | Path, timeout_s: float = LOCK_TIMEOUT_S):
 
 
 def locked_merge(base: str | Path, mutate: Callable[[dict[str, Any]], Any],
-                 *, timeout_s: float = LOCK_TIMEOUT_S) -> dict[str, Any]:
+                 *, timeout_s: float = LOCK_TIMEOUT_S, strict: bool = False) -> dict[str, Any]:
     """锁内"读最新 → mutate → 原子写回"，返回合并结果。
 
     ``mutate(data)`` 可原地改 dict，也可返回一个新 dict（返回 Mapping 时以它为准）。
     mutate/写盘抛异常时：锁一定释放、文件保持旧完整内容（原子写保证）。
     """
     with _lock(base, timeout_s=timeout_s) as info:
-        data = load(base)
+        data = load(base, strict=strict)
         out = mutate(data)
         if isinstance(out, Mapping):
             data = dict(out)
@@ -422,9 +426,14 @@ def summary(data: Mapping[str, Any]) -> dict[str, Any]:
     for v in scenes.values():
         if isinstance(v, Mapping):
             tiers[int(v.get("tier") or 1)] = tiers.get(int(v.get("tier") or 1), 0) + 1
-    return {"seriesId": data.get("seriesId"), "episodes": len(data.get("episodes") or ()),
+    result = {"seriesId": data.get("seriesId"), "episodes": len(data.get("episodes") or ()),
             "scenes": len(scenes), "cast": len(cast), "tiers": tiers,
             "usage": len(data.get("usage") or ())}
+    if "budget" in data:
+        from little_crew.runtime.series_budget import snapshot
+
+        result["budget"] = snapshot(data)
+    return result
 
 
 # ---------------------------------------------------------------------------

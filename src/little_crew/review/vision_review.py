@@ -120,28 +120,65 @@ def _desc_of(s) -> str:
     return ""
 
 
-def review(shots, images, *, client, max_shots: int = DEFAULT_MAX_SHOTS) -> dict:
+def _field(shot, attr: str, key: str):
+    return shot.get(key) if isinstance(shot, dict) else getattr(shot, attr, None)
+
+
+def _sample(available, maximum: int, priority_shots) -> set[int]:
+    """优先覆盖各场首镜，再分配给重拍镜和人物特写。"""
+    if maximum <= 0 or len(available) <= maximum:
+        return set(available)
+    scene_first: dict[str, int] = {}
+    for index, (shot, _, _) in available.items():
+        scene = str(_field(shot, "scene_id", "sceneId") or "")
+        if scene:
+            scene_first.setdefault(scene, index)
+    first = list(scene_first.values())
+    if len(first) >= maximum:
+        if maximum == 1:
+            return {first[0]}
+        return {first[round(i * (len(first) - 1) / (maximum - 1))]
+                for i in range(maximum)}
+
+    selected = set(first)
+    priority = set(priority_shots)
+
+    def risk(index):
+        shot, sid, _ = available[index]
+        size = str(_field(shot, "shot_size", "shotSize") or "").lower()
+        close = ("close" in size or size in {"cu", "mcu", "ecu", "近景", "特写"})
+        return sid not in priority, not (close and bool(_field(shot, "characters", "characters")))
+
+    remaining = sorted((i for i in available if i not in selected), key=risk)
+    return selected.union(remaining[:maximum - len(selected)])
+
+
+def review(shots, images, *, client, max_shots: int = DEFAULT_MAX_SHOTS,
+           priority_shots=()) -> dict:
     """逐镜看。`images`: `{shotId: path}`。返回可落盘的结论。"""
     rows, findings = [], []
     todo = list(shots or ())
-    seen = 0
-    for s in todo:
-        sid = str(getattr(s, "shot_id", s.get("shotId") if isinstance(s, dict) else "?"))
-        desc = _desc_of(s)
-        if max_shots and seen >= max_shots:
-            rows.append({"shotId": sid, "reviewed": False, "reason": "超出本次上限"})
-            continue
+    shots_with_ids = [(s, str(_field(s, "shot_id", "shotId") or "?")) for s in todo]
+    available = {}
+    for i, (s, sid) in enumerate(shots_with_ids):
         path = images.get(sid)
-        if not path or not Path(str(path)).is_file():
-            rows.append({"shotId": sid, "reviewed": False, "reason": "没有图"})
+        if path and Path(path).is_file():
+            available[i] = (s, sid, Path(path))
+    selected = _sample(available, max_shots, priority_shots)
+
+    for i, (s, sid) in enumerate(shots_with_ids):
+        scene = str(_field(s, "scene_id", "sceneId") or "")
+        row = {"shotId": sid, "sceneId": scene, "sampled": i in selected, "reviewed": False}
+        if i not in selected:
+            row["reason"] = "超出本次上限" if i in available else "没有图"
+            rows.append(row)
             continue
-        seen += 1
-        r = _ask(client, Path(str(path)), desc)
-        row = {"shotId": sid, "reviewed": bool(r.get("ok")),
+        r = _ask(client, available[i][2], _desc_of(s))
+        row.update({"reviewed": bool(r.get("ok")),
                "blank": r.get("blank"), "faces": r.get("faces"),
                "matches": r.get("matches"), "problems": r.get("problems") or [],
                "attempts": int(r.get("attempts") or 1),
-               "error": r.get("error") or ""}
+               "error": r.get("error") or ""})
         rows.append(row)
         if not r.get("ok"):
             continue
@@ -159,6 +196,11 @@ def review(shots, images, *, client, max_shots: int = DEFAULT_MAX_SHOTS) -> dict
     reviewed = [r for r in rows if r["reviewed"]]
     return {"kind": "vision.review", "rows": rows, "findings": findings,
             "reviewedCount": len(reviewed), "total": len(todo),
+            "sampled": [row["shotId"] for row in rows if row["sampled"]],
+            "sampledScenes": list(dict.fromkeys(row["sceneId"] for row in rows
+                                                if row["sampled"] and row["sceneId"])),
+            "reviewedScenes": list(dict.fromkeys(row["sceneId"] for row in reviewed if row["sceneId"])),
+            "totalScenes": len({row["sceneId"] for row in rows if row["sceneId"]}),
             "skipped": len(rows) - len(reviewed),
             "errors": sum(1 for r in rows if r.get("error")),
             "notJudged": ["美不美", "角色像不像同一个人（需相似度模型）",

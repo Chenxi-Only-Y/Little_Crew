@@ -45,7 +45,7 @@ PARTIAL_NAME = "run.report.partial.json"
 #: 更要紧的是：**"已完成"要按实际 trace 算，不能按这张表的顺序算**。
 STAGES: tuple[tuple[str, str], ...] = (
     ("script", "剧本闭环"),
-    ("director", "导演定调"),
+    ("director", "单集拍摄规划"),
     ("art", "美术设定"),
     ("lighting", "灯光方案"),
     ("storyboard", "分镜"),

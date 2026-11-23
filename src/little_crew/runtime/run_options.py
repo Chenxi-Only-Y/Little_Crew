@@ -26,7 +26,6 @@ pick_main_backend(render_model)  # 主渲染用哪个模型/后端（本地 or �
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -38,7 +37,6 @@ _RUNNER_ATTRS: dict[str, Any] = {
     "render_path": "local",
     "cloud_model": "",
     "compare_local": False,
-    "vision_max_shots": 12,
     "cover_enabled": False,
     "cover_mode": "poster",
     "cover_variants": 2,
@@ -137,12 +135,17 @@ def apply_anchor_appearance(runner: Any, items: Any) -> dict[str, Any]:
             "styleHint": len(str(runner.style_hint or ""))}
 
 
-def set_script_threshold(value: float) -> float:
-    """设置剧本阈值（0 = 不设，沿用默认 65）。返回实际生效值。"""
+def _normalize_threshold(value: float) -> float:
+    """验证任务级阈值。0 保留进程默认值。"""
     th = float(value or 0.0)
-    if th > 0:
-        os.environ["LITTLE_CREW_SCRIPT_THRESHOLD"] = str(th)
+    if not 0 <= th <= 100:
+        raise ValueError("剧本阈值必须在 0 到 100 之间")
     return th
+
+
+def set_script_threshold(value: float) -> float:
+    """兼容旧版参数归一入口。阈值随任务传递。"""
+    return _normalize_threshold(value)
 
 
 def _camera_of(focal: str = "", aperture: str = "", body: str = "",
@@ -253,6 +256,25 @@ def _load_scene_cards(value: Any) -> dict[str, Any]:
     return {k: v for k, v in out.items() if v}
 
 
+def media_options(*, voice: bool = False, vision_review: bool = False,
+                  vision_model: str = "", vision_max: int = 12,
+                  lipsync: bool = False, validate: bool = True) -> dict[str, Any]:
+    """配音与视觉闸的共用参数和前置条件。"""
+    maximum = int(vision_max)
+    if maximum < 0:
+        raise ValueError("视觉抽检上限不能小于 0（0 表示全审）")
+    if validate and lipsync and not voice:
+        raise ValueError("口型同步需要启用对白配音（CLI --voice，HTTP voice: true）")
+    return {"voice_enabled": bool(voice), "vision_review_enabled": bool(vision_review),
+            "vision_model": str(vision_model or "").strip(), "vision_max_shots": maximum}
+
+
+def apply_media_options(runner: Any, options: Mapping[str, Any]) -> None:
+    for key, default in (("voice_enabled", False), ("vision_review_enabled", False),
+                         ("vision_model", ""), ("vision_max_shots", 12)):
+        setattr(runner, key, options.get(key, default))
+
+
 def normalize(*, cast_anchors: Iterable[str] | Mapping[str, str] | None = None,
               style_hint: str = "",
               render_path: str = "local",
@@ -273,9 +295,11 @@ def normalize(*, cast_anchors: Iterable[str] | Mapping[str, str] | None = None,
               char_sheets: bool = False, char_sheet_style: str = "",
               char_sheet_proportion: str = "adult",
               char_sheet_refine: bool = False, char_sheet_qc: bool = False,
+              voice: bool = False, vision_review: bool = False, vision_model: str = "",
               vision_max: int = 12, script_threshold: float = 0.0,
               compare_local: bool = False,
               scene_views: bool = False,
+              scene_concepts: bool = False,
               ) -> dict[str, Any]:
     """解析 + 校验 + （锚点存在时）**自动注入外观**。返回可直接应用的选择字典。"""
     path = str(render_path or "local").strip().lower() or "local"
@@ -294,7 +318,9 @@ def normalize(*, cast_anchors: Iterable[str] | Mapping[str, str] | None = None,
         "cloud_model": str(render_model or ""),
         "compare_local": bool(compare_local),
         "scene_views": bool(scene_views),
-        "vision_max_shots": int(vision_max or 12),
+        "scene_concepts": bool(scene_concepts),
+        **media_options(voice=voice, vision_review=vision_review,
+                        vision_model=vision_model, vision_max=vision_max, validate=False),
         "cover_enabled": bool(cover),
         "cover_mode": str(cover_mode or "poster"),
         "cover_variants": int(cover_variants or 2),
@@ -318,7 +344,7 @@ def normalize(*, cast_anchors: Iterable[str] | Mapping[str, str] | None = None,
         "character_sheet_proportion": str(char_sheet_proportion or "adult"),
         "character_sheet_refine": bool(char_sheet_refine),
         "character_sheet_qc": bool(char_sheet_qc),
-        "script_threshold": float(script_threshold or 0.0),
+        "script_threshold": _normalize_threshold(script_threshold),
     }
 
 
@@ -329,17 +355,18 @@ def apply_options(runner: Any, opts: Mapping[str, Any]) -> dict[str, Any]:
             setattr(runner, attr, opts.get(attr, default))
         except Exception:                                     # noqa: BLE001
             continue
+    apply_media_options(runner, opts)
     # 角色锚点（覆盖/补充库里发现的锚点）
     runner.cast_anchors = dict(opts.get("cast_anchors") or {})
     runner.camera_default = dict(opts.get("camera_default") or {}) or None
     runner.camera_map = dict(opts.get("camera_map") or {}) or None
     runner.scene_cards = dict(opts.get("scene_cards") or {}) or None
     runner.scene_views_enabled = bool(opts.get("scene_views"))
+    runner.scene_concepts_enabled = bool(opts.get("scene_concepts"))
     runner.costume_map = dict(opts.get("costume_map") or {}) or None
     # 剧本阈值：只放宽分数线（阻断级意见/硬约束照旧阻断）
-    th = float(opts.get("script_threshold") or 0.0)
-    if th > 0:
-        os.environ["LITTLE_CREW_SCRIPT_THRESHOLD"] = str(th)
+    th = _normalize_threshold(opts.get("script_threshold") or 0.0)
+    runner.script_threshold = th or None
     return {"castAnchors": sorted((opts.get("cast_anchors") or {}).keys()),
             "anchorAppearances": len(opts.get("anchorAppearances") or ()),
             "styleHint": bool(opts.get("style_hint")),
@@ -350,11 +377,16 @@ def apply_options(runner: Any, opts: Mapping[str, Any]) -> dict[str, Any]:
             "cover": bool(opts.get("cover_enabled")),
             "charSheets": bool(opts.get("character_sheets_enabled")),
             "scriptThreshold": th,
+            "voice": bool(runner.voice_enabled),
+            "visionReview": {"enabled": bool(runner.vision_review_enabled),
+                             "maxShots": runner.vision_max_shots,
+                             "model": runner.vision_model},
             "lipsync": {"enabled": bool(opts.get("lipsync_enabled")),
                         "resolution": str(opts.get("lipsync_resolution") or "480P")},
             "camera": dict(opts.get("camera_default") or {}),
             "sceneCards": len(opts.get("scene_cards") or {}),
             "sceneViews": bool(opts.get("scene_views")),
+            "sceneConcepts": bool(opts.get("scene_concepts")),
             "costumes": len(opts.get("costume_map") or {})}
 
 

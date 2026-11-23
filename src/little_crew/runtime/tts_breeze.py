@@ -168,24 +168,22 @@ def _fail(reason: str, voice: str) -> dict:
             "error": reason, "bytes": 0, "sha256": ""}
 
 
-#: 服务端地址（`breeze-server` 的 OpenAI 兼容接口）
-SERVER_ENV = "BREEZE_TTS_ENDPOINT"
-DEFAULT_SERVER = "http://127.0.0.1:8110"
-
-
 def server_endpoint() -> str:
-    import os
+    from little_crew.config import breeze_tts_endpoint
 
-    return (os.environ.get(SERVER_ENV) or DEFAULT_SERVER).rstrip("/")
+    return breeze_tts_endpoint()
 
 
 def server_alive(timeout_s: float = 2.0) -> bool:
     """服务端在不在（`/health`）。**失败不抛**：这是探测。"""
+    endpoint = server_endpoint()
+    if not endpoint:
+        return False
     try:
         import json as _j
         import urllib.request as _u
 
-        with _u.urlopen(f"{server_endpoint()}/health", timeout=timeout_s) as r:
+        with _u.urlopen(f"{endpoint}/health", timeout=timeout_s) as r:
             return bool(_j.loads(r.read().decode("utf-8", "replace")).get("status") == "ok")
     except Exception:  # noqa: BLE001
         return False
@@ -226,6 +224,9 @@ def synth_server(text: str, out_wav, *, voice: str = "", instruction: str = "",
     import urllib.request as _ur
     from pathlib import Path as _P
 
+    endpoint = server_endpoint()
+    if not endpoint:
+        return _fail("未配置 HTTP 配音服务，请在设置里添加配音地址", voice)
     body = {"input": str(text), "response_format": "wav"}
     if voice:
         body["voice"] = str(voice)
@@ -234,11 +235,13 @@ def synth_server(text: str, out_wav, *, voice: str = "", instruction: str = "",
     if seed is not None:
         body["seed"] = int(seed)
     req = _ur.Request(
-        f"{server_endpoint()}/v1/audio/speech",
+        f"{endpoint}/v1/audio/speech",
         data=_json.dumps(body, ensure_ascii=False).encode("utf-8"),
         headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with _ur.urlopen(req, timeout=300) as r:
+        from little_crew import net
+
+        with net.urlopen(req, timeout=300) as r:
             data = r.read()
     except _ue.HTTPError as e:
         return {"ok": False, "seconds": 0.0,

@@ -57,18 +57,36 @@ def rework_targets(*, run_stage, draft, defects, shots, max_scenes: int = 3,
         return {"ok": True, "skipped": True, "reason": "没有 error 级缺陷", "shots": tuple(shots)}
 
     targets = _rw.select_targets(defects)
-    scenes = list(targets.get("scenes") or ())
-    if not scenes:
-        return {"ok": True, "skipped": True, "reason": "缺陷没有场级目标", "shots": tuple(shots)}
-    if len(scenes) > max_scenes:
-        scenes = scenes[:max_scenes]
-
     by_id = {}
     for sc in (getattr(draft, "scenes", ()) or ()):
         sid = str(sc.get("scene_id") or sc.get("id") or "")
         if sid:
             by_id[sid] = sc
 
+    by_shot = {str(getattr(shot, "shot_id", "")): str(getattr(shot, "scene_id", ""))
+               for shot in shots}
+    scenes = list(targets.get("scenes") or ())
+    scenes.extend(by_shot.get(sid, "") for sid in targets.get("shots", ()))
+
+    def scene_number(scene_id):
+        import re
+
+        match = re.search(r"(?:^S?|[-_]S?)([0-9]+)$", scene_id, re.IGNORECASE)
+        return int(match[1]) if match else None
+
+    resolved = []
+    for sid in filter(None, scenes):
+        if sid not in by_id:
+            number = scene_number(sid)
+            matches = [key for key in by_id if number is not None and scene_number(key) == number]
+            sid = matches[0] if len(matches) == 1 else sid
+        if sid not in resolved:
+            resolved.append(sid)
+    scenes = resolved[:max_scenes]
+    if not scenes:
+        return {"ok": True, "skipped": True, "reason": "缺陷没有场级目标", "shots": tuple(shots)}
+
+    original = get_shots() if get_shots is not None else None
     new_shots, reworked, failed = [], [], []
     for sid in scenes:
         scene = by_id.get(sid)
@@ -113,11 +131,11 @@ def rework_targets(*, run_stage, draft, defects, shots, max_scenes: int = 3,
         reworked.append(sid)
 
     merged = _rw.merge_reworked(shots, new_shots, {"scenes": reworked, "shots": []})
-    if put_back is not None and reworked:
+    if put_back is not None and original is not None:
         try:
-            sl = get_shots() if get_shots is not None else None
-            if sl is not None:
-                put_back(dataclasses.replace(sl, shots=tuple(merged)))
+            put_back(dataclasses.replace(
+                original, shots=tuple(merged),
+                total_seconds=sum(float(s.duration_sec) for s in merged)))
         except Exception:                                    # noqa: BLE001
             pass
 

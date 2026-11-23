@@ -190,6 +190,7 @@ def join_wavs(paths, out_path, gaps) -> dict:
     不该让核心层依赖外部命令（而且比调进程快得多）。
     """
     import wave
+    from pathlib import Path
 
     paths = [str(x) for x in (paths or ()) if x]
     if not paths:
@@ -276,11 +277,10 @@ def synth_with_pauses(text, out_path, *, synth, voice="", instruction="",
                 "error": "synth-说成功但没产出文件"}
         r.setdefault("segments", 1)
         if r.get("ok") and _tail > 0:
-            append_silence(out_path, _tail)
-            if not Path(str(out_path)).is_file():
+            tail = append_silence(out_path, _tail)
+            if not tail["ok"]:
                 return {"ok": False, "seconds": 0.0,
-                    "error": "join-没有产出文件", "segments": len(parts),
-                    "sha256": ""}
+                        "error": tail["error"], "segments": 1, "sha256": ""}
             r["seconds"] = round(float(r.get("seconds") or 0) + _tail, 3)
             r["tailPauseSeconds"] = _tail
         return r
@@ -313,7 +313,10 @@ def synth_with_pauses(text, out_path, *, synth, voice="", instruction="",
             return {"ok": False, "seconds": 0.0, "error": j.get("error", ""),
                     "segments": len(parts), "sha256": ""}
         if _tail > 0:
-            append_silence(out_path, _tail)
+            tail = append_silence(out_path, _tail)
+            if not tail["ok"]:
+                return {"ok": False, "seconds": 0.0, "error": tail["error"],
+                        "segments": len(parts), "sha256": ""}
         return {"ok": True,
                 "seconds": round(j["seconds"] + _tail, 3),
                 "voiceseconds": round(total, 3),

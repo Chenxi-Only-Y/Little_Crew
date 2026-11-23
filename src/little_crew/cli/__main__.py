@@ -180,10 +180,14 @@ def build_parser() -> argparse.ArgumentParser:
                     help="造型覆盖 JSON（{shotId/sceneId: variant}）")
     se.add_argument("--scene-cards", default="", dest="scene_cards",
                     help="场景卡 JSON 文件（跨集复用/手工固定场景）")
+    se.add_argument("--series-dir", default="", help="沿用指定系列台账的预算")
+    se.add_argument("--scene-concepts", action="store_true",
+                    help="云端逐场终稿概念图（每场一张）")
     se.add_argument("--camera-map", default="", dest="camera_map",
                     help="按镜头/场次覆盖的相机 JSON 文件")
+    se.add_argument("--voice", action="store_true", help="启用对白配音")
     se.add_argument("--lipsync", action="store_true",
-                    help="口型视频通道（¥0.5/秒@480P；需要 DASHSCOPE_API_KEY）")
+                    help="口型视频通道（需要 --voice 和 DASHSCOPE_API_KEY）")
     se.add_argument("--lipsync-resolution", default="480P", choices=("480P", "720P"),
                     dest="lipsync_resolution")
     se.add_argument("--lipsync-max-shots", type=int, default=0, dest="lipsync_max_shots")
@@ -200,6 +204,8 @@ def build_parser() -> argparse.ArgumentParser:
     se.add_argument("--script-threshold", type=float, default=0.0,
                     dest="script_threshold",
                     help="剧本通过阈值（0=默认 65；60s 无对白短片建议 55）")
+    se.add_argument("--vision-review", action="store_true", help="启用单镜视觉抽检")
+    se.add_argument("--vision-model", default="", help="直调视觉闸使用的模型")
     se.add_argument("--vision-max", type=int, default=12, dest="vision_max",
                     help="视觉闸最多抽检几镜（默认 12）")
     # ---- 真实 LLM 剧组（2026-11-14）：默认关闭，开了才花钱 ----
@@ -212,6 +218,7 @@ def build_parser() -> argparse.ArgumentParser:
                     dest="llm_critic_model")
     se.add_argument("--llm-director", action="store_true", dest="llm_director")
     se.add_argument("--llm-previs", action="store_true", dest="llm_previs")
+    se.add_argument("--blender", default="", help="白模预演用的 Blender 可执行文件")
     se.add_argument("--llm-art", action="store_true", dest="llm_art")
     se.add_argument("--llm-compliance", action="store_true", dest="llm_compliance",
                     help="合规官用视觉模型做内容初审（默认只做授权+交付审计）")
@@ -237,6 +244,9 @@ def build_parser() -> argparse.ArgumentParser:
     sb.add_argument("--limit", type=int, default=0)
     sb.add_argument("--no-gate", action="store_true")
     sb.add_argument("--server", default="http://127.0.0.1:8787")
+    sb.add_argument("--allow-reuse", action="store_true", help="允许复用已完成的其他集输出目录")
+    sb.add_argument("--series-dir", default="", help="服务端的系列台账目录")
+    sb.add_argument("--scene-concepts", action="store_true", help="云端逐场终稿概念图")
     sb.add_argument("--json", action="store_true")
 
     stp = sub.add_parser("status", help="查某次运行的状态")

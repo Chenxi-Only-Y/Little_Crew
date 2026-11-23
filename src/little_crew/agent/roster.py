@@ -42,8 +42,8 @@
 
 注册表驱动（2026-11-18，B1 全职业插件化）
 ----------------------------------------
-19 个核心职位已从本模块**迁出**到 `plugins/core_crew.py`，通过插件
-`PluginManifest.positions` 声明；本模块不再硬编码任何 `AgentSpec`：
+19 个核心职位由 `agent/roles/core_crew.py` 汇总，声明和执行入口由
+对应职位模块维护。名册通过 `PluginManifest.positions` 读取职位：
 
   · `DEFAULT_ROSTER`：默认单集名册快照（19 条）—— 由**注册表中
     `default_roster=True` 的插件职位**构建，保留给既有 17 处导入（向后兼容）
@@ -96,7 +96,7 @@ __all__ = [
 #
 # 导入期 `ensure_default_plugins()` 注册 `core_crew`（19 职位，默认名册）。
 # 注意循环导入：本模块 -> `plugin`（机制层，root-level 豁免）-> importlib
-# 加载 `plugins/core_crew` -> 它只 import `agent/crew_spec`（不 import 本模块）
+# 加载默认职位插件时使用 crew_spec 类型，避免反向导入名册。
 # -> 无环。冒烟：`python -c "import little_crew.agent.roster"`。
 ensure_default_plugins()
 
@@ -119,16 +119,14 @@ def positions() -> tuple[AgentSpec, ...]:
     return tuple(get_registry().positions())
 
 
-#: **代码产出**的产物（不是任何职位交付的）：`shot.image` 由渲染通道产出。
-#: 2026-11-12 删掉「摄影指导」后，这条是"出图不是职位判断"的显式记录。
+#: 由运行时代码直接交付的产物。
 CODE_OUTPUTS: frozenset = frozenset({
-    "shot.image",          # 渲染通道出图
     "episode.master",      # 成片：由 runtime 的成片阶段（ffmpeg）产出
     "delivery.evidence",   # 交付证据链：由 runtime 的交付阶段产出
 })
 
 #: 由**代码**消费的产物：渲染通道取 `previs.layouts` 当控制图。
-CODE_CONSUMED: frozenset = frozenset({"previs.layouts", "post.plan"})
+CODE_CONSUMED: frozenset = frozenset({"previs.layouts", "post.plan", "script.planning"})
 
 
 # ==========================================================================
@@ -199,10 +197,7 @@ def _exec_tools() -> list[ToolSpec]:
             idempotency_key_field="idempotencyKey",
             est_ms=21_000,
             requires_gpu=True,
-            # **2026-11-12 从「摄影指导」降级而来**：出图是通道执行
-            # （`runtime/render.py`），不是某个职位的判断。
-            # 删掉那个职位后，`shot.image` 作为**代码能力**留在这里，
-            # 这样 `director.consumes` 仍能解析，而名册里不再有"摄影指导"。
+            # 由渲染通道执行。首帧设计师负责的职位能力是 shot.first_frame。
         ),
         ToolSpec(
             name="ffmpeg.assemble",
@@ -229,6 +224,13 @@ def build_registry(roster: Sequence[AgentSpec] = DEFAULT_ROSTER,
     reg = CapabilityRegistry()
     for spec in roster:
         reg.register_agent(spec.manifest())
+    if any(spec.agent_id == "script_planner" for spec in roster):
+        from little_crew.agent.roles.core_crew import LEGACY_REVIEWERS
+
+        declared = {spec.agent_id for spec in roster}
+        for agent_id, module in LEGACY_REVIEWERS.items():
+            if agent_id not in declared:
+                reg.register_agent(module.SPEC.manifest())
     if register_tools:
         for tool in _exec_tools():
             reg.register_tool(tool)
@@ -291,7 +293,7 @@ def validate_roster(roster: Sequence[AgentSpec] = DEFAULT_ROSTER) -> list[str]:
     directors = [s for s in roster if s.department is Department.DIRECTOR]
     if len(directors) != 1:
         problems.append(
-            f"应有且仅有一个「导演」（Department.DIRECTOR），实得 {len(directors)} 个"
+            f"应有且仅有一个「导演助理」（Department.DIRECTOR），实得 {len(directors)} 个"
         )
 
     # 3) 依赖闭合

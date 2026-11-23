@@ -48,7 +48,6 @@ __all__ = [
     "ArtifactRef",
     "JobHandle",
     "ProgressEvent",
-    "Artifact",
     "ChannelError",
     "ChannelCapabilities",
     "Channel",

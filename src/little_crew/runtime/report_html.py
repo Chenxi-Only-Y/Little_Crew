@@ -261,11 +261,15 @@ def build_report(workdir: Path, *, title: str = "") -> Path:
     cam_plan = _read_json(delivery / "camera_plan.json")
     scene_cards = _read_json(delivery / "scene_cards.json")
     scene_views = _read_json(delivery / "scene_views.json")
+    concepts = _read_json(delivery / "scene_concepts.json")
+    series_budget = _read_json(delivery / "series_budget.json")
     outfits = _read_json(delivery / "outfits_used.json")
     image_calls = _read_json(delivery / "image_calls.json")
     token_usage = _read_json(delivery / "token_usage.json")
     post_plan = _read_json(delivery / "post.plan.json")
     continuity = _read_json(delivery / "continuity_audit.json")
+    visual = _read_json(delivery / "vision_review.json")
+    rework = _read_json(delivery / "vision_rework.json")
 
     outdir = workdir / "report"
     outdir.mkdir(parents=True, exist_ok=True)
@@ -347,11 +351,7 @@ def build_report(workdir: Path, *, title: str = "") -> Path:
     # ---- 需要说明的事 ----
     notes: list[str] = []
     if pv_ok is None:
-        notes.append("本次运行的 <b>previs 记录为空</b> —— "
-                     "它早于 <code>alpha.113</code>（那版才把 "
-                     "<code>art</code>/<code>schedule</code>/<code>previs</code> "
-                     "写进结报告）。白模文件在磁盘上存在（下面能看到），"
-                     "但每个镜头的 <b>reason 没有记录</b>。")
+        notes.append("本次没有白模预演记录。")
     if rep.get("failures"):
         notes.append(f"有 <b>{len(rep['failures'])}</b> 个镜头失败，已单独列在最前。")
     if not hard_txt:
@@ -359,6 +359,37 @@ def build_report(workdir: Path, *, title: str = "") -> Path:
                      "报告只展示能读到的部分。")
     for n in notes:
         A(f"<div class='note'>{n}</div>")
+
+    A("<h2>视觉质检与返工</h2>")
+    if visual:
+        A(f"<p>已审 {_esc(visual.get('reviewedCount', 0))}/{_esc(visual.get('total', 0))} 镜")
+        if visual.get("totalScenes"):
+            A(f" · 覆盖 {len(visual.get('reviewedScenes') or ())}/{_esc(visual['totalScenes'])} 场")
+        A("</p>")
+        judged_scenes = "、".join(map(str, visual.get("reviewedScenes") or ()))
+        if judged_scenes:
+            A(f"<p>已审场次 {_esc(judged_scenes)}</p>")
+        with_rows = [row for row in (visual.get("rows") or ()) if isinstance(row, Mapping)]
+        if with_rows:
+            A("<details><summary>逐镜质检记录</summary><table>")
+            A("<tr><th>镜头</th><th>场次</th><th>状态</th></tr>")
+            for row in with_rows:
+                status = "已审" if row.get("reviewed") else row.get("error") or row.get("reason") or "未审"
+                A(f"<tr><td>{_esc(row.get('shotId', ''))}</td>"
+                  f"<td>{_esc(row.get('sceneId', ''))}</td><td>{_esc(status)}</td></tr>")
+            A("</table></details>")
+    else:
+        A("<p>本次没有视觉质检记录。</p>")
+    if rework:
+        for key, label in (("rerendered", "已重画"), ("failed", "重画失败"), ("verified", "已复查")):
+            entries = rework.get(key) or ()
+            if entries:
+                A(f"<p>{_esc(label)} {len(entries)} 镜</p>")
+        for item in rework.get("verified") or ():
+            if isinstance(item, Mapping):
+                state = "复审通过" if item.get("ok") else "仍有问题" if item.get("stillBad") else "未审到"
+                A(f"<p>{_esc(item.get('shotId', ''))} · {state}</p>")
+        A(f"<p><a href='{_esc(_rel(delivery / 'vision_rework.json', outdir))}'>返工证据</a></p>")
 
     # ---- 剧组编制 + 静态流水线图（2026-11-16）----
     A("<h2>剧组编制与流水线</h2>")
@@ -522,6 +553,37 @@ def build_report(workdir: Path, *, title: str = "") -> Path:
                   f"alt='cover'></div>")
         A("</div>")
 
+    if series_budget:
+        A("<h2>系列预算</h2><div class='box'>")
+        if series_budget.get("limitCny") is not None:
+            A(f"<div class='kv'><span>总上限</span><b>¥{_esc(series_budget['limitCny'])}</b></div>")
+        A(f"<div class='kv'><span>估算已用</span><b>¥{_esc(series_budget.get('spentCny', 0))}</b></div>")
+        A(f"<div class='kv'><span>预留</span><b>¥{_esc(series_budget.get('reservedCny', 0))}</b></div>")
+        cap = series_budget.get("tier3SeriesMax")
+        A(f"<div class='kv'><span>全剧 Tier3</span><b>"
+          f"{_esc(series_budget.get('tier3Used', 0))} / {_esc(cap if cap is not None else '不限')}</b></div>")
+        for channel, spent in (series_budget.get("byChannelCny") or {}).items():
+            if spent or channel in (series_budget.get("channelLimitsCny") or {}):
+                A(f"<div class='kv'><span>{_esc(channel)}</span><b>¥{_esc(spent)}</b></div>")
+        A("</div>")
+
+    if isinstance(concepts.get("scenes"), Mapping) and concepts["scenes"]:
+        A("<h2>逐场终稿概念图</h2><div class='grid'>")
+        for sid, row in concepts["scenes"].items():
+            if not isinstance(row, Mapping):
+                continue
+            title = row.get("heading") or sid
+            A(f"<div class='card'><h3>{_esc(title)}</h3>")
+            path = workdir / str(row.get("out") or "")
+            if (row.get("status") in ("generated", "reused") and path.is_file()
+                    and path.resolve().is_relative_to(delivery.resolve())):
+                url = _esc(_rel(path, outdir))
+                A(f"<a href='{url}'><img class='thumb' loading='lazy' src='{url}' alt='{_esc(title)}'></a>")
+            else:
+                A(f"<div class='miss'>{_esc(row.get('reason') or '等待生成')}</div>")
+            A("</div>")
+        A("</div>")
+
     # ---- 场景空间视图（Tier1 空景锚点 / Tier2 四视图，2026-11-17）----
     if scene_views and isinstance(scene_views.get("scenes"), Mapping) and scene_views["scenes"]:
         _sv = scene_views["scenes"]
@@ -541,6 +603,10 @@ def build_report(workdir: Path, *, title: str = "") -> Path:
                 continue
             A("<div class='card'><div class='hd'>")
             A(f"<span class='id'>{_esc(_sid)}</span>")
+            if _sc.get("skipped"):
+                A(f"<span class='tag bad'>已跳过</span></div>"
+                  f"<div class='miss'>{_esc(_sc.get('reason') or '')}</div></div>")
+                continue
             A(f"<span class='tag {'ok' if int(_sc.get('tier') or 1) >= 2 else ''}'>"
               f"Tier{_esc(_sc.get('tier') or 1)}</span>")
             A(f"<span class='tag'>{_esc(len(_sc.get('anchors') or ()))} 锚点</span>")
@@ -637,7 +703,7 @@ def build_report(workdir: Path, *, title: str = "") -> Path:
 
     # ---- 其它阶段 ----
     A("<h2>其它职位</h2><table>")
-    for label, key in (("导演", "director"), ("灯光", "gaffer"),
+    for label, key in (("导演助理", "director"), ("灯光", "gaffer"),
                        ("美术", "art"), ("排期", "schedule")):
         v = rep.get(key)
         state = "有产出" if v else "无"
@@ -656,5 +722,17 @@ def build_report(workdir: Path, *, title: str = "") -> Path:
     A("</main></body></html>")
 
     out = outdir / REPORT_NAME
-    out.write_text("\n".join(parts), encoding="utf-8")
+    import os
+    import tempfile
+
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile("w", dir=outdir, suffix=".tmp", encoding="utf-8",
+                                         delete=False) as handle:
+            tmp = Path(handle.name)
+            handle.write("\n".join(parts))
+        os.replace(tmp, out)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
     return out

@@ -117,6 +117,7 @@ def _skip(reason: str) -> int:
     print(f"  {reason}")
     print()
     print("  这不是失败。本测试需要真实 ComfyUI 服务，无服务时跳过。")
+    print("结果：SKIP")
     return 0
 
 

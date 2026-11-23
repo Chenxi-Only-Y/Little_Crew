@@ -163,12 +163,20 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         wd = Path(td)
         (wd / "delivery").mkdir()
-        _w(wd / "delivery" / "run.report.json", {"episodeId": "OLD", "ok": False})
-        page = build_report(wd)
+        from little_crew.runtime.episode import write_delivery
+
+        _w(wd / "delivery" / "vision_review.json",
+           {"total": 4, "reviewedCount": 2, "totalScenes": 3, "reviewedScenes": ["S2", "S3"],
+            "rows": [{"shotId": "OLD-1", "sceneId": "S3", "reviewed": True}]})
+        _w(wd / "delivery" / "vision_rework.json",
+           {"verified": [{"shotId": "OLD-1", "ok": False, "stillBad": True}]})
+        write_delivery(wd, result={"episodeId": "OLD", "ok": False})
+        page = wd / "report" / "index.html"
         html = page.read_text(encoding="utf-8")
         check("D1 ★★★ 没有任何新产物时仍生成报告（旧 run 兼容）",
               page.is_file() and "没有 pipeline.graph.json" in html, "")
-        check("D2 ★★ 旧 run 也明确标「未记录编制」", "没有记录剧组编制" in html, "")
+        check("D2 ★★ 自动交付页展示抽检场次、重画复审和缺失编制",
+              all(text in html for text in ("没有记录剧组编制", "覆盖 2/3 场", "OLD-1", "仍有问题")), "")
 
     n = sum(1 for _, ok, _ in _r if ok)
     print()

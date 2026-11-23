@@ -119,9 +119,10 @@ def main() -> int:
     check("E1 ★★★ .dockerignore 排除 config/", "config" in dockerignore, "")
     copy_lines = [ln for ln in dockerfile.splitlines()
                   if ln.strip().upper().startswith(("COPY", "ADD"))]
-    check("E2 ★★★ Dockerfile 不 COPY 配置/密钥",
-          all("config" not in ln and ".env" not in ln for ln in copy_lines),
-          str([ln for ln in copy_lines if "config" in ln or ".env" in ln]))
+    config_copies = [ln.strip() for ln in copy_lines if "config" in ln or ".env" in ln]
+    check("E2 ★★★ Dockerfile 只 COPY 公开供应商配置",
+          config_copies == ["COPY config/providers.custom.json /app/config/providers.custom.json"],
+          str(config_copies))
 
     print(); print("F. 文档口径（换机/同步要说清）")
     doc = _read(root / "docs" / "21-部署与外部服务.md")

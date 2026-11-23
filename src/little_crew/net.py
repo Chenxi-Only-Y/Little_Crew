@@ -34,6 +34,8 @@ import os
 import ssl
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 #: 显式声明"不校验证书"的环境变量
@@ -42,6 +44,17 @@ ENV_NO_VERIFY = "LITTLE_CREW_SSL_NO_VERIFY"
 ENV_CA_BUNDLE = "LITTLE_CREW_SSL_CA_BUNDLE"
 
 _warned = False
+_REQUEST_BUDGET: ContextVar[Any] = ContextVar("request_budget", default=None)
+
+
+@contextmanager
+def request_budget(authorize):
+    """在当前任务及继承的工作线程内，对外部生成请求执行预算检查。"""
+    token = _REQUEST_BUDGET.set(authorize)
+    try:
+        yield
+    finally:
+        _REQUEST_BUDGET.reset(token)
 
 
 def _truthy(v: str) -> bool:
@@ -95,6 +108,9 @@ def urlopen(request: Any, *, timeout: float | None = None,
     表现为**间歇性**失败（同一请求重试有时能过）。握手失败很快，重试代价可忽略；
     两次都失败才抛 —— **不静默降级为不校验**。
     """
+    authorize = _REQUEST_BUDGET.get()
+    if authorize is not None and getattr(request, "get_method", lambda: "GET")() == "POST":
+        authorize(request)
     ctx = insecure_context() if insecure else ssl_context()
     last: Exception | None = None
     for attempt in (1, 2):

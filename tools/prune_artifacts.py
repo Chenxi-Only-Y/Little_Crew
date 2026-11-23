@@ -33,6 +33,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from typing import Iterable
 
 #: 会被当作"产物"删除的扩展名（json/srt 等证据文件永不删）
 ARTIFACT_EXT = (".png", ".jpg", ".jpeg", ".webp")

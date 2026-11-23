@@ -1,0 +1,55 @@
+:root {
+  --lc-ink-950: #11151b;
+  --lc-ink-925: #141920;
+  --lc-ink-900: #171d25;
+  --lc-ink-850: #1b232d;
+  --lc-ink-800: #222c37;
+  --lc-slate-700: #354352;
+  --lc-slate-400: #a4b0be;
+  --lc-slate-100: #eaf0f4;
+  --lc-teal-300: #79d6cb;
+  --lc-teal-950: #10221f;
+  --lc-radius-6: 6px;
+  --lc-radius-10: 10px;
+  --lc-radius-14: 14px;
+  --lc-radius-24: 24px;
+  --lc-space-8: 8px;
+  --lc-space-12: 12px;
+  --lc-space-16: 16px;
+  --lc-space-24: 24px;
+  --lc-color-canvas: var(--lc-ink-950);
+  --lc-workspace-ground: #101315;
+  --lc-workspace-grid: #59636b;
+  --lc-color-panel: var(--lc-ink-900);
+  --lc-color-surface: var(--lc-ink-850);
+  --lc-color-text: var(--lc-slate-100);
+  --lc-color-muted: var(--lc-slate-400);
+  --lc-color-border: var(--lc-slate-700);
+  --lc-color-focus: var(--lc-teal-300);
+  --lc-color-focus-text: var(--lc-teal-950);
+  --lc-status-active: #8bbcff;
+  --lc-status-ready: #7dd49c;
+  --lc-status-review: #f0c276;
+  --lc-status-failed: #ff929b;
+  --lc-ease-fast: 120ms ease;
+  --lc-media-node-bg: var(--lc-color-surface);
+  --lc-media-node-radius: var(--lc-radius-14);
+  --lc-media-node-padding: var(--lc-space-12);
+  --background: var(--lc-color-panel);
+  --foreground: var(--lc-color-text);
+  --card: var(--lc-color-surface);
+  --primary: var(--lc-color-focus);
+  --primary-foreground: var(--lc-color-focus-text);
+  --border: var(--lc-color-border);
+  --ring: var(--lc-color-focus);
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-border: var(--border);
+  --color-ring: var(--ring);
+}

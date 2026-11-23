@@ -100,6 +100,41 @@ def _b_cli_usage_errors() -> None:
           rc != ExitCode.OK, f"rc={rc}")
 
 
+def _episode_media_entry() -> None:
+    """从正式 CLI 跑到 EpisodeRunner，并用替身避免外部调用。"""
+    from contextlib import redirect_stderr, redirect_stdout
+    from io import StringIO
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    from little_crew.cli import ExitCode
+    from little_crew.cli.__main__ import build_parser
+    from little_crew.cli.commands import cmd_episode
+    from little_crew.runtime.channels.http import HttpChannel
+    from little_crew.runtime.episode import EpisodeResult, EpisodeRunner
+
+    parser = build_parser()
+    with TemporaryDirectory() as temp, redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+        base = ["episode", "--out", temp]
+        invalid = cmd_episode(parser.parse_args([*base, "--lipsync"]))
+        parsed = parser.parse_args([*base, "--voice", "--lipsync", "--vision-review", "--vision-max", "0"])
+        observed = []
+
+        def run(runner, *args, **kwargs):
+            observed.append((runner.voice_enabled, runner.lipsync_enabled, runner.vision_review_enabled,
+                             runner.vision_max_shots, "dialogue_editor" in runner.orch._impls))
+            return EpisodeResult(runner.episode_id, ok=True)
+
+        with (patch.object(HttpChannel, "available", return_value=(True, "")),
+              patch.object(EpisodeRunner, "run", run)):
+            result = cmd_episode(parsed)
+        report = (Path(temp) / "report" / "index.html").is_file()
+    check("B3 正式 CLI 校验口型前置条件、装配配音与视觉闸，并生成报告",
+          invalid == ExitCode.USAGE and result == ExitCode.OK
+          and observed == [(True, True, True, 0, True)] and report, str(observed))
+
+
 def _c_json_output() -> None:
     """`--json` 必须**只**输出 JSON —— 否则 `| jq` 会崩。"""
     rc, out = _run_cli(["probe", "--json"])
@@ -449,6 +484,7 @@ def _d_http_contract() -> None:
         run3 = s.api.runs.create("episode")
         s.api.runs.start(run3, _slow)
         got: list[str] = []
+        reached_eof = threading.Event()
 
         def _reader() -> None:
             try:
@@ -459,22 +495,75 @@ def _d_http_contract() -> None:
                         line = raw.decode("utf-8", "replace").strip()
                         if line.startswith("data:"):
                             got.append(line)
-                        if '"state"' in line and len(got) > 1:
-                            break
+                    reached_eof.set()
             except Exception:                             # noqa: BLE001
                 pass
 
         th = threading.Thread(target=_reader, daemon=True)
         th.start()
         th.join(timeout=8)
-        check("D18 ★ SSE 进度流可读（`data:` 行）",
-              len(got) >= 1, f"收到 {len(got)} 条")
+        check("D18 ★ SSE 读到终态，在客户端主动关闭前收到 EOF",
+              reached_eof.is_set() and any('"succeeded"' in line for line in got),
+              f"收到 {len(got)} 条，EOF={reached_eof.is_set()}")
         check("D19 SSE 事件是 JSON（可解析）",
               all(_is_json(x[5:].strip()) for x in got) if got else False,
               got[0][:70] if got else "(无)")
 
         check("D20 任务表可列出（含刚才的）",
               len(s.api.runs.all()) >= 3, f"{len(s.api.runs.all())} 个")
+
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from little_crew.cli.commands import cmd_fetch
+
+        with _tf_iso.TemporaryDirectory() as td:
+            root = _pl.Path(td)
+            delivery = root / "delivery"
+            delivery.mkdir()
+            artifact = "分镜 #1.json"
+            body = b'{ "shots": [] }\n'
+            (delivery / artifact).write_bytes(body)
+            concept = _pl.Path("scenes/S01/concept.png")
+            (delivery / concept).parent.mkdir(parents=True)
+            (delivery / concept).write_bytes(b"fixture-concept")
+            (delivery / "scene_concepts.json").write_text(
+                json.dumps({"scenes": {"S01": {"status": "generated"}}}), encoding="utf-8")
+            release = threading.Event()
+
+            def blocked(_body, _run):
+                release.wait(timeout=6)
+                return {"ok": False, "reason": "待返工", "deliveryDir": str(delivery)}
+
+            request = {"script": "x", "out": str(root / "episode")}
+            with patch.dict(_os_iso.environ, {"LITTLE_CREW_OUT_ROOT": td,
+                                             "LITTLE_CREW_SERIES_ROOT": td,
+                                             "LITTLE_CREW_SERIES_DIR": ""}), \
+                    patch.object(s.api.handlers, "episode", blocked):
+                st, _ = s.call("/v1/episode", "POST", {**request, "seriesDir": str(root.parent)})
+                check("D21 越界 seriesDir 在提交时返回 400", st == 400, str(st))
+                st, submitted = s.call("/v1/episode", "POST", request)
+                try:
+                    conflict, _ = s.call("/v1/episode", "POST", {**request, "allowReuse": True})
+                    check("D22 并行占用相同输出目录返回 409", st == 202 and conflict == 409,
+                          f"{st}, {conflict}")
+                finally:
+                    release.set()
+                run_id = submitted.get("runId", "")
+                deadline = time.monotonic() + 4
+                while time.monotonic() < deadline:
+                    _, failed = s.call(f"/v1/runs/{run_id}")
+                    if failed.get("state") in RunState.TERMINAL:
+                        break
+                    time.sleep(0.05)
+                check("D23 业务失败保留交付结果，状态记为 failed",
+                      failed.get("state") == RunState.FAILED and failed.get("error") == "待返工"
+                      and (failed.get("result") or {}).get("ok") is False, str(failed.get("state")))
+                dest = root / "download"
+                rc = cmd_fetch(SimpleNamespace(server=s.base, run_id=run_id, out=dest))
+                copied = dest / artifact
+                check("D24 fetch 原样保存带中文名的 JSON 和场次概念图",
+                      rc == 0 and copied.is_file() and copied.read_bytes() == body
+                      and (dest / concept).read_bytes() == b"fixture-concept", str(rc))
     finally:
         s.close()
 
@@ -779,6 +868,7 @@ def main() -> int:
 
     _a_cli_basics()
     _b_cli_usage_errors()
+    _episode_media_entry()
     _c_json_output()
     _d_http_contract()
     _e_defaults()

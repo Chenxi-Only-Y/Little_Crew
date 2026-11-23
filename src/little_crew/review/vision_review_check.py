@@ -101,8 +101,16 @@ def main() -> int:
         r4 = VR.review(shots, {s.shot_id: str(img) for s in shots}, client=c4, max_shots=1)
         check("C2 ★★ max_shots 限制生效（只审 1 镜）", r4["reviewedCount"] == 1,
               str(r4["reviewedCount"]))
-        check("C3 ★ 超出上限的标 skipped", any(x.get("reason") == "超出本次上限"
-                                           for x in r4["rows"]), "")
+        later = [{"shotId": f"Q{i}", "sceneId": f"scene-{i // 4}",
+                  "shotSize": "close" if i == 9 else "wide",
+                  "characters": ["人物"] if i == 9 else []} for i in range(12)]
+        client = _FakeClient([json.dumps({"faces": "ok", "matches": 5})] * 5)
+        sampled = VR.review(later, {s["shotId"]: str(img) for s in later},
+                            client=client, max_shots=5, priority_shots=["Q10"])
+        check("C3 ★ 先覆盖各场，再抽重拍和特写，剩余镜标 skipped",
+              sampled["sampled"] == ["Q0", "Q4", "Q8", "Q9", "Q10"]
+              and sampled["reviewedScenes"] == ["scene-0", "scene-1", "scene-2"]
+              and sampled["skipped"] == 7 and len(client.calls) == 5, str(sampled["sampled"]))
         check("C4 ★★★ 提示词里写明 max_tokens 要够（推理模型会吃光额度）",
               c4.calls and c4.calls[0]["max_tokens"] >= 1000, str(c4.calls[:1]))
         check("C5 ★★ 明确列出「没判什么」",

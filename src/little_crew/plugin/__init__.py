@@ -14,19 +14,20 @@
 
 ```python
 from little_crew.plugin import load_plugins, get_registry
-load_plugins(["little_crew.plugins.series_showrunner"])
+load_plugins(["little_crew.agent.roles.showrunner"])
 get_registry().positions()        # 全部职位（默认 19，加载 showrunner 后 20）
 get_registry().default_roster()   # 默认名册职位（仅 default_roster=True 插件）
 get_registry().position_owner("director")   # -> "core_crew"
+get_registry().role_implementation("showrunner", "plan")
 ```
 
-**20/20 口径**：19 个核心职位（`plugins/core_crew.py`，`default_roster=True`）
-+ 1 个总导演/showrunner（`plugins/series_showrunner.py`），全部通过 positions 声明；
+**20/20 口径**：19 个核心职位（`agent/roles/core_crew.py`，`default_roster=True`）
++ 1 个总导演/showrunner（`agent/roles/showrunner.py`），全部通过 positions 声明；
 默认单集名册仍是 19（showrunner 是插件专属，不进默认名册）。
 
 ## 默认插件
 
-`DEFAULT_PLUGIN_MODULES = ("little_crew.plugins.core_crew",)`。
+`DEFAULT_PLUGIN_MODULES = ("little_crew.agent.roles.core_crew",)`。
 `ensure_default_plugins()` 幂等地保证默认插件已注册 —— `agent/roster.py`
 在导入期调用它，所以**默认行为与迁移前一致**（19 职位名册立即可用）。
 """
@@ -72,6 +73,8 @@ class PluginManifest:
     positions: tuple[Any, ...] = ()
     #: 该插件的职位是否构成**默认单集名册**（core_crew=True，showrunner=False）
     default_roster: bool = False
+    #: 职位执行入口：agent_id -> 实现名 -> 可调用对象。
+    implementations: Mapping[str, Mapping[str, Callable[..., Any]]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not str(self.name).strip():
@@ -108,6 +111,16 @@ class PluginManifest:
                 raise PluginError(
                     f"插件 {self.name} 内职位 agent_id 重复：{aid!r}")
             seen.add(aid)
+        if not isinstance(self.implementations, Mapping):
+            raise PluginError(f"插件 {self.name} 的 implementations 必须是 Mapping")
+        for agent_id, variants in self.implementations.items():
+            if agent_id not in seen:
+                raise PluginError(f"插件 {self.name} 未声明职位 {agent_id!r}")
+            if not isinstance(variants, Mapping) or not variants:
+                raise PluginError(f"职位 {agent_id} 的实现清单必须是非空 Mapping")
+            for variant, impl in variants.items():
+                if not isinstance(variant, str) or not variant.strip() or not callable(impl):
+                    raise PluginError(f"职位 {agent_id} 的实现 {variant!r} 无效")
 
 
 class PluginRegistry:
@@ -195,6 +208,24 @@ class PluginRegistry:
         """职位归哪个插件；未注册 -> 空串。"""
         return self._position_owners.get(str(agent_id), "")
 
+    def role_implementation(self, agent_id: str, variant: str) -> Callable[..., Any]:
+        """按职位归属查找指定执行入口。卸载插件后入口随职位一起消失。"""
+        owner = self.get(self.position_owner(agent_id))
+        if owner is not None:
+            impl = owner.implementations.get(agent_id, {}).get(variant)
+            if impl is not None:
+                return impl
+        raise PluginError(f"职位 {agent_id!r} 没有已注册的 {variant!r} 实现")
+
+    def default_role_factories(self) -> dict[str, Callable[..., Any]]:
+        """默认单集插件中明确声明为 default 的构造器。"""
+        return {
+            agent_id: variants["default"]
+            for manifest in self._plugins.values() if manifest.default_roster
+            for agent_id, variants in manifest.implementations.items()
+            if "default" in variants
+        }
+
 
 _GLOBAL = PluginRegistry()
 
@@ -273,7 +304,7 @@ def load_plugins(modules: list[str] | tuple[str, ...]) -> list[PluginManifest]:
 
 #: **默认插件模块**：导入 `agent.roster` 时自动确保注册（默认 19 职位名册）。
 #: 想验证"缺默认插件"的失败语义：临时改这个元组（见 `runtime/core_crew_check.py`）。
-DEFAULT_PLUGIN_MODULES: tuple[str, ...] = ("little_crew.plugins.core_crew",)
+DEFAULT_PLUGIN_MODULES: tuple[str, ...] = ("little_crew.agent.roles.core_crew",)
 
 
 def ensure_default_plugins() -> list[PluginManifest]:

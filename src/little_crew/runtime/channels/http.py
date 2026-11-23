@@ -500,10 +500,11 @@ class HttpChannel:
         if body is not None:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        auth_header = getattr(self.backend, "auth_header", "Authorization")
+        if self.api_key and auth_header:
+            prefix = getattr(self.backend, "auth_prefix", "Bearer ")
+            req.add_unredirected_header(auth_header, prefix + self.api_key)
         try:
             with _net.urlopen(
                 req, timeout=timeout or self.timeout_s,
@@ -569,14 +570,15 @@ class HttpChannel:
 
     def _absorb_sync_result(self, handle: JobHandle, raw: Mapping[str, Any]) -> None:
         """从响应里抽出产物引用。"""
-        val = extract_path(raw, self.backend.response_path)
+        b64_path = getattr(self.backend, "response_b64_path", "")
+        val = extract_path(raw, self.backend.response_path) if self.backend.response_path or not b64_path else None
         # 有的接口 `url` 为空、把图片放在 `b64_json` 里（实测 Sudorelay）——
         # 直接解码落成文件，下游（缓存/门禁）按本地路径处理。
-        if (val is None or val == "") and getattr(self.backend, "response_b64_path", ""):
-            b64 = extract_path(raw, self.backend.response_b64_path)
+        if (val is None or val == "") and b64_path:
+            b64 = extract_path(raw, b64_path)
             if isinstance(b64, str) and b64.strip():
                 val = self._materialize_b64(b64)
-        if val is None:
+        if val is None or val == "":
             handle.status = JobStatus.FAILED
             handle.error = ChannelError(
                 "F-SUBMIT-API",

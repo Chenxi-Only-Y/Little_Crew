@@ -1,7 +1,7 @@
 """文档图与演示素材自检（2026-11-16）。
 
 锁住四件事：
-1 **13/14 图**真的存在且是有效 PNG（不是占位/空文件），图注写的是**当前**名册口径
+1 历史流程图仍可复核，当前索引指向含职业连线图的工作流指南
 2 **演示素材**齐全（报告页/流水线图/回归/doctor/交付清单 + 幻灯片 + README）
 3 **版本一致**：`version.py` 与 `CHANGELOG` 第一条、`docs/README` 时效一致
 4 演示说明能对上 8 分钟脚本（可复现）
@@ -30,9 +30,9 @@ def main() -> int:
     readme = (docs / "README.md").read_text(encoding="utf-8")
     sheet = (docs / "12-答辩一页纸.md").read_text(encoding="utf-8")
 
-    print(); print("A. 13/14 图（当前口径）")
-    f13 = docs / "13-职位流程与出图链路.png"
-    f14 = docs / "14-完整形态链路.png"
+    print(); print("A. 当前工作流指南与历史流程图")
+    f13 = demo / "13-职位流程与出图链路.png"
+    f14 = demo / "14-完整形态链路.png"
     check("A1 ★★★ 13 图存在且是有效 PNG（>100KB）",
           f13.is_file() and f13.stat().st_size > 100_000
           and f13.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n",
@@ -41,11 +41,12 @@ def main() -> int:
           f14.is_file() and f14.stat().st_size > 100_000
           and f14.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n",
           str(f14.stat().st_size if f14.is_file() else 0))
-    check("A3 ★★★ docs/README 索引引用两张图",
-          "13-职位流程与出图链路.png" in readme
-          and "14-完整形态链路.png" in readme, "")
-    check("A4 ★★★ 图注是当前口径（20 职业 / 三道闸）",
-          "20 职业" in readme and "三道闸" in readme, "")
+    workflow = docs / "24-职业与画布工作流.md"
+    check("A3 ★★★ docs/README 链接当前工作流指南",
+          workflow.name in readme and workflow.is_file(), "")
+    workflow_doc = workflow.read_text(encoding="utf-8") if workflow.is_file() else ""
+    check("A4 ★★★ 当前工作流指南有职业产物连线图",
+          "```mermaid" in workflow_doc and "flowchart" in workflow_doc, "")
 
     print(); print("B. 演示素材")
     need = ["README.md", "01-报告页总览.jpg", "02-流水线图.jpg",

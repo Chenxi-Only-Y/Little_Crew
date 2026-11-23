@@ -112,8 +112,10 @@ def per_scene(orch, draft, *, retries: int = 1, progress=None,
         _workers = max(1, min(4, int(_os.environ.get("LITTLE_CREW_SB_WORKERS") or 4),
                               len(scenes)))
         try:
+            from little_crew.agent.llm import map_with_usage
+
             with ThreadPoolExecutor(max_workers=_workers) as ex:
-                results = list(ex.map(_one, scenes))
+                results = map_with_usage(ex, _one, scenes)
         except Exception:                                     # noqa: BLE001
             results = [_one(sc) for sc in scenes]
         for sid, got, err in results:

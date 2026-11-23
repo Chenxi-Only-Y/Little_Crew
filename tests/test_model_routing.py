@@ -188,9 +188,13 @@ def main() -> int:
     check("A11 ★ 环境变量为**空串**时回退到默认（不产生空端点）",
           _with_env(COMFYUI_ENDPOINT="").get("sdxl-base").backends[0].endpoint
           == "http://127.0.0.1:8188")
-    check("A12 环境变量为**全空白**时也回退到默认",
-          _with_env(LOCAL_GEN_ENDPOINT="   ").get("z-image-turbo").backends[1]
-          .endpoint == "http://127.0.0.1:8100")
+    from unittest.mock import patch
+
+    with patch("little_crew.config.load_env", return_value={}):
+        disabled = _with_env(LOCAL_GEN_ENDPOINT="   ", LITTLE_CREW_IMAGE_ENDPOINT=None, BREEZE_TTS_ENDPOINT=None)
+    check("A12 未设置地址时不会启用外置出图或配音",
+          not disabled.get("z-image-turbo").backends[1].endpoint
+          and not disabled.get("breeze-tts-local").backends[0].endpoint)
 
     # MiniMax 的 HTTP 端点此前是**空串**（注释说"由 .env 提供"，
     # 但 .env 里根本没有那个键）—— 声明了却不存在的配置比没有更糟
@@ -199,12 +203,9 @@ def main() -> int:
     check("A13 ★ MiniMax 的 HTTP 端点不再是空串（此前一直是空）",
           _mm_http and _mm_http[0].endpoint.strip() != "",
           _mm_http[0].endpoint if _mm_http else "无 HTTP 后端")
-    check("A14 所有 HTTP 后端的端点都非空（空端点只会在运行时才暴露）",
-          all(b.endpoint.strip() for m in build_default_registry().all()
-              for b in m.backends if b.kind is BackendKind.HTTP),
-          str([f"{m.model_id}" for m in build_default_registry().all()
-               for b in m.backends
-               if b.kind is BackendKind.HTTP and not b.endpoint.strip()]))
+    missing = [m.model_id for m in build_default_registry().all() for b in m.backends
+               if b.kind is BackendKind.HTTP and not b.endpoint.strip() and not b.is_local_by_default]
+    check("A14 需要地址的 HTTP 后端都有端点", not missing, str(missing))
 
 
     # ==================================================================

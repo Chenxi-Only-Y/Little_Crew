@@ -6,8 +6,8 @@
   · `AgentSpec`：一个剧组职位的完整声明（frozen dataclass）
 
 具体职位是**插件声明**：
-  · `plugins/core_crew.py`：19 个核心职位（默认单集名册，`default_roster=True`）
-  · `plugins/series_showrunner.py`：系列总导演（插件专属，不进默认名册）
+  · `agent/roles/core_crew.py`：19 个核心职位（默认单集名册，`default_roster=True`）
+  · `agent/roles/showrunner.py`：系列总导演（插件专属，不进默认名册）
 
 为什么拆出来：`plugins/*` 可以 import 本模块（核心公开模块），而**不能**
 import `agent/roster.py` —— roster 会触发插件注册，插件再 import roster 就成环。

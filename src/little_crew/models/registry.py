@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import os
 
+from little_crew.config import breeze_tts_endpoint
 from little_crew.models.spec import (
     Backend,
     BackendKind,
@@ -88,6 +89,10 @@ def resolve_endpoint(default: str, env_key: str) -> str:
     """
     if not env_key:
         return default
+    if env_key == "COMFYUI_ENDPOINT":
+        from little_crew.config import local_service_setting
+
+        return local_service_setting(env_key, default)[2]
     val = (os.environ.get(env_key) or "").strip()
     return val or default
 
@@ -353,6 +358,8 @@ def _text_models() -> list[ModelSpec]:
 # ==========================================================================
 
 def _image_models() -> list[ModelSpec]:
+    from little_crew.models.http_image import local_image_backend
+
     return [
         ModelSpec(
             model_id="z-image-turbo",
@@ -371,22 +378,7 @@ def _image_models() -> list[ModelSpec]:
                     weight_files=("z-image-turbo.safetensors",),
                     notes="本地 ComfyUI 通道",
                 ),
-                Backend(
-                    kind=BackendKind.HTTP,
-                    endpoint=resolve_endpoint("http://127.0.0.1:8100",
-                                       "LOCAL_GEN_ENDPOINT"),
-                    path="/v1/images/generations",
-                    api_key_env="LOCAL_GEN_API_KEY",    # 本地服务通常不需要
-                    body_template=(
-                        '{"model": "z-image-turbo", "prompt": "{prompt}",'
-                        ' "negative_prompt": "{negative_prompt}",'
-                        ' "width": {width}, "height": {height},'
-                        ' "num_inference_steps": {steps}, "seed": {seed}}'
-                    ),
-                    response_path="data.0.url",
-                    is_local_by_default=True,
-                    notes="local-gen HTTP 通道（零成本本地服务）",
-                ),
+                local_image_backend(),
             ),
             capability=Capability(
                 max_resolution=(1536, 1536),
@@ -523,6 +515,8 @@ def native_audio_for(model_id: str = "") -> dict:
 
 
 def _video_models() -> list[ModelSpec]:
+    from little_crew.config import local_gen_endpoint
+
     return [
         ModelSpec(
             model_id="minimax-h3",
@@ -572,8 +566,7 @@ def _video_models() -> list[ModelSpec]:
                     # 官方 API（没有 key）。而 `capability.native_audio=True`
                     # 早就声明了 —— **模型档案知道它有音频，但没有任何一条
                     # 能走通的通道**。声明了却走不通，比没声明更糟。
-                    endpoint=resolve_endpoint("http://127.0.0.1:8100",
-                                              "LOCAL_GEN_ENDPOINT"),
+                    endpoint=local_gen_endpoint(),
                     api_key_env="LOCAL_GEN_API_KEY",   # 本地服务通常不需要
                     path="/v1/videos/generations",
                     body_template=(
@@ -698,8 +691,7 @@ def _audio_models() -> list[ModelSpec]:
             task=TaskKind.AUDIO_TTS,
             backends=(Backend(
                 kind=BackendKind.HTTP,
-                endpoint=resolve_endpoint("http://127.0.0.1:8110",
-                                       "BREEZE_TTS_ENDPOINT"),
+                endpoint=breeze_tts_endpoint(),
                 is_local_by_default=True,
                 path="/v1/audio/speech",
                 body_template=(

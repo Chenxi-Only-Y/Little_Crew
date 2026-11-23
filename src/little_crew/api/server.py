@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Mapping
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 __all__ = ["RunState", "RunRegistry", "ApiServer", "serve"]
 
@@ -47,6 +47,17 @@ def out_root() -> Path:
     """
     raw = os.environ.get("LITTLE_CREW_OUT_ROOT") or "outputs"
     return Path(raw).expanduser().resolve()
+
+
+def _episode_media(body: Mapping[str, Any]) -> dict[str, Any]:
+    from little_crew.runtime.run_options import media_options
+
+    maximum = body.get("visionMax")
+    return media_options(voice=bool(body.get("voice", False)),
+                         vision_review=bool(body.get("visionReview", False)),
+                         vision_model=str(body.get("visionModel") or ""),
+                         vision_max=int(maximum) if maximum is not None else 12,
+                         lipsync=bool(body.get("lipsync", False)))
 
 
 def resolve_out(raw: Any) -> Path:
@@ -66,6 +77,32 @@ def resolve_out(raw: Any) -> Path:
             f"out 越界：{raw!r} 不在允许的根目录 {root} 之内"
             f"（要改根目录请设 LITTLE_CREW_OUT_ROOT）") from None
     return target
+
+
+def resolve_series_dir(raw: Any) -> Path | None:
+    """API 系列目录只能由配置的根目录承接。"""
+    value = str(raw or os.environ.get("LITTLE_CREW_SERIES_DIR") or "").strip()
+    if not value:
+        return None
+    root = Path(os.environ.get("LITTLE_CREW_SERIES_ROOT") or out_root()).expanduser().resolve()
+    target = Path(value).expanduser().resolve()
+    if not target.is_relative_to(root):
+        raise ValueError(f"seriesDir 必须位于系列根目录 {root}")
+    return target
+
+
+def episode_series_dir(body: Mapping[str, Any]) -> Path | None:
+    series_key = body.get("seriesKey")
+    if series_key is None:
+        return resolve_series_dir(body.get("seriesDir"))
+    if not isinstance(series_key, str) or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", series_key):
+        raise ValueError("seriesKey 必须是项目标识")
+    root = Path(os.environ.get("LITTLE_CREW_SERIES_ROOT") or out_root()).expanduser().resolve()
+    return resolve_series_dir(root / "frontend-series" / series_key)
+
+
+class WorkdirBusy(RuntimeError):
+    """已有 API 任务正在使用同一目录或上下级目录。"""
 
 
 def safe_out(raw: Any) -> Path:
@@ -154,6 +191,7 @@ class RunRegistry:
     def __init__(self, state_dir: Any = None) -> None:
         self._lock = threading.Lock()
         self._runs: dict[str, Run] = {}
+        self._active_workdirs: dict[str, Path] = {}
         self._path = (Path(str(state_dir)) / "runs.json") if state_dir else None
         if self._path is not None:
             self._load()
@@ -166,6 +204,8 @@ class RunRegistry:
                 return
             data = json.loads(self._path.read_text(encoding="utf-8"))
         except Exception:                                     # noqa: BLE001
+            return
+        if not isinstance(data, dict):
             return
         for item in data.get("runs") or ():
             try:
@@ -200,10 +240,22 @@ class RunRegistry:
 
     # ---- 接口 ----------------------------------------------------------
 
-    def create(self, kind: str) -> Run:
+    def create(self, kind: str, *, workdir: Path | None = None,
+               episode_id: str = "", allow_reuse: bool = False) -> Run:
         rid = uuid.uuid4().hex[:12]
         r = Run(run_id=rid, kind=kind)
         with self._lock:
+            if workdir is not None:
+                if any(workdir.is_relative_to(active) or active.is_relative_to(workdir)
+                       for active in self._active_workdirs.values()):
+                    raise WorkdirBusy("输出目录正在运行任务，请等待完成或指定另一目录")
+                if episode_id and not allow_reuse:
+                    from little_crew.runtime.episode import check_workdir_episode
+
+                    _, conflict = check_workdir_episode(workdir, episode_id)
+                    if conflict:
+                        raise ValueError(f"{conflict}（换一个 out，或传 allowReuse=true）")
+                self._active_workdirs[rid] = workdir
             self._runs[rid] = r
             self._save()
         return r
@@ -222,54 +274,44 @@ class RunRegistry:
             return sorted(self._runs.values(), key=lambda r: r.created_at,
                           reverse=True)
 
-    def start(self, run: Run, fn: Callable[[Run], None]) -> None:
-        """在**后台线程**里跑 `fn`，把异常也变成状态。
-
-        ⚠️ 异常必须被捕获并写进 `error` ——
-        后台线程里未捕获的异常**不会让 HTTP 请求失败**（它已经在另一个线程），
-        于是客户端会永远看到 `running`。那是最糟的一种失败：
-        **服务端知道出事了，客户端不知道。**
-        """
+    def start(self, run: Run, fn: Callable[[Run], Any]) -> None:
+        """执行后台任务，保存业务结果并释放输出目录。"""
         def _wrap() -> None:
-            run.state = RunState.RUNNING
-            run.emit("开始")
-            self._save()
-            ok = False
-            try:
-                # ⚠️ **把返回值当作结果** —— 而不是要求调用方在 `fn` 里
-                # 自己 `run.result = ...`。
-                #
-                # 早期版本要求后者，于是路由层写了
-                # `lambda r: r.__setattr__("result", handler(...))` ——
-                # 那种写法**绕过了本方法的机制**，且一旦 handler 抛异常，
-                # `__setattr__` 根本不会执行，结果永远是 None。
-                out = fn(run)
-                if out is not None:
-                    run.result = out
-                ok = True
-            except Exception as e:                          # noqa: BLE001
-                run.error = f"{type(e).__name__}: {e}"
-                traceback.print_exc()
-                # 栈留在服务端日志，**不进响应**（可能含路径等内部信息）
-            finally:
-                # ⚠️ 顺序很重要（2026-11-18 修 D15 竞态）：
-                # **先写 finished_at，再写终态**，最后才落盘。
-                # 反过来（先 state=SUCCEEDED/FAILED，finally 里才写 finished_at）时，
-                # 轮询线程可能在两步之间读到「终态 + finishedAt=None」——
-                # `cli.check` D15 因此会间歇性失败（实测复现）。
-                run.finished_at = time.time()
-                if not ok:
-                    run.state = RunState.FAILED
-                elif run.state is RunState.RUNNING:
-                    run.state = RunState.SUCCEEDED
-                if ok:
-                    run.emit("完成", state=run.state)
-                else:
-                    run.emit("失败", error=run.error)
+            with self._lock:
+                run.state = RunState.RUNNING
+                run.emit("开始")
                 self._save()
+            out = None
+            error = ""
+            try:
+                out = fn(run)
+                if isinstance(out, Mapping) and out.get("ok") is False:
+                    error = str(out.get("reason") or out.get("error") or "任务未交付")
+            except Exception as exc:                            # noqa: BLE001
+                error = f"{type(exc).__name__}: {exc}"
+                traceback.print_exc()
+            finally:
+                with self._lock:
+                    if out is not None:
+                        run.result = out
+                    run.error = error
+                    run.finished_at = time.time()
+                    state = RunState.FAILED if error else RunState.SUCCEEDED
+                    run.emit("失败" if error else "完成", state=state, error=error)
+                    run.state = state
+                    self._active_workdirs.pop(run.run_id, None)
+                    self._save()
 
-        threading.Thread(target=_wrap, daemon=True,
-                         name=f"run-{run.run_id}").start()
+        try:
+            threading.Thread(target=_wrap, daemon=True, name=f"run-{run.run_id}").start()
+        except RuntimeError as exc:
+            with self._lock:
+                run.error = str(exc)
+                run.finished_at = time.time()
+                run.state = RunState.FAILED
+                self._active_workdirs.pop(run.run_id, None)
+                self._save()
+            raise
 
 
 # ---------------------------------------------------------------------------
@@ -282,6 +324,7 @@ class _Handlers:
     def capabilities(self) -> dict[str, Any]:
         """能力清单：调用方据此知道"这平台能做什么、用哪些模型"。"""
         from little_crew.agent.roster import DEFAULT_ROSTER
+        from little_crew.config import breeze_tts_endpoint
         from little_crew.governance.model_routing import ROUTES
 
         chain = {"screenwriter", "director", "production_designer",
@@ -298,14 +341,15 @@ class _Handlers:
                 "comfyui": (__import__("little_crew.config", fromlist=["x"])
                             .env_value("COMFYUI_ENDPOINT", "")
                             or "http://127.0.0.1:8188"),
-                "tts": "http://127.0.0.1:8110",
+                "tts": breeze_tts_endpoint(),
             },
             "api": ["POST /v1/episode", "GET /v1/runs",
                     "GET /v1/runs/{id}", "GET /v1/runs/{id}/artifacts",
                     "GET /v1/runs/{id}/artifacts/{name}",
                     "GET /v1/runs/{id}/events (SSE)",
-                    "POST /v1/compile", "POST /v1/shot", "GET /v1/env",
-                    "GET /v1/capabilities", "GET /healthz"],
+                    "POST /v1/compile", "POST /v1/shot", "POST /v1/workflow", "GET /v1/env",
+                    "GET /v1/crew", "GET /v1/settings", "POST /v1/settings",
+                    "POST /v1/settings/test", "GET /v1/capabilities", "GET /healthz"],
         }
 
     def shot(self, body: Mapping[str, Any], *, backend: Any = None,
@@ -343,15 +387,12 @@ class _Handlers:
                                   "body": out.body}
         if not render:
             return result
-        if backend is None:
-            raise RuntimeError("没有可用的生图后端（local-gen 未就绪？）")
+        if backend is None or not backend.endpoint:
+            raise ValueError("出图服务未连接，请在设置里配置程序路径并启动连接")
         from little_crew.runtime.backend_select import make_channel
         from little_crew.runtime.render import RenderSession
 
         ch = make_channel(backend, timeout_s=300)
-        ok, why = ch.available()
-        if not ok:
-            raise RuntimeError(f"渲染通道不可用：{why}")
         values = {"prompt": str(out.params.get("prompt") or ""),
                   "negative_prompt": str(out.params.get("negative_prompt") or ""),
                   "width": int(out.params.get("width") or 768),
@@ -359,16 +400,42 @@ class _Handlers:
                   "steps": int(out.params.get("steps") or 8),
                   "seed": int(out.params.get("seed") or 0)}
         sess = RenderSession(ch, None)
-        o = sess.render_http(values, backend, job_id=str(body.get("shotId") or "api-shot"))
-        result.update({"rendered": bool(getattr(o, "ok", False)),
-                       "failure": str(getattr(o, "failure", "")),
-                       "reason": str(getattr(o, "reason", ""))[:300],
-                       "artifacts": sorted((getattr(o, "artifacts", None) or {}).keys())})
+        o = sess.render_http(values, backend=backend, job_id=str(body.get("shotId") or "api-shot"))
+        result.update({"rendered": o.ok, "failure": str(o.failure),
+                       "reason": o.reason[:300],
+                       "artifacts": sorted(a.uri for a in o.artifacts)})
+        if o.ok and body.get("saveImage") is True:
+            if not o.images:
+                raise RuntimeError("渲染没有返回图片")
+            from little_crew.runtime.cached_render import artifact_fetcher_for
+
+            content = artifact_fetcher_for(ch)(o.images[0])
+            if content.startswith(b"\x89PNG\r\n\x1a\n"):
+                suffix = "png"
+            elif content.startswith(b"\xff\xd8\xff"):
+                suffix = "jpg"
+            elif content.startswith(b"RIFF") and content[8:12] == b"WEBP":
+                suffix = "webp"
+            else:
+                raise ValueError("渲染通道返回了无法识别的图片")
+            name = f"{uuid.uuid4().hex}.{suffix}"
+            directory = out_root() / "_canvas_images"
+            if not directory.resolve().is_relative_to(out_root()):
+                raise ValueError("画布产物目录越界")
+            directory.mkdir(parents=True, exist_ok=True)
+            temporary = directory / (name + ".tmp")
+            try:
+                temporary.write_bytes(content)
+                temporary.replace(directory / name)
+            finally:
+                temporary.unlink(missing_ok=True)
+            result["image"] = "/v1/canvas-images/" + name
         return result
 
     def artifacts(self, root: str) -> dict[str, Any]:
         """列交付目录里的文件（名/大小）。**不递归**，防意外遍历。"""
         from pathlib import Path
+        from little_crew.runtime.scene_concepts import concept_assets
 
         d = Path(str(root or ""))
         if not root or not d.is_dir():
@@ -378,18 +445,26 @@ class _Handlers:
         for f in sorted(d.iterdir()):
             if f.is_file():
                 files.append({"name": f.name, "bytes": f.stat().st_size})
+        for name in concept_assets(d):
+            f = d / name
+            if f.resolve().is_relative_to(d.resolve()) and f.is_file():
+                files.append({"name": name, "bytes": f.stat().st_size})
         return {"dir": str(d), "count": len(files), "files": files}
 
     def artifact_file(self, root: str, name: str):
         """读一个交付文件。**路径穿越必须挡住**（只允许单层文件名）。"""
         from pathlib import Path
+        from little_crew.runtime.scene_concepts import concept_assets, is_concept_asset
 
         d = Path(str(root or ""))
-        if not name or "/" in name or "\\" in name or name in (".", ".."):
+        nested = is_concept_asset(name)
+        if not nested and (not name or any(ch in name for ch in ("/", "\\", ":", "\x00")) or name in (".", "..")):
             return 400, {"error": f"非法文件名 {name!r}"}
         f = d / name
-        if not root or not f.is_file():
+        if not root or not f.resolve().is_relative_to(d.resolve()) or not f.is_file():
             return 404, {"error": f"没有这个产物 {name!r}"}
+        if nested and name not in concept_assets(d):
+            return 404, {"error": f"概念图未列入本次交付 {name!r}"}
         try:
             return 200, f.read_bytes()
         except Exception as e:                                # noqa: BLE001
@@ -423,13 +498,13 @@ class _Handlers:
         项目早就写了 `config.masked()`（值只留头尾），这里改用它 ——
         "配没配、从哪来、像不像"这三件排查需要的事一点都不少。
         """
-        from little_crew.config import env_value, masked
+        from little_crew.config import env_value, local_gen_endpoint, masked
 
         keys = ("COMFYUI_ENDPOINT", "LOCAL_GEN_ENDPOINT", "LLM_API_KEY",
                 "VLM_API_KEY")
         return {"config": masked(keys),
                 "comfyui": env_value("COMFYUI_ENDPOINT", "") or "(默认)",
-                "localGen": env_value("LOCAL_GEN_ENDPOINT", "") or "(默认)"}
+                "localGen": local_gen_endpoint()}
 
     @staticmethod
     def compile(body: Mapping[str, Any],
@@ -480,7 +555,7 @@ class _Handlers:
                                                        artifact_fetcher_for)
         from little_crew.runtime.checkpoint import RenderCheckpoint
         from little_crew.runtime.channels.http import HttpChannel
-        from little_crew.runtime.episode import EpisodeRunner
+        from little_crew.runtime.episode import EpisodeRunner, artifact_resolver
         from little_crew.runtime.render import RenderSession
         from pathlib import Path
 
@@ -491,6 +566,8 @@ class _Handlers:
         steps = int(body.get("steps") or 8)
         seed = int(body.get("seed") or 7)
         gate = bool(body.get("gate", True))
+        media = _episode_media(body)
+        voice = media["voice_enabled"]
         # 写盘范围必须夹在 `out_root()` 里 —— 见 `safe_out()` 的说明（审计 M-25）
         out = safe_out(body.get("out"))
         # 集号可指定（审计 H-4 的同一类问题）：原来写死 `"API"`，
@@ -513,6 +590,8 @@ class _Handlers:
 
         spec, be = _pick_main2(str(body.get("renderModel") or ""),
                                str(body.get("renderPath") or "local"))
+        if not be.endpoint:
+            raise ValueError("未配置 HTTP 出图服务，请在设置里添加出图地址")
         ch = HttpChannel(be, timeout_s=1800)
         if _is_local_be2(be):
             ok, why = ch.available()
@@ -527,18 +606,28 @@ class _Handlers:
             checkpoint=RenderCheckpoint(out / "checkpoint",
                                         episode_id=ep_id))
 
-        orch = CrewOrchestrator(max_rounds=3, model_families={})
         _stubs0 = default_crew_stubs()
         from little_crew.runtime import crew_profile as _cp0
+        from little_crew.runtime.role_overrides import bind_role_settings, parse_role_settings
 
+        role_settings = parse_role_settings(body.get("crewLlm"))
         _crew0 = _cp0.resolve(
+            feature_roles=("dialogue_editor",) if voice else (),
             profile=str(body.get("crewProfile") or "standard"),
-            add=body.get("crewAdd") or (),
+            add=tuple(dict.fromkeys((*(body.get("crewAdd") or ()), *role_settings))),
             remove=body.get("crewRemove") or (),
             commercial=bool(body.get("commercial", False)))
         if not _crew0["ok"]:
             raise RuntimeError("编制不可用：" + "；".join(_crew0["errors"]))
+        if voice:
+            if not _cp0.feature_allowed(_crew0, "dialogue_editor"):
+                raise ValueError("voice 需要启用 dialogue_editor")
+            from little_crew.agent.roles import role_implementation
+
+            _stubs0["dialogue_editor"] = role_implementation("dialogue_editor", "rules")()
         _cp0.apply_to_stubs(_stubs0, _crew0)
+        families = bind_role_settings(_stubs0, role_settings, active=set(_crew0["active"]))
+        orch = CrewOrchestrator(max_rounds=3, model_families=families)
         orch.bind_many(_stubs0)
 
         class _R(EpisodeRunner):
@@ -593,9 +682,11 @@ class _Handlers:
                 char_sheet_style=str(body.get("charSheetStyle") or ""),
                 char_sheet_refine=bool(body.get("charSheetRefine", False)),
                 char_sheet_qc=bool(body.get("charSheetQc", False)),
-                vision_max=int(body.get("visionMax") or 12),
+                voice=voice, vision_review=media["vision_review_enabled"], vision_model=media["vision_model"],
+                vision_max=media["vision_max_shots"],
                 script_threshold=float(body.get("scriptThreshold") or 0.0),
                 scene_views=bool(body.get("sceneViews", False)),
+                scene_concepts=body.get("sceneConcepts") is True,
             )
             _eff2 = _apply_run_opts2(runner, _opts2)
             run.emit("运行选项", **{k: v for k, v in _eff2.items() if v})
@@ -603,14 +694,14 @@ class _Handlers:
             raise ValueError(f"运行选项装配失败：{_e_opt2}") from _e_opt2
 
         runner.assemble_video = bool(body.get("video", False))
-        runner.voice_enabled = bool(body.get("voice", False))
+        runner.resolve_artifact = artifact_resolver(out) if runner.assemble_video else None
         try:
             from little_crew.runtime.run_options import parse_scene_tiers as _pst2
             runner.scene_views_tiers = _pst2(body.get("sceneViewsTiers"))
         except Exception:                                # noqa: BLE001
             pass
         runner.scene_views_llm = not bool(body.get("sceneViewsNoLlm", False))
-        runner.series_dir = str(body.get("seriesDir") or "")
+        runner.series_dir = str(episode_series_dir(body) or "")
         _wm = bool(body.get("whiteModel", False))
         if _wm:
             run.emit("提示", note="whiteModel 仅 ComfyUI 通道生效；API 走 HTTP 通道，本次忽略")
@@ -618,7 +709,6 @@ class _Handlers:
         run.emit("剧本与分镜")
         res = runner.run(source, limit=limit,
                          on_progress=lambda *a, **k: run.emit("渲染中"))
-        run.emit("完成", ok=res.ok)
         # ---- 交付落盘 ----
         #
         # ⚠️ 与 CLI / demo 共用同一份实现（审计 M-28）。这里原来**一个字都不写** ——
@@ -635,6 +725,10 @@ class _Handlers:
         _out = res.as_dict()
         # 产物接口要知道去哪找 —— 交付目录必须进结果（2026-11-11）
         _out["deliveryDir"] = str((out / "delivery")) if out else ""
+        report = out / "report" / "index.html"
+        if report.is_file():
+            _out["reportPath"] = str(report.resolve())
+        run.emit("完成", ok=res.ok)
         return _out
 
 
@@ -705,6 +799,13 @@ class ApiServer:
         #: 而那与契约对不对毫无关系。
         self._compile_impl: Any = _real_compile
 
+    def _workflow_image(self, body: dict) -> Path:
+        status, response = self.route("POST", "/v1/shot", {**body, "render": True, "saveImage": True})
+        name = str(response.get("image") or "").removeprefix("/v1/canvas-images/")
+        if status != 200 or not re.fullmatch(r"[a-f0-9]{32}\.(png|jpg|webp)", name):
+            raise ValueError(response.get("error") or response.get("reason") or "本地出图失败")
+        return resolve_out(out_root() / "_canvas_images" / name)
+
     # ---- 路由 ----
 
     def route(self, method: str, path: str,
@@ -719,8 +820,86 @@ class ApiServer:
         if method == "GET" and parts == ["healthz"]:
             return 200, self.handlers.healthz()
 
+        if method == "POST" and parts == ["v1", "previs", "preview"]:
+            from little_crew.runtime.workflow_previs import render_preview
+
+            return 200, render_preview(body, resolve_out(out_root() / "_workflow_media"))
+
+        if parts in (["v1", "previs", "health"], ["v1", "previs", "render"]):
+            from little_crew.config import blender_executable
+            from little_crew.runtime.previs_http import blender_ready, render_request
+
+            executable = blender_executable()
+            ready = blender_ready(executable)
+            if method == "GET" and parts[-1] == "health":
+                return (200 if ready else 503), {"ready": ready}
+            if method == "POST" and parts[-1] == "render":
+                if not ready:
+                    return 503, {"ok": False, "reason": "白模服务端尚未配置 Blender 程序。"}
+                return 200, render_request(body, executable=executable)
+
+        if method == "GET" and parts == ["v1", "crew"]:
+            from little_crew.agent.roster import positions
+            from little_crew.models.http_image import image_service_choices
+            from little_crew.runtime.role_overrides import configurable_roles, model_choices
+
+            configurable = configurable_roles()
+            departments = dict(director="导演组", screenplay="编剧组", art="美术组",
+                               camera="摄影组", sound="录音组", editorial="剪辑组",
+                               production="制片组", review="审片组")
+            return 200, {"roles": [
+                {"id": spec.agent_id, "title": spec.crew_title,
+                 "department": departments[spec.department.value],
+                 "summary": spec.real_world_duty or spec.notes or spec.crew_title,
+                 "requires": spec.requires, "produces": spec.produces,
+                 "llmConfigurable": spec.agent_id in configurable}
+                for spec in positions()], "textModels": model_choices(), "imageServices": image_service_choices()}
+        if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "canvas-images"]:
+            if not re.fullmatch(r"[a-f0-9]{32}\.(png|jpg|webp)", parts[2]):
+                return 404, {"error": "没有这个画布产物"}
+            directory = (out_root() / "_canvas_images").resolve()
+            if not directory.is_relative_to(out_root()):
+                return 404, {"error": "没有这个画布产物"}
+            return self.handlers.artifact_file(str(directory), parts[2])
+
+        if parts[:2] == ["v1", "settings"]:
+            from little_crew.api.settings import read_settings, save_settings, start_service, test_service
+
+            if len(parts) == 2 and method == "GET":
+                return 200, read_settings()
+            if len(parts) == 2 and method == "POST":
+                return 200, save_settings(body)
+            if parts[2:] == ["test"] and method == "POST":
+                return 200, test_service(body.get("key"))
+            if parts[2:] == ["start"] and method == "POST":
+                return 200, start_service(body.get("key"), out_root())
+
         if method == "GET" and parts == ["v1", "env"]:
             return 200, self.handlers.env(body)
+
+        if method == "POST" and parts == ["v1", "workflow"]:
+            from little_crew.runtime.node_workflow import execute_node_workflow
+
+            try:
+                return 200, execute_node_workflow(body, media_root=resolve_out(out_root() / "_workflow_media"),
+                                                  render_image=self._workflow_image)
+            except ValueError as exc:
+                return 400, {"error": str(exc)}
+
+        if method == "POST" and parts == ["v1", "workflow-frames"]:
+            from little_crew.runtime.node_workflow_media import save_frame
+
+            try:
+                return 201, {"frame": save_frame(resolve_out(out_root() / "_workflow_media"), body.get("image"))}
+            except ValueError as exc:
+                return 400, {"error": str(exc)}
+
+        if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "workflow-media"]:
+            from little_crew.runtime.node_workflow_media import MEDIA_NAME
+
+            if not MEDIA_NAME.fullmatch(parts[2]):
+                return 404, {"error": "没有这个工作流产物"}
+            return self.handlers.artifact_file(str(resolve_out(out_root() / "_workflow_media")), parts[2])
 
         if method == "POST" and parts == ["v1", "compile"]:
             out = self.handlers.compile(body,
@@ -729,17 +908,16 @@ class ApiServer:
             return (200 if out.get("ok") else 400), out
 
         if method == "POST" and parts == ["v1", "shot"]:
-            try:
-                from little_crew.models.registry import build_default_registry
-                from little_crew.runtime.backend_select import pick_backend
-                from little_crew.models.spec import BackendKind
+            from little_crew.models.http_image import IMAGE_SELECTION, local_image_backend
 
-                spec = build_default_registry().get("z-image-turbo")
-                be = (next((b for b in spec.backends
-                            if b.kind is BackendKind.HTTP), None)
-                      if spec is not None else None)
-            except Exception:                                 # noqa: BLE001
-                be = None
+            model = body.get("model")
+            selection = re.fullmatch(IMAGE_SELECTION, model) if isinstance(model, str) else None
+            if model not in (None, "", "z-image-turbo") and selection is None:
+                return 400, {"error": "请选择设置中登记的出图模型。"}
+            try:
+                be = local_image_backend(selection[1], selection[2] or "") if selection else local_image_backend()
+            except ValueError as exc:
+                return 400, {"error": str(exc)}
             try:
                 return 200, self.handlers.shot(
                     body, backend=be, render=bool(body.get("render")))
@@ -759,16 +937,21 @@ class ApiServer:
                 return 400, {"error": (f"episodeId 非法：{ep_id!r}"
                                        "（只允许字母数字与 _-，1~32 字符）")}
             try:
-                target = resolve_out(body.get("out"))
-            except ValueError as e:
-                return 400, {"error": str(e)}
-            from little_crew.runtime.episode import check_workdir_episode
+                from little_crew.runtime.role_overrides import parse_role_settings
 
-            _old, conflict = check_workdir_episode(target, ep_id)
-            if conflict and not bool(body.get("allowReuse")):
-                return 400, {"error": (f"{conflict}（换一个 out，"
-                                       "或传 allowReuse=true 强行覆盖）")}
-            run = self.runs.create("episode")
+                parse_role_settings(body.get("crewLlm"))
+                _episode_media(body)
+                target = resolve_out(body.get("out"))
+                episode_series_dir(body)
+            except (TypeError, ValueError) as e:
+                return 400, {"error": str(e)}
+            try:
+                run = self.runs.create("episode", workdir=target, episode_id=ep_id,
+                                       allow_reuse=body.get("allowReuse") is True)
+            except WorkdirBusy as exc:
+                return 409, {"error": str(exc)}
+            except ValueError as exc:
+                return 400, {"error": str(exc)}
             # 直接传函数（返回值会被 `start` 当作结果）——
             # 不要用 lambda 包一层去赋值 `run.result`，那会绕过异常处理机制。
             self.runs.start(run, lambda r: self.handlers.episode(body, r))
@@ -785,7 +968,7 @@ class ApiServer:
             root = str((r.result or {}).get("deliveryDir") or "")
             if len(parts) == 4:
                 return 200, self.handlers.artifacts(root)
-            return self.handlers.artifact_file(root, parts[4])
+            return self.handlers.artifact_file(root, unquote("/".join(parts[4:])))
 
         if method == "GET" and parts == ["v1", "runs"]:
             return 200, {"runs": [r.as_dict() for r in self.runs.all()]}
@@ -829,7 +1012,13 @@ class _Handler(BaseHTTPRequestHandler):
         if isinstance(payload, (bytes, bytearray)):
             data = bytes(payload)
             self.send_response(status)
-            self.send_header("Content-Type", "application/octet-stream")
+            path = urlparse(self.path).path
+            media_type = "application/octet-stream"
+            if path.startswith("/v1/workflow-media/"):
+                from little_crew.runtime.node_workflow_media import MEDIA_TYPES
+
+                media_type = MEDIA_TYPES.get(Path(path).suffix, media_type)
+            self.send_header("Content-Type", media_type)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -837,6 +1026,8 @@ class _Handler(BaseHTTPRequestHandler):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if self._is_settings_route(urlparse(self.path).path):
+            self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -860,11 +1051,31 @@ class _Handler(BaseHTTPRequestHandler):
             got = got[7:].strip()
         return got == want
 
+    @staticmethod
+    def _is_settings_route(path: str) -> bool:
+        return [part for part in path.split("/") if part][:2] == ["v1", "settings"]
+
+    def _check_settings_request(self, path: str, *, write: bool = False) -> bool:
+        previs = [part for part in path.split("/") if part][:2] == ["v1", "previs"]
+        if not self._is_settings_route(path) and not previs:
+            return True
+        from little_crew.api.settings import allow_settings_request
+        from little_crew.runtime.previs_http import RENDER_HEADER
+
+        if allow_settings_request(self.server.server_address[0], self.client_address[0], self.headers, write=write,
+                                  write_header=RENDER_HEADER if previs else "X-Little-Crew-Settings"):
+            return True
+        self.close_connection = True
+        self._send(403, {"error": "此接口只接受本机同源请求。"})
+        return False
+
     def do_GET(self) -> None:                                 # noqa: N802
         path = urlparse(self.path).path
         if not self._authorized(path):
             return self._send(401, {"error": "缺少或错误的 Authorization"
                                              "（需要 Bearer <LITTLE_CREW_API_TOKEN>）"})
+        if not self._check_settings_request(path):
+            return
         # SSE 单独处理（它是长连接，不是一问一答）
         parts = [p for p in path.split("/") if p]
         if (len(parts) == 4 and parts[:2] == ["v1", "runs"]
@@ -892,7 +1103,18 @@ class _Handler(BaseHTTPRequestHandler):
         if not self._authorized(path):
             return self._send(401, {"error": "缺少或错误的 Authorization"
                                              "（需要 Bearer <LITTLE_CREW_API_TOKEN>）"})
+        if not self._check_settings_request(path, write=True):
+            return
         try:
+            settings_limit = 1024 * 1024 if path.rstrip("/") == "/v1/settings" else 32768
+            if self._is_settings_route(path) and not 0 < int(self.headers.get("Content-Length") or 0) <= settings_limit:
+                self.close_connection = True
+                return self._send(413, {"error": "设置请求超出允许大小。"})
+            limits = {"/v1/workflow": 2 * 1024 * 1024, "/v1/workflow-frames": 9 * 1024 * 1024,
+                      "/v1/previs/render": 1024 * 1024, "/v1/previs/preview": 256 * 1024}
+            if path.rstrip("/") in limits and not 0 < int(self.headers.get("Content-Length") or 0) <= limits[path.rstrip("/")]:
+                self.close_connection = True
+                return self._send(413, {"error": "工作流请求超出允许大小。"})
             body = self._read_body()
         except ValueError as e:
             return self._send(400, {"error": str(e)})
@@ -922,7 +1144,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
+        self.send_header("Connection", "close")
+        self.close_connection = True
         self.end_headers()
 
         # 断线续传（2026-11-12）：客户端可带 `?from=N` 或 `Last-Event-ID: N`

@@ -57,8 +57,10 @@ def main() -> int:
           "APK_MIRROR" in docker and "PIP_INDEX_URL" in docker, "")
 
     print(); print("B. .dockerignore：密钥/数据不进构建上下文")
-    check("B1 ★★★ 排除 config 与 .env",
-          "\nconfig\n" in ignore and ".env" in ignore, "")
+    check("B1 ★★★ 只允许公开供应商配置入镜像，媒体功能安装 Pillow",
+          "config/**" in ignore and "!config/providers.custom.json" in ignore
+          and "\n.env\n" in ignore and 'COPY config/providers.custom.json ' in docker
+          and '.[media]' in docker, "")
     check("B2 ★★★ 排除 outputs / research / tests",
           "outputs" in ignore and "research" in ignore and "tests" in ignore, "")
 
@@ -80,13 +82,14 @@ def main() -> int:
 
     print(); print("E. doctor：外置服务默认不阻塞")
     old = {k: os.environ.get(k) for k in (
-        "COMFYUI_ENDPOINT", "BREEZE_TTS_ENDPOINT", "LITTLE_CREW_IMAGE_ENDPOINT",
+        "COMFYUI_ENDPOINT", "BREEZE_TTS_ENDPOINT", "LITTLE_CREW_IMAGE_ENDPOINT", "LOCAL_GEN_ENDPOINT",
         "LITTLE_CREW_NEED_VOICE", "LITTLE_CREW_NEED_LLM",
         "LITTLE_CREW_VIDEO_MODEL", "LITTLE_CREW_RENDER_PATH")}
     try:
         os.environ["COMFYUI_ENDPOINT"] = "http://127.0.0.1:59999"
         os.environ["BREEZE_TTS_ENDPOINT"] = "http://127.0.0.1:59998"
         os.environ["LITTLE_CREW_IMAGE_ENDPOINT"] = "http://127.0.0.1:59997"
+        os.environ.pop("LOCAL_GEN_ENDPOINT", None)
         os.environ.pop("LITTLE_CREW_NEED_VOICE", None)
         os.environ.pop("LITTLE_CREW_NEED_LLM", None)
         os.environ["LITTLE_CREW_VIDEO_MODEL"] = "wan22-5b-ti2v"
@@ -100,8 +103,13 @@ def main() -> int:
         check("E1 ★★★ doctor 有平台本体检查项",
               {"平台导入", "名册契约", "授权目录", "输出目录", "FFmpeg"} <= set(names),
               str(names))
-        check("E2 ★★★ local-gen / ComfyUI / TTS 标记为外置",
-              {"local-gen", "ComfyUI", "TTS"} <= {c["name"] for c in ext},
+        from little_crew.runtime.run_options import pick_main_spec
+
+        endpoint = pick_main_spec()[1].endpoint
+        check("E2 ★★★ local-gen 探活与实际渲染使用同一外置 HTTP 地址",
+              {"local-gen", "ComfyUI", "TTS"} <= {c["name"] for c in ext}
+              and endpoint == "http://127.0.0.1:59997"
+              and any(c["name"] == "local-gen" and c["detail"].startswith(endpoint) for c in ext),
               str([c["name"] for c in ext]))
         check("E3 ★★★ 外置服务不通 -> 不阻塞（默认）",
               all(not c["blocking"] for c in ext),

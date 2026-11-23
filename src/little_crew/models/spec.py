@@ -315,6 +315,10 @@ class Backend:
     #: 且画面一致性从"本地同一底模"变成"每次远端漂移"。
     #: 所以"用途限定"必须是**代码强制**（`runtime/backend_guard`），不是文档约定。
     allowed_agents: tuple[str, ...] = ()
+    #: 由外部服务接收的模型名。None 保留调用者提供的模型。
+    request_model: str | None = None
+    auth_header: str = "Authorization"
+    auth_prefix: str = "Bearer "
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -325,6 +329,9 @@ class Backend:
             "userAgent": self.user_agent,
             "responseB64Path": self.response_b64_path,
             "apiKeyEnv": self.api_key_env,
+            "requestModel": self.request_model,
+            "authHeader": self.auth_header,
+            "authPrefix": self.auth_prefix,
             "requiredKinds": list(self.required_kinds),
             "weightFiles": list(self.weight_files),
             "loraFiles": list(self.lora_files),

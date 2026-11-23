@@ -41,6 +41,8 @@ from little_crew import net as _net
 
 import json
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
 import re
 import threading
 import time
@@ -145,8 +147,26 @@ class LLMReply:
 #
 # 为什么要有它：成本表不能靠"估"。厂商返回的 `usage` 里就有 token 用量，
 # 但此前只在 `LLMReply.usage` 上停了一下就丢了 —— 于是"这一集花了多少钱"
-# 只能拍脑袋。这里按进程累计，供 `delivery/token_usage.json` 落盘。
+# 只能拍脑袋。正式运行按任务累计，独立调用仍可用于工具测量。
 _USAGE_LOG: list[dict] = []
+
+_RUN_USAGE: ContextVar[list[dict] | None] = ContextVar("little_crew_run_usage", default=None)
+
+
+@contextmanager
+def collect_episode_usage():
+    """为本集建立用量账本，退出时恢复调用者上下文。"""
+    token = _RUN_USAGE.set([])
+    try:
+        yield
+    finally:
+        _RUN_USAGE.reset(token)
+
+
+def map_with_usage(executor, function, items):
+    """让每个工作线程继承当前任务的用量账本。"""
+    futures = [executor.submit(copy_context().run, function, item) for item in items]
+    return [future.result() for future in futures]
 
 
 def note_usage(model: str, usage: Mapping[str, Any], kind: str = "llm") -> None:
@@ -154,24 +174,31 @@ def note_usage(model: str, usage: Mapping[str, Any], kind: str = "llm") -> None:
     if not isinstance(usage, Mapping):
         return
     try:
-        _USAGE_LOG.append({
+        row = {
             "model": str(model or ""),
             "kind": str(kind or "llm"),
             "input": int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0),
             "output": int(usage.get("completion_tokens") or usage.get("output_tokens") or 0),
             "cached": int(usage.get("prompt_cache_hit_tokens")
                           or usage.get("cached_tokens") or 0),
-        })
+        }
+        scope = _RUN_USAGE.get()
+        if scope is not None:
+            scope.append(row)
+        else:
+            _USAGE_LOG.append(row)
     except Exception:                                         # noqa: BLE001
         pass
 
 
 def usage_totals() -> dict:
-    """按模型汇总本进程的 token 用量（给成本报告用）。"""
+    """按模型汇总当前任务的用量。任务外保留独立的手工测量账本。"""
     from collections import Counter
 
+    scope = _RUN_USAGE.get()
+    rows = list(scope if scope is not None else _USAGE_LOG)
     per: dict[str, dict] = {}
-    for row in _USAGE_LOG:
+    for row in rows:
         k = row["model"] or "?"
         d = per.setdefault(k, {"calls": 0, "input": 0, "output": 0,
                                "cached": 0, "kinds": Counter()})
@@ -181,9 +208,9 @@ def usage_totals() -> dict:
         d["cached"] += row["cached"]
         d["kinds"][row["kind"]] += 1
     return {"kind": "token.usage", "models": per,
-            "totalCalls": len(_USAGE_LOG),
-            "totalInput": sum(r["input"] for r in _USAGE_LOG),
-            "totalOutput": sum(r["output"] for r in _USAGE_LOG)}
+            "totalCalls": len(rows),
+            "totalInput": sum(r["input"] for r in rows),
+            "totalOutput": sum(r["output"] for r in rows)}
 
 
 def reset_usage() -> None:

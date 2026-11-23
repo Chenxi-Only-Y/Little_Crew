@@ -39,11 +39,11 @@ from __future__ import annotations
 from little_crew import net as _net
 
 import hashlib
-import json
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
+from little_crew.runtime.channels.base import ChannelError
 from little_crew.runtime.cache import (
     CacheStats,
     CacheTier,
@@ -534,13 +534,14 @@ class CachingRenderer:
                                         store=False, key="",
                                         provenance=provenance)
 
-        # 幂等/缓存键：后端标识 + 全部入参。
-        # **必须含全部入参** —— 少一个就会"改了参数却复用了旧图"。
-        blob = json.dumps({"endpoint": getattr(backend, "endpoint", ""),
-                           "path": getattr(backend, "path", ""),
-                           "values": dict(values)},
-                          sort_keys=True, ensure_ascii=False)
-        key = hashlib.sha256(blob.encode("utf-8")).hexdigest()
+        from little_crew.runtime.render import http_request_hash
+
+        try:
+            key = http_request_hash(backend, values)
+        except (TypeError, ValueError, ChannelError) as exc:
+            return CacheOutcome(graph_id=job_id, ok=False, failure=FailureKind.COMPILE,
+                                reason=f"HTTP 请求无效：{exc}",
+                                seconds=time.perf_counter() - t0)
 
         memo = self._by_ir.get(key)
         if memo is not None:

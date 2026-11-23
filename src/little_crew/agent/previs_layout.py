@@ -40,7 +40,6 @@ from enum import Enum
 from typing import Any, Mapping, Sequence
 
 __all__ = [
-    "LOAD",
     "SENSOR_HEIGHT_MM",
     "SHOT_COVER",
     "Issue",
@@ -290,7 +289,11 @@ def validate_layout(layout: Mapping[str, Any], *,
         for b in subjects[i + 1:]:
             za, zb = float(a.get("z") or dist), float(b.get("z") or dist)
             xa, xb = float(a.get("x") or 0.0), float(b.get("x") or 0.0)
-            if abs(za - zb) < 0.15 and abs(xa - xb) < 0.15:
+            ya, yb = float(a.get("elevation_m") or 0), float(b.get("elevation_m") or 0)
+            ha = float(a.get("height_cm") or DEFAULT_HEIGHT_M * 100) / 100
+            hb = float(b.get("height_cm") or DEFAULT_HEIGHT_M * 100) / 100
+            overlap_y = min(ya + ha, yb + hb) > max(ya, yb)
+            if abs(za - zb) < 0.15 and abs(xa - xb) < 0.15 and overlap_y:
                 issues.append(Issue("subjects-overlap", "major",
                                     f"{a.get('who')}/{b.get('who')}",
                                     f"两人位置几乎重合（Δz={abs(za-zb):.2f}m "

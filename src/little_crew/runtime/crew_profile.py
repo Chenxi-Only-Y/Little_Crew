@@ -6,7 +6,7 @@
 `--crew-add/--crew-remove`，系统按名册的 `requires -> produces` 契约：
 
 1. **依赖闭包**：选了「灯光师」但没选「场景设计师」→ 自动补齐（并记录 `autoAdded`）
-2. **拒绝非法**：必需核心（编剧/分镜）不可删；商用（commercial）必须有合规官
+2. **拒绝非法**：必需核心（编剧、分镜师、首帧设计师）不可删；商用必须有合规官
 3. **如实报告**：`active / skipped / autoAdded / hash` 全部进 `run.report.crew`
 4. **跳过 ≠ 通过**：没启用的质检/审片/合规，交付状态只能标"未验证"
 
@@ -14,8 +14,8 @@
 
 | preset | 包含 | 用途 |
 |---|---|---|
-`minimal` | 编剧、分镜师 | 快速试拍（无质检/审片/合规，报告标未验证） |
-`standard` | minimal + 美术/场景/角色/灯光/审片/场记/后期/作曲/文学策划/剧本顾问 | 日常交付 |
+`minimal` | 编剧、分镜师、首帧设计师及所需资产职位 | 快速试拍 |
+`standard` | minimal + 美术/灯光/审片/场记/后期/作曲/剧本策划 | 日常交付 |
 `full` | 全部 19 位 | 商用/答辩演示 |
 
 **边界**：本模块只决定"哪些职位允许绑定/运行"；确定性执行（渲染/合成/混流）
@@ -28,12 +28,12 @@ import hashlib
 from typing import Any, Iterable, Mapping, Sequence
 
 from little_crew.agent.roster import DEFAULT_ROSTER as _DEFAULT_ROSTER
+from little_crew.agent.roles.script_planner import REVIEW_CAPABILITIES
 
 #: 必需核心（删了就无法产出可执行对象）。
 #:
 #: 2026-11-18（B1 全职业插件化）：不再硬编码 id 列表，而是由**名册快照**的
-#: `AgentSpec.mandatory` 派生（`core_crew` 插件里 screenwriter /
-#: storyboard_artist 标了 `mandatory=True`）。单一真源 = 职位声明本身，
+#: `AgentSpec.mandatory` 派生。单一真源 = 职位声明本身，
 #: 避免"名册说必需、编制说另一套"的两处漂移。
 MANDATORY: tuple[str, ...] = tuple(
     str(s.agent_id) for s in _DEFAULT_ROSTER
@@ -44,7 +44,7 @@ MANDATORY: tuple[str, ...] = tuple(
 PRESETS: dict[str, tuple[str, ...]] = {
     "minimal": ("screenwriter", "storyboard_artist"),
     "standard": (
-        "screenwriter", "dramaturge", "story_editor",
+        "screenwriter", "script_planner",
         "production_designer", "scene_designer", "character_designer",
         "storyboard_artist", "gaffer",
         "composer", "post_production",
@@ -63,7 +63,6 @@ QUALITY_CRITICAL: dict[str, str] = {
 #: 外部输入：没有职位生产者、也不需要职位（剧本来源/代码产物）
 EXTERNAL_INPUTS: frozenset[str] = frozenset({
     "source.novel",
-    "shot.image",        # 渲染通道（L3 工具）产出
     "episode.master",    # 合成通道产出
     "delivery.evidence", # 证据链由代码产出
 })
@@ -108,6 +107,7 @@ def _as_ids(value: Any) -> list[str]:
 def resolve(*, profile: str = "standard",
             add: Iterable[str] = (), remove: Iterable[str] = (),
             commercial: bool = False,
+            feature_roles: Iterable[str] = (),
             roster: Sequence[Any] | None = None) -> dict[str, Any]:
     """把预设/自定义选择解析成最终编制（含依赖闭包与拒绝规则）。
 
@@ -122,8 +122,14 @@ def resolve(*, profile: str = "standard",
         roster = DEFAULT_ROSTER
     by_id, producers = _roster_maps(roster)
     all_ids = [str(a.agent_id) for a in roster]
-    add_set = set(_as_ids(add))
+    add_set = set(_as_ids(add)) | set(feature_roles)
     remove_set = set(_as_ids(remove))
+    if "script_planner" in by_id:
+        for selection in (add_set, remove_set):
+            legacy = (selection & REVIEW_CAPABILITIES.keys()) - by_id.keys()
+            if legacy:
+                selection.difference_update(legacy)
+                selection.add("script_planner")
     name = str(profile or "standard").strip().lower()
     errors: list[str] = []
 
@@ -223,6 +229,8 @@ def resolve(*, profile: str = "standard",
 def apply_to_stubs(stubs: Mapping[str, Any], resolved: Mapping[str, Any]) -> dict[str, Any]:
     """按编制裁剪已构造的桩/实现表（返回被移除的 agent_id 列表）。"""
     active = set(resolved.get("active") or ())
+    if "script_planner" in active:
+        active.update(REVIEW_CAPABILITIES)
     removed = sorted(k for k in stubs if k not in active)
     for k in removed:
         stubs.pop(k, None)                            # type: ignore[union-attr]

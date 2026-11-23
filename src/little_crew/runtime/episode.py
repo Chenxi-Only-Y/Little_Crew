@@ -37,6 +37,7 @@ import pathlib
 import hashlib
 import json
 import time
+from functools import wraps
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -330,6 +331,8 @@ class EpisodeResult:
     #: 之前只看 `cacheHits`，"云端图生图不走缓存"这件事完全不可见。
     image_calls: dict[str, Any] = field(default_factory=dict)
 
+    token_usage: dict[str, Any] = field(default_factory=dict)
+
     @property
     def coverage(self) -> float:
         """已出图镜头 / 计划镜头。**这是"跑通一集"最该看的单一数字。**"""
@@ -470,9 +473,8 @@ def write_delivery(
     # 厂商返回的 usage 此前拿到就丢了 -> "这一集多少钱"只能估。
     # 落盘一份原始 token 数，价格由 tools/cost_report.py 按账单单价换算。
     try:
-        from little_crew.agent.llm import usage_totals as _ut
-
-        _u = _ut()
+        _u = (result.get("tokenUsage") if isinstance(result, Mapping)
+              else getattr(result, "token_usage", None)) or {}
         if int(_u.get("totalCalls") or 0) > 0:
             _dump("token_usage.json", _u)
     except Exception:                                       # noqa: BLE001
@@ -490,6 +492,15 @@ def write_delivery(
                                 ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:                                       # noqa: BLE001
         pass
+    if result is not None:
+        try:
+            from little_crew.runtime.report_html import build_report
+
+            build_report(_Path(workdir))
+        except Exception as exc:                              # noqa: BLE001
+            import sys
+
+            print(f"交付报告生成失败：{type(exc).__name__}: {exc}", file=sys.stderr)
     return out
 
 
@@ -646,6 +657,38 @@ def _cs_enabled() -> bool:
     from little_crew.runtime.character_sheets import enabled_by_env
 
     return enabled_by_env()
+
+
+def _track_episode_usage(run):
+    @wraps(run)
+    def tracked(self, *args, **kwargs):
+        from little_crew import net
+        from little_crew.agent.llm import collect_episode_usage, usage_totals
+
+        budget = self._series_budget()
+        with collect_episode_usage(), net.request_budget(budget.authorize_request if budget else None):
+            previous = getattr(self.orch, "script_threshold", None)
+            override = getattr(self, "script_threshold", None)
+            if override is not None:
+                self.orch.script_threshold = override
+            try:
+                result = run(self, *args, **kwargs)
+                result.token_usage = usage_totals()
+                return result
+            finally:
+                if override is not None:
+                    self.orch.script_threshold = previous
+                workdir = getattr(self, "_workdir", None) or getattr(self, "workdir", None)
+                if budget and workdir:
+                    try:
+                        delivery = Path(workdir) / "delivery"
+                        delivery.mkdir(parents=True, exist_ok=True)
+                        (delivery / "series_budget.json").write_text(
+                            json.dumps(budget.status(), ensure_ascii=False, indent=2), encoding="utf-8")
+                    except (OSError, ValueError) as exc:
+                        print(f"  系列预算报告写入失败：{exc}")
+
+    return tracked
 
 
 class EpisodeRunner:
@@ -980,13 +1023,14 @@ class EpisodeRunner:
             print(f"  ⚠️ 配额对账未运行：{type(_e_q).__name__}: {_e_q}")
 
 
-    def _check_interface_defects(self, picked, all_shots: Any = None) -> None:
+    def _check_interface_defects(self, picked, all_shots: Any = None, *, script_draft=None):
         """接口缺陷检查：落 `delivery/interface_defects.json`（**附加产物，不参与门禁**）。
 
         为什么抽出来：这段 191 行、只做"检查 + 落盘"，块内变量在块外一个都不用；
         留在 `run()` 里像一道墙，把"渲染"和"合成"隔开，读的人会以为它俩是一段。
         异常一律吞掉 —— 它是审计附加物，不该把一集跑挂。
         """
+        updated = tuple(all_shots if all_shots is not None else picked)
         try:
             from little_crew.review import interface_defects as _idef
 
@@ -1047,7 +1091,7 @@ class EpisodeRunner:
 
                         for _m in _re_rb.finditer(r"S\d{2}", _txt):
                             _rb["defects"].append({
-                                "sceneId": _m.group(0), "kind": "review.blocker",
+                                "unit": {"sceneId": _m.group(0)}, "kind": "review.blocker",
                                 "severity": "error", "reason": _txt[:160]})
                         _rb["blockers"] = len(_rb["defects"])
                     # 措辞必须区分三态：有意见 / 通过 / **未审**
@@ -1087,6 +1131,7 @@ class EpisodeRunner:
             _payload.setdefault("inputs", {})["planKeyHit"] = _plan_key
             if _rb.get("defects"):        # 整体审的意见并进缺陷清单，让定向返工接住
                 _payload.setdefault("defects", []).extend(_rb["defects"])
+                _payload["total"] = len(_payload["defects"])
             _wd = getattr(self, "_workdir", None) or getattr(self, "workdir", None)
             if _wd:
                 # ---- 定向返工（§3.10.2 第二层执行，2026-11-04）----
@@ -1109,12 +1154,14 @@ class EpisodeRunner:
                             "ok": True, "skipped": True,
                             "reason": ("开关关闭" if not _on else "无需重做"),
                         }
-                    if _want:
+                    if _want and script_draft is None:
+                        _payload["reworkRun"] = {"ok": False, "skipped": True, "reason": "缺少完整剧本"}
+                    elif _want:
                         _res = _rwp.rework_targets(
                             run_stage=self.orch.run_stage,
                             draft=script_draft,
                             defects=_payload.get("defects") or [],
-                            shots=picked,
+                            shots=updated,
                             max_scenes=3,
                             get_shots=lambda: self.orch.blackboard.value("shot.list"),
                             put_back=lambda sl: self.orch.blackboard.put(
@@ -1128,44 +1175,8 @@ class EpisodeRunner:
                             "reason": _res.get("reason", ""),
                         }
                         if _res.get("ok"):
-                            picked = tuple(_res["shots"])
-                            shots = picked
+                            updated = tuple(_res["shots"])
                             print(f"  ↻ {_res.get('reason')}")
-                            # ---- 重做后**必须复验**（2026-11-05 真跑发现）----
-                            #
-                            # 原来重做完不复验：`self.scene_conflicts` 还是重做前那份，
-                            # 于是打印「场景越权否决交付」—— **重做了却按旧结论判**。
-                            # 这里用同一个判据重扫一遍合并后的镜头：
-                            #   干净了 -> 清掉 error；还在 -> 保留（并说明是复验结果）
-                            try:
-                                from little_crew.review.scene_subject import (
-                                    check_scene_subject as _csc,
-                                    subjects_in as _s_in,
-                                )
-
-                                # 就地取一份，别依赖别的**方法**的局部量：
-                                # `_script_text` 原来只存在于 `_check_scene_subjects` 里，
-                                # 抽出方法后 run() 没有它 -> NameError ->
-                                # 复验整段被 except 吞掉（EF24 只能靠修复块复算兜住）。
-                                _script_text = str(script_draft or "")
-                                _allowed = set(_s_in(_script_text))
-                                _fresh = []
-                                for _sh in picked:
-                                    _r2 = _csc(_script_text, _sh.description,
-                                               allowed=_allowed)
-                                    _fresh.append({"shotId": _sh.shot_id, **_r2})
-                                self.scene_conflicts = _fresh
-                                _err2 = [c for c in _fresh
-                                         if c.get("severity") == "error"]
-                                # ⚠️ 复验也必须更新 `scene_veto`：
-                                # 它是 CLI 门禁唯一读的标志，2.8 时置过 True，
-                                # 只清 conflicts 不清它 → 重做完照样否决（EF20）。
-                                self.scene_veto = bool(_err2)
-                                print(f"  复验：越权 {len(_err2)} 镜"
-                                      + ("（已修好）" if not _err2 else "（仍在）"))
-                            except Exception as _e2:               # noqa: BLE001
-                                print(f"  ⚠️ 重做后未能复验："
-                                      f"{type(_e2).__name__}: {_e2}")
                         elif _res.get("reason"):
                             print(f"  ⚠️ 定向返工未生效：{_res.get('reason')}")
                 except Exception as _e:                        # noqa: BLE001
@@ -1182,6 +1193,7 @@ class EpisodeRunner:
                 print(f"  接口缺陷 {_payload['total']} 条 -> {_dst.name}")
         except Exception as _e:                                # noqa: BLE001
             print(f"  ⚠️ 接口缺陷清单未生成：{type(_e).__name__}: {_e}")
+        return updated
 
 
     def _compare_ir_hashes(self, picked, irs) -> None:
@@ -1249,6 +1261,7 @@ class EpisodeRunner:
                         pass
         except Exception:                                    # noqa: BLE001
             pass
+    @_track_episode_usage
     def run(self, source: str, *, limit: int | None = None,
             on_progress: Any = None) -> EpisodeResult:
         t0 = time.perf_counter()
@@ -1367,7 +1380,10 @@ class EpisodeRunner:
                                     else script_draft)},
                          meta={"episodeId": self.episode_id,
                                "sourceLen": len(str(source or "")),
-                               "sourceHead": str(source or "")[:80]})
+                               "sourceHead": str(source or "")[:80],
+                               **(getattr(self, "checkpoint_inputs", None) or
+                                  {"inputHash": _sc.input_hash(source)})},
+                         invalidate_after=True)
         except Exception:                                    # noqa: BLE001
             pass
 
@@ -1572,7 +1588,8 @@ class EpisodeRunner:
                           {"shotList": (_sl_ck.as_dict()
                                         if hasattr(_sl_ck, "as_dict") else _sl_ck)},
                           meta={"episodeId": self.episode_id,
-                                "shots": len(getattr(_sl_ck, "shots", ()) or ())})
+                                "shots": len(getattr(_sl_ck, "shots", ()) or ())},
+                          invalidate_after=True)
         except Exception:                                    # noqa: BLE001
             pass
 
@@ -1609,7 +1626,18 @@ class EpisodeRunner:
         # 这里把三类「单元之间的接口」信号格式化成可定位的缺陷，
         # 落 delivery/interface_defects.json，供定向返工与证据链使用。
         # **它是附加产物，不参与门禁判决。**
-        self._check_interface_defects(picked, shots)
+        repaired_shots = self._check_interface_defects(picked, shots, script_draft=script_draft)
+        if tuple(shots) != repaired_shots:
+            shots = repaired_shots
+            shot_list = self.orch.blackboard.value("shot.list") or shot_list
+            scaled = self._apply_target_duration(list(shots), shot_list)
+            if scaled is not None:
+                shots = tuple(scaled["shots"])
+                shot_list = scaled["shotList"]
+            planned = len(shots) if limit is None else min(len(shots), int(limit))
+            picked = shots[:planned]
+            self._check_scene_subjects(picked, script_draft)
+            self._audit_scene_quota(script_draft, shots)
 
         if self.scene_conflicts:
             # **按严重度分开报**：越权新增 = 协作冲突（该退）；丢场景 = 特写的常态（不该退）
@@ -1679,8 +1707,9 @@ class EpisodeRunner:
         # 档位不是人选的：由导演计划（role/priority/allowLong）+ 该场镜数 + 复用信号决定，
         # 决策依据写进 delivery/scene_views.json。
         self._mark("scene_views")
-        self.scene_views_report = self._run_scene_views(picked, director_info,
-                                                         script_draft)
+        defer_optional_images = self._series_budget() is not None
+        if not defer_optional_images:
+            self.scene_views_report = self._run_scene_views(picked, director_info, script_draft)
 
         # ---- 3) 桥接 ----
         # ⚠️ **提示词要进证据链**（2026-10-17 补）。
@@ -1792,12 +1821,19 @@ class EpisodeRunner:
         # `channel_unavailable: 无法连接 127.0.0.1:8188`，而集成 20 分钟才发现。
         # 先探一次，探不到就**明确报错**，别让 6 镜在后面才丢。
         self._render_backend_healthcheck()
-        if str(getattr(self, "render_path", "local") or "local") == "cloud":
-            # 云端路径**由用户显式开启**（`--render-path cloud`，2026-11-14 用户要求）：
-            # 不从"后端是否本地"去猜 —— 猜错会悄悄烧钱。整集图生图（每镜带锚点）。
-            rstats = self._render_cloud(picked)
-        else:
-            rstats = self._render(irs, on_progress=on_progress)
+        from little_crew.agent.roles import role_implementation
+        from little_crew.agent.roles.first_frame_designer import CAPABILITY, SPEC
+
+        def render_first_frames(_shot_list):
+            if str(getattr(self, "render_path", "local") or "local") == "cloud":
+                return self._render_cloud(picked)
+            return self._render(irs, on_progress=on_progress)
+
+        self.orch.bind(SPEC.agent_id, role_implementation(SPEC.agent_id, "render")(render_first_frames))
+        frame_stage = self.orch.run_stage(SPEC.agent_id, CAPABILITY, {"shot.list": shot_list})
+        if not frame_stage.ok:
+            raise RuntimeError(frame_stage.error)
+        rstats = self.orch.blackboard.value("shot.image")
         batch = rstats["batch"]
 
         # 单镜失败重试一次（只重试"通道不可用"这类瞬时错误）
@@ -1848,6 +1884,10 @@ class EpisodeRunner:
 
         self._materialize_batch(batch, picked)
         gate_dict = gate_report.as_dict() if gate_report is not None else {}
+        if defer_optional_images:
+            self.scene_views_report = self._run_scene_views(picked, director_info, script_draft)
+        if self.scene_concepts_enabled:
+            self._run_scene_concepts(picked, script_draft)
         # #6 可观测性：门禁完整报告落盘（终端只打印摘要，交付物里要能定位）
         try:
             import json as _gj
@@ -1952,7 +1992,8 @@ class EpisodeRunner:
         # ---- 口型视频通道（2026-11-15）：只在显式开启时跑，失败不阻断 ----
         self._stage_lipsync(picked, per_shot_artifacts)
 
-        self._stage_vision(picked, irs, per_shot_artifacts, artifacts)
+        self._stage_vision(picked, irs, per_shot_artifacts, artifacts,
+                           priority_shots={r["shotId"] for r in applied_repairs if r.get("shotId")})
         # ---- 场记跨镜审计（2026-11-15）：只报警，不返工 ----
         self._stage_continuity(picked, per_shot_artifacts)
         # 封面设计师（2026-11-13）：选帧 或 生成（默认选帧）
@@ -2095,6 +2136,10 @@ class EpisodeRunner:
                 for _aid, _info in _stage_map.items():
                     if isinstance(_info, Mapping) and _info.get("ok"):
                         _stage_ev[_aid] = ["delivery/run.report.json"]
+                if any(round_.planning is not None for round_ in cycle.rounds):
+                    _stage_ev["script_planner"] = ["delivery/script.rounds.json"]
+                if any(per_shot_artifacts.values()):
+                    _stage_ev["first_frame_designer"] = ["delivery/run.report.json"]
                 if isinstance(getattr(self, "_cover_report", None), Mapping) \
                         and self._cover_report.get("enabled"):
                     _stage_ev["cover_designer"] = ["delivery/run.report.json"]
@@ -2396,13 +2441,14 @@ class EpisodeRunner:
         # 配音前探活（2026-11-11）：EF26/EF28 各有 1~2 句失败，
         # 事后**手动重调同一句就成功** —— 是 TTS 后端瞬时不可用。
         # 探一次，不可用就等 10 秒再试（仍失败就照常跑，失败会落进 rows）。
-        if getattr(self, "voice_enabled", False):
+        from little_crew.runtime import tts_breeze as _tts_v
+
+        tts_endpoint = _tts_v.server_endpoint()
+        if getattr(self, "voice_enabled", False) and tts_endpoint:
             try:
                 import time as _t_v
                 import urllib.request as _ur_v
-                from little_crew.runtime import tts_breeze as _tts_v
-
-                _ep_v = _tts_v.server_endpoint().rstrip("/") + "/health"
+                _ep_v = tts_endpoint + "/health"
                 _ok_v = False
                 for _try_v in range(1, 3):
                     try:
@@ -2643,7 +2689,7 @@ class EpisodeRunner:
                 print(f"  ⚠️ 配音未运行：{type(_e_v).__name__}: {_e_v}")
 
 
-    def _stage_vision(self, picked, irs, per_shot_artifacts, artifacts):
+    def _stage_vision(self, picked, irs, per_shot_artifacts, artifacts, *, priority_shots=()):
         """视觉闸 + 定向重渲（2026-11-10 抽出，**顺序已修正**）。
 
         原块整体搬入（8 空格层 → 方法体层，未改缩进）。
@@ -2684,6 +2730,8 @@ class EpisodeRunner:
                     if "continuity_supervisor" in (getattr(self.orch, "_impls", {}) or {}):
                         _qc_payload = {
                             "shot.image": dict(_imgs),
+                            "shots": [shot.as_dict() for shot in picked],
+                            "priorityShots": sorted(priority_shots),
                             "descriptions": {str(getattr(_s9, "shot_id", "")):
                                              str(getattr(_s9, "description", ""))
                                              for _s9 in picked},
@@ -2710,7 +2758,8 @@ class EpisodeRunner:
                         # （EF29 实测视觉闸单独占 13 分钟）。构造器传，chat_image 没有该参数。
                         client=_LC(getattr(self, "vision_model", "") or "deepseek-flash",
                                    timeout_s=45),
-                        max_shots=int(getattr(self, "vision_max_shots", 12)))
+                        max_shots=int(getattr(self, "vision_max_shots", 12)),
+                        priority_shots=priority_shots)
                 if _wdv:
                     (_outv := Path(str(_wdv)) / "delivery").mkdir(
                         parents=True, exist_ok=True)
@@ -2826,18 +2875,21 @@ class EpisodeRunner:
                     if _re_images := _re_imgs:
                         from little_crew.agent.llm import LlmClient as _LC2
 
-                        _rv = _vr.review(_re_shots, _re_images,
-                                         client=_LC2(getattr(self, "vision_model", "")
-                                                     or "deepseek-flash", timeout_s=45),
+                        qc = (getattr(self.orch, "_impls", {}) or {}).get("continuity_supervisor")
+                        client = getattr(qc, "client", None) or _LC2(
+                            getattr(self, "vision_model", "") or "deepseek-flash", timeout_s=45)
+                        _rv = _vr.review(_re_shots, _re_images, client=client,
                                          max_shots=len(_re_imgs))
+                        reviewed_ids = {str(row.get("shotId")) for row in _rv.get("rows", ())
+                                        if row.get("reviewed")}
                         _still_bad = {str(f.get("shotId")) for f in (_rv.get("findings") or ())
                                       if f.get("severity") == "error"}
                         for _rr in _log["rerendered"]:
                             _sid_r = str(_rr.get("shotId") or "")
                             _log["verified"].append({
                                 "shotId": _sid_r,
-                                "ok": bool(_rv.get("reviewedCount")) and _sid_r not in _still_bad,
-                                "reviewed": int(_rv.get("reviewedCount") or 0),
+                                "ok": _sid_r in reviewed_ids and _sid_r not in _still_bad,
+                                "reviewed": int(_sid_r in reviewed_ids),
                                 "stillBad": _sid_r in _still_bad,
                             })
                         _ok_n = sum(1 for v in _log["verified"] if v["ok"])
@@ -3014,7 +3066,8 @@ class EpisodeRunner:
             self._cover_report["error"] = "没有 workdir"
             return
         try:
-            from little_crew.review import cover_designer as _cd
+            from little_crew.agent.roles import role_implementation
+            from little_crew.agent.roles.cover_designer import summarize
 
             out = Path(str(wd)) / "delivery"
             # 候选：每镜的第一张产物（路径解析与视觉闸同一套）
@@ -3037,7 +3090,8 @@ class EpisodeRunner:
                             if f.is_file():
                                 refs.append(str(f))
                                 break
-            report = _cd.build_cover(refs, imgs, out, mode=mode,
+            build_cover = role_implementation("cover_designer", "build")
+            report = build_cover(refs, imgs, out, mode=mode,
                                      title=str(getattr(self, "cover_title", "")
                                                 or getattr(self, "title", "") or ""),
                                      title_mode=str(getattr(self, "cover_title_mode",
@@ -3051,7 +3105,7 @@ class EpisodeRunner:
                                      badge=str(getattr(self, "cover_badge", "") or ""),
                                      variants=int(getattr(self, "cover_variants", 2) or 2))
             self._cover_report = {"enabled": True, **report}
-            print(f"  封面设计师（{mode}）：{_cd.summarize(report)}")
+            print(f"  封面设计师（{mode}）：{summarize(report)}")
             (out / "cover.json").write_text(
                 __import__("json").dumps(self._cover_report, ensure_ascii=False,
                                          indent=2, default=str), encoding="utf-8")
@@ -3079,10 +3133,10 @@ class EpisodeRunner:
         self._character_sheets["enabled"] = True
         wd = getattr(self, "_workdir", None) or getattr(self, "workdir", None)
         try:
-            from little_crew.agent.character_sheet import CharacterDesignerRules
+            from little_crew.agent.roles import role_implementation
             from little_crew.runtime.character_sheets import CharacterSheetPainter
 
-            rules = CharacterDesignerRules()
+            rules = role_implementation("character_designer", "rules")()
             lib = rules.design(script_draft, episode_id=self.episode_id)
             if not lib.sheets:
                 print("  ⚠️ 角色设计师：剧本里没有识别出角色，未出图集")
@@ -3586,9 +3640,11 @@ class EpisodeRunner:
                       or _cr.DEFAULT_MODEL)
         # A3（2026-11-16）：记下**实际用的云端模型**，交付素材登记才能覆盖它
         self.cloud_model = _cloud_mid
+        budget = self._series_budget()
+        cloud_options = {"authorize": lambda model: budget.authorize_render("main", model)} if budget else {}
         res = _cr.render_plan(
             picked, rows, anchors, out_dir,
-            model=_cloud_mid, extra=style, workers=4)
+            model=_cloud_mid, extra=style, workers=4, **cloud_options)
         # #6 修复：云端出图尺寸由服务商决定（实测 1672x941），
         # 但 IR 的 resolution_matches 按 engine_resolution(832x480) 校验 ->
         # 落盘前统一归一，否则每镜都会被门禁判 RETRY。
@@ -4200,6 +4256,7 @@ class EpisodeRunner:
     scene_cards: Any = None
     #: 场景空间视图（2026-11-17）：Tier1/Tier2 由上游信号自动选
     scene_views_enabled: bool = False
+    scene_concepts_enabled: bool = False
     #: 每集 Tier3（九宫格+平面图）上限，默认 2 场
     scene_views_hero_max: int = 2
     #: 档位决策：LLM（默认）或频率启发式；人工覆盖优先
@@ -4975,10 +5032,10 @@ class EpisodeRunner:
 
     def _design_characters(self, script: str) -> Any:
         """跑角色设计师，产出定妆表。**失败不阻断整集。**"""
-        from little_crew.agent.character_sheet import CharacterDesignerRules
+        from little_crew.agent.roles import role_implementation
 
         try:
-            rules = CharacterDesignerRules(
+            rules = role_implementation("character_designer", "rules")(
                 overrides=self.character_overrides or {})
             return rules.design(script, episode_id=self.episode_id)
         except Exception:                                     # noqa: BLE001
@@ -5029,11 +5086,12 @@ class EpisodeRunner:
             if _w > 1 and len(jobs) > 1:
                 # 云端才走到这里（本地策略恒为 1）：远端排队，本地只等 I/O
                 from concurrent.futures import ThreadPoolExecutor
+                from little_crew.agent.llm import map_with_usage
 
                 with ThreadPoolExecutor(max_workers=min(_w, len(jobs))) as _ex:
-                    _outs = list(_ex.map(
+                    _outs = map_with_usage(_ex,
                         lambda j: self.renderer.render_http(j[0], backend, job_id=j[1]),
-                        jobs))
+                        jobs)
                 # ⚠️ 必须包成 `CachedBatch` 再返回：下游全靠它的派生属性
                 # （`cache_hits` / `rendered` / `seconds_saved` …）。
                 # 2026-11-13 云端并行首次真跑：直接返回 list -> 成片阶段
@@ -5519,6 +5577,25 @@ class EpisodeRunner:
         sched = self.orch.blackboard.value("production.schedule")
         return {"ok": True, "schedule": dict(sched) if isinstance(sched, Mapping) else {}}
 
+    def _series_budget(self):
+        from little_crew.runtime.series_budget import SeriesBudget
+        from os import environ
+
+        base = getattr(self, "series_dir", "") or environ.get("LITTLE_CREW_SERIES_DIR", "")
+        return SeriesBudget.open(base.strip(), self.episode_id)
+
+    def _run_scene_concepts(self, picked, script):
+        from little_crew.runtime import scene_concepts
+
+        workdir = getattr(self, "_workdir", None) or getattr(self, "workdir", None)
+        if not workdir:
+            return
+        report = scene_concepts.generate(
+            workdir, script=script, shots=picked, card_for=self._scene_card_for,
+            style=str(getattr(self, "style_hint", "") or ""),
+            scene_views=self.scene_views_report, budget=self._series_budget())
+        print(f"  终稿概念图：{report['ready']}/{len(report['scenes'])} 场")
+
     def _run_scene_views(self, picked: Sequence[Any],
                          director_info: Mapping[str, Any] | None = None,
                          script: Any = None) -> dict:
@@ -5546,7 +5623,7 @@ class EpisodeRunner:
                 except Exception:                            # noqa: BLE001
                     cards[sid] = {}
             plan = (director_info or {}).get("plan") or {}
-            _hero_max = int(getattr(self, "scene_views_hero_max", 2) or 2)
+            _hero_max = max(0, int(getattr(self, "scene_views_hero_max", 2)))
             _overrides = getattr(self, "scene_views_tiers", None) or {}
             _client = None
             if bool(getattr(self, "scene_views_llm", True)):
@@ -5572,17 +5649,19 @@ class EpisodeRunner:
 
                 _bible = _sb.load(_series_dir)
                 aliases = _bible.get("sceneAliases") or {}
+                keys = {sid: f"{self.episode_id}:{sid}" for sid in cards}
                 _scenes = (script.get("scenes") if isinstance(script, Mapping)
                            else getattr(script, "scenes", ()) or ())
                 for _sc in _scenes or ():
                     if isinstance(_sc, Mapping):
-                        _sid = str(_sc.get("id") or _sc.get("sceneId") or "")
+                        _sid = str(_sc.get("scene_id") or _sc.get("id") or _sc.get("sceneId") or "")
                         _head = str(_sc.get("heading") or "")
                     else:
                         _sid = str(getattr(_sc, "scene_id", "") or "")
                         _head = str(getattr(_sc, "heading", "") or "")
                     if _sid:
-                        keys[_sid] = _sb.stable_scene_key(_head, aliases=aliases)
+                        keys[_sid] = (_sb.stable_scene_key(_head, aliases=aliases)
+                                      or f"{self.episode_id}:{_sid}")
                         # 系列已登记过该场景 -> 用台账卡片（跨集 canonical，避免每集重生成导致哈希变化）
                         _ent = (_bible.get("scenes") or {}).get(keys[_sid]) or {}
                         if isinstance(_ent, Mapping) and _ent.get("card"):
@@ -5601,12 +5680,16 @@ class EpisodeRunner:
                                 "plannerCostCny": _pp.get("costCny")}
                 reuse_map = {}
                 for sid, row in tiers.items():
-                    key = str(row.get("sceneKey") or keys.get(sid, ""))
+                    key = str(row.get("sceneKey") or keys.get(sid) or sid)
+                    keys[sid] = key
                     dec = _sb.decide_reuse(_bible, scene_key=key,
                                            card=cards.get(sid),
                                            desired_tier=int(row.get("tier") or 1))
                     ent = (_bible.get("scenes") or {}).get(key) or {}
                     dec["from"] = ",".join(str(x) for x in (ent.get("episodes") or []))
+                    available = _sb.decide_reuse(_bible, scene_key=key, card=cards.get(sid),
+                                                 desired_tier=1)
+                    dec["availableAssets"] = available.get("assets") or {}
                     reuse_map[sid] = dec
             else:
                 # ---- 单集模式：整集 LLM 决策（0.4.9 行为）----
@@ -5622,15 +5705,19 @@ class EpisodeRunner:
                                 "seriesNote": _tp.get("seriesNote"),
                                 "error": _tp.get("error"),
                                 "plannerCostCny": _tp.get("costCny")}
+            budget = self._series_budget()
             rep = _sv.generate(scene_cards=cards, shots=picked,
                                director_plan=plan, workdir=wd, enabled=True,
                                script=script, tiers=tiers or None,
                                reuse_map=reuse_map or None,
                                tier3_max=_hero_max,
+                               budget=budget, scene_keys=keys,
                                verify=True)   # 空景 QC：模型常无视"无人物"
             rep["tierPlan"] = planner_meta
             if _series_dir:
                 rep["seriesDir"] = _series_dir
+            if budget:
+                rep["budget"] = budget.status()
             _sv.write_report(wd, rep)
             # ---- 回写系列台账（#8：按集写 + 合并锁，不再整份覆盖） ----
             if _series_dir and _bible is not None:
@@ -5642,6 +5729,8 @@ class EpisodeRunner:
                 _inc_usage: list[dict] = []
                 _cast_rows: list[dict] = []
                 for sid, sc in (rep.get("scenes") or {}).items():
+                    if sc.get("skipped"):
+                        continue
                     key = (keys.get(sid) or _sb2.stable_scene_key(
                         str((tiers or {}).get(sid, {}).get("sceneKey")
                             or sid), aliases=aliases))
@@ -5661,7 +5750,8 @@ class EpisodeRunner:
                         "card": cards.get(sid),
                         "tier": int(sc.get("tier") or 1),
                         "decisionSource": tier_source,
-                        "reason": str(_row.get("reason") or ""),
+                        "reason": str((sc.get("decision") or {}).get("budgetReason")
+                                      or _row.get("reason") or ""),
                         "assets": assets,
                         "action": _act,
                     })
@@ -5824,7 +5914,7 @@ class EpisodeRunner:
 
         plan = self.orch.blackboard.value("episode.plan")
         if not isinstance(plan, Mapping):
-            return {"ok": False, "reason": "导演没有产出 episode.plan"}
+            return {"ok": False, "reason": "导演助理没有产出单集拍摄规划"}
         # 导演默认机位（cameraDefaults）：**CLI 显式设置优先**；
         # 否则整集继承导演默认（单镜 camera_map 仍可覆盖）。
         _cd = plan.get("cameraDefaults") or {}
@@ -6225,26 +6315,37 @@ class EpisodeRunner:
         def param(nid: str, key: str) -> Any:
             return next(n for n in ir["nodes"] if n["id"] == nid)["params"][key]
 
-        _fallback = {"prompt": param("n_prompt", "text"),
-                     "negative_prompt": param("n_neg", "text"),
-                     "width": param("n_latent", "width"),
-                     "height": param("n_latent", "height"),
-                     "steps": self.engine_steps, "seed": self.engine_seed}
+        from little_crew.ir.canonical import content_hash, derive_seed
+
+        sd = (ir.get("provenance") or {}).get("seedDerivation") or {}
+        if all(k in sd for k in ("episodeIdx", "sceneIdx", "shotIdx")):
+            seed = derive_seed(int(sd.get("projectSeed", self.engine_seed)), int(sd["episodeIdx"]),
+                               int(sd["sceneIdx"]), int(sd["shotIdx"]), int(sd.get("attempt", 0)),
+                               bits=31)
+        else:
+            shot_index = int(content_hash(ir).rsplit(":", 1)[-1][:16], 16)
+            seed = derive_seed(int(self.engine_seed), 0, 0, shot_index, bits=31)
+
+        def fallback() -> dict[str, Any]:
+            return {"prompt": param("n_prompt", "text"),
+                    "negative_prompt": param("n_neg", "text"),
+                    "width": param("n_latent", "width"),
+                    "height": param("n_latent", "height"),
+                    "steps": self.engine_steps, "seed": seed}
         try:
             from little_crew.compiler.exits import compile_ir
 
-            out = compile_ir(ir, None, kind="image", seed=self.engine_seed)
+            out = compile_ir(ir, None, kind="image", seed=seed)
         except Exception as exc:                              # noqa: BLE001
             print(f"  ⚠️ IR 出口编译异常（退回旧取值）：{type(exc).__name__}: {exc}")
-            return _fallback
+            return fallback()
         if not out.ok:
             print(f"  ⚠️ IR 出口编译失败（退回旧取值）：{out.error}")
-            return _fallback
-        # 只回旧的那 6 个键：多带键会改变幂等哈希，让已有缓存全部失效
+            return fallback()
         values = {k: out.params[k] for k in
                   ("prompt", "negative_prompt", "width", "height")}
         values["steps"] = self.engine_steps
-        values["seed"] = self.engine_seed
+        values["seed"] = out.params["seed"]
         # notices 只提示一次（一集 40 镜会刷屏）
         for note in out.notices:
             if note not in getattr(self, "_exit_notes_shown", set()):

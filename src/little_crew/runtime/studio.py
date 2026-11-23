@@ -286,7 +286,9 @@ class StudioServer:
                     body = json.loads(self.rfile.read(n) or b"{}")
                 except Exception as e:                        # noqa: BLE001
                     return self._json({"ok": False, "reason": f"请求体不是 JSON：{e}"}, 400)
-                if not srv.blender:
+                from little_crew.config import blender_endpoint, blender_executable
+
+                if not (blender_executable(srv.blender) or blender_endpoint()):
                     return self._json({"ok": False,
                                        "reason": "服务未配置 Blender，只能预览不能重渲"}, 400)
                 try:

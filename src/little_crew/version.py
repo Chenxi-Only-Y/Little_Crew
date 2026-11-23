@@ -1,6 +1,6 @@
 """版本与标识的唯一来源。
 
-设计依据（STRUCTURE.md 原则 1）
+设计依据（STRUCTURE.md 的版本号章节）
 ------------------------------
 本模块集中定义**应用版本**，避免在多处重复维护导致漂移。
 
@@ -48,8 +48,8 @@ PROJECT_SLUG = "little-crew"
 #: Python 导入包名
 PACKAGE_NAME = "little_crew"
 
-#: 人类可读的版本号。**发行流程只改这一处。**
-VERSION = "0.8.6"
+#: 应用版本。发行时同步 Python 和前端的包元数据。
+VERSION = "0.9.0"
 
 #: 版本阶段。用于运行时行为分支（如 alpha 阶段打印更激进的告警）
 #:
@@ -60,7 +60,7 @@ VERSION_STAGE = "beta"
 
 #: PEP 440 规范化后的版本。规范用连字符（alpha.1），
 #: 而 Python 打包体系要求用点（a1）；两者指向同一版本。
-PEP440_VERSION = "0.8.6"
+PEP440_VERSION = "0.9.0"
 
 #: 兼容惯例：与本模块 VERSION 保持同步
 __version__ = VERSION

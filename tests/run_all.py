@@ -85,8 +85,8 @@ SUITES: list[tuple[str, list[str], int | None]] = [
     ("音乐床决策", [sys.executable, "-m", "little_crew.runtime.music_stage_check"], 14),
     ("逐场分镜", [sys.executable, "-m", "little_crew.runtime.storyboard_stage_check"], 18),
     ("场景主体修复", [sys.executable, "-m", "little_crew.runtime.subject_repair_check"], 16),
-    ("视觉重渲", [sys.executable, "-m", "little_crew.runtime.vision_rework_check"], 18),
-    ("断点续跑", [sys.executable, "-m", "little_crew.runtime.stage_checkpoint_check"], 18),
+    ("视觉重渲", [sys.executable, "-m", "little_crew.runtime.vision_rework_check"], 19),
+    ("断点续跑", [sys.executable, "-m", "little_crew.runtime.stage_checkpoint_check"], 19),
     ("人工 Gate", [sys.executable, "-m", "little_crew.runtime.human_gate_check"], 17),
     ("产物清理", [sys.executable, "-m", "little_crew.runtime.prune_artifacts_check"], 21),
     ("进度落盘", [sys.executable, "-m", "little_crew.runtime.progress_check"], 20),
@@ -149,9 +149,8 @@ SUITES: list[tuple[str, list[str], int | None]] = [
     # 重试上限 2；仍红/契约红/无判官都**诚实升级人工**，不假装绿。
     ("边界重拍自动循环", [sys.executable, "-m", "little_crew.runtime.boundary_retake_check"], 70),
     ("插件化注册", [sys.executable, "-m", "little_crew.runtime.plugin_check"], 36),
-    # B1 全职业插件化（2026-11-18）：19 职位迁 plugins/core_crew，名册/编制/依赖图/画布
-    # 全部从插件注册表构建；两插件全部加载时 20/20（19 默认 + 总导演 showrunner）。
-    ("全职业插件化 20/20", [sys.executable, "-m", "little_crew.runtime.core_crew_check"], 50),
+    # 职位声明和执行入口集中在 agent/roles；两个内置插件合计 20 个职位。
+    ("全职业插件化 20/20", [sys.executable, "-m", "little_crew.runtime.core_crew_check"], 51),
     ("职业依赖/顺序", [sys.executable, "-m", "little_crew.runtime.position_order_check"], 22),
     ("场景档位 LLM 决策", [sys.executable, "-m", "little_crew.runtime.scene_tier_planner_check"], 20),
     # 系列资产台账（2026-11-18 #8）：多进程并发写 + 合并锁（按集增量、原子写、
@@ -159,6 +158,7 @@ SUITES: list[tuple[str, list[str], int | None]] = [
     ("系列资产台账", [sys.executable, "-m", "little_crew.runtime.series_bible_check"], 44),
     ("每镜资产记录", [sys.executable, "-m", "little_crew.runtime.shot_manifest_check"], 19),
     ("系列档位决策", [sys.executable, "-m", "little_crew.runtime.series_planner_check"], 15),
+    ("系列预算与终稿概念图", [sys.executable, "-m", "little_crew.runtime.series_budget_check"], 17),
     ("cameraDefaults 导演计划", [sys.executable, "-m", "little_crew.runtime.camera_defaults_check"], 12),
     ("场景卡→提示词", [sys.executable, "-m", "little_crew.ir.scene_card_check"], 12),
     ("渲染编排", [sys.executable, "-m", "little_crew.runtime.render_check"], 60),
@@ -189,7 +189,7 @@ SUITES: list[tuple[str, list[str], int | None]] = [
     ("确定性验收门禁", [sys.executable, "-m", "little_crew.review.check"], 116),
     ("L3 跨模型族盲读", [sys.executable, "-m", "little_crew.agent.blind_check"], 19),
     ("L2 一致性描述子", [sys.executable, "-m", "little_crew.review.embed_check"], 51),
-    ("命令行与 HTTP 接口", [sys.executable, "-m", "little_crew.cli.check"], 72),
+    ("命令行与 HTTP 接口", [sys.executable, "-m", "little_crew.cli.check"], 77),
     ("运维 CLI（doctor/library/report）", [sys.executable, "-m", "little_crew.cli.ops_check"], 16),
     ("部署边界（镜像/外部服务）", [sys.executable, "-m", "little_crew.cli.deploy_check"], 25),
     ("20 集批量回归（语料/汇总）", [sys.executable, "-m", "little_crew.cli.regression_check"], 14),
@@ -201,16 +201,12 @@ SUITES: list[tuple[str, list[str], int | None]] = [
 ]
 
 
-def _extract_count(text: str) -> int | None:
-    """从输出里提取「结果：N/M 通过」的 M。解析失败返回 None。"""
-    for line in text.splitlines():
-        if "结果：" in line and "通过" in line:
-            try:
-                frac = line.split("结果：")[1].split()[0]      # 形如 36/36
-                return int(frac.split("/")[1])
-            except (IndexError, ValueError):
-                return None
-    return None
+def _extract_count(text: str) -> tuple[int, int] | None:
+    """从套件输出读取真实通过数与执行数。"""
+    import re
+
+    match = re.search(r"^结果：\s*(\d+)/(\d+)\s+通过", text, re.MULTILINE)
+    return (int(match[1]), int(match[2])) if match else None
 
 
 def main() -> int:
@@ -240,7 +236,8 @@ def main() -> int:
     print()
 
     total_passed = 0
-    total_expected = 0
+    total_executed = 0
+    skipped: list[tuple[str, int]] = []
     failures: list[tuple[str, str]] = []
     t0 = time.perf_counter()
 
@@ -255,24 +252,27 @@ def main() -> int:
         out = (proc.stdout or "") + (proc.stderr or "")
         count = _extract_count(out)
         ok = proc.returncode == 0
+        was_skipped = ok and "结果：SKIP" in out.splitlines()
+        if was_skipped and expected is not None:
+            skipped.append((name, expected))
+        elif expected is not None and count is not None:
+            passed, executed = count
+            total_passed += passed
+            total_executed += executed
+            ok = ok and passed == executed == expected
+        elif expected is not None:
+            ok = False
+            out += "\n套件未报告真实执行数。"
 
-        if expected is not None:
-            total_expected += expected
-            if count is not None:
-                total_passed += count
-            elif ok:
-                # 退出码为 0 但没解析到数字：按期望值计入，避免统计偏低
-                total_passed += expected
-
-        mark = "v" if ok else "X"
-        count_txt = f"{count} 项" if count is not None else "—"
+        mark = "-" if was_skipped else "v" if ok else "X"
+        count_txt = ("跳过" if was_skipped else f"{count[0]}/{count[1]} 项" if count else "—")
         print(f" [{mark}] {name:20} {count_txt:>8}   {elapsed:5.2f}s")
 
         if not ok:
             failures.append((name, out))
 
-        if expected is not None and count is not None and count != expected:
-            print(f"       ⚠ 用例数由 {expected} 变为 {count} —— "
+        if expected is not None and count is not None and count[1] != expected:
+            print(f"       ⚠ 用例数由 {expected} 变为 {count[1]} —— "
                   f"请确认是有意增删，还是测试被误改")
 
     total_elapsed = time.perf_counter() - t0
@@ -288,8 +288,10 @@ def main() -> int:
         print(f"结果：FAIL（{len(failures)} 个套件失败，耗时 {total_elapsed:.2f}s）")
         return 1
 
-    print(f"结果：全部通过 —— 功能用例 {total_passed}/{total_expected}，"
-          f"外加架构守卫 PASS，耗时 {total_elapsed:.2f}s")
+    print(f"结果：已执行用例 {total_passed}/{total_executed} 通过，"
+          f"架构守卫 PASS，耗时 {total_elapsed:.2f}s")
+    for name, expected in skipped:
+        print(f"跳过：{name}（{expected} 个计划用例未执行）")
     print("=" * 78)
     return 0
 

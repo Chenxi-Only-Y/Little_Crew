@@ -171,8 +171,8 @@ def _need(env: str, default: bool = False) -> bool:
 
 def _external(name: str, url: str, path: str, *,
               blocking: bool = False, hint: str = "") -> dict[str, Any]:
-    ok, why = _http_ok(url)
-    detail = f"{url} · {why}"
+    ok, why = _http_ok(url) if url else (False, "未配置地址")
+    detail = f"{url} · {why}" if url else why
     if hint:
         detail += f" · {hint}"
     return {"name": name, "ok": ok, "blocking": bool(blocking and not ok),
@@ -198,11 +198,10 @@ def run_checks() -> list[dict[str, Any]]:
                 or os.environ.get("OUTPUTS_DIR") or "outputs")
     comfy = (_cfg("COMFYUI_ENDPOINT", "http://127.0.0.1:8188")
              or "http://127.0.0.1:8188").rstrip("/")
-    tts = (_cfg("BREEZE_TTS_ENDPOINT", "http://127.0.0.1:8110")
-           or "http://127.0.0.1:8110").rstrip("/")
-    localgen = (_cfg("LITTLE_CREW_IMAGE_ENDPOINT", "")
-                or _cfg("IMAGE_API_ENDPOINT", "")
-                or "http://127.0.0.1:8100").rstrip("/")
+    from little_crew.config import breeze_tts_endpoint, local_gen_endpoint
+
+    tts = breeze_tts_endpoint()
+    localgen = local_gen_endpoint()
 
     checks: list[dict[str, Any]] = []
 
@@ -242,7 +241,7 @@ def run_checks() -> list[dict[str, Any]]:
         _na = False
     _need_voice = _need("LITTLE_CREW_NEED_VOICE") and not _na
     checks.append(_external(
-        "TTS", tts + "/health", "audio.tts", blocking=_need_voice,
+        "TTS", tts + "/health" if tts else "", "audio.tts", blocking=_need_voice,
         hint=("视频模型原生音轨 → 不需要 TTS"
               if _na else
               ("需要外部配音（LITTLE_CREW_NEED_VOICE=1）" if _need_voice
@@ -323,7 +322,7 @@ def main(argv=None) -> int:
               + ", ".join(f"{c['name']}{'✓' if c['ok'] else '✗'}" for c in _ext))
     if blocking:
         print(f"  阻塞项 {len(blocking)} 个：{', '.join(c['name'] for c in blocking)}")
-        print("  起服务：见 docs/16「开工检查」；端口不对用环境变量改")
+        print("  本机可在「设置 → 外置服务」配置程序路径并启动；部署见 docs/21-部署与外部服务.md")
         return 2
     print("  全部就绪 —— 可以开跑")
     return 0

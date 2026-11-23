@@ -9,7 +9,9 @@
 """
 from __future__ import annotations
 
+import os
 import sys
+from unittest.mock import patch
 
 _r = []
 
@@ -58,15 +60,14 @@ def main() -> int:
           info4["error"][:70])
 
     print(); print("D. 摘要不泄露密钥")
-    lines = LC.describe_binding(info2)
-    text = " | ".join(lines)
-    import os
-
-    raw_key = os.environ.get("LLM_API_KEY") or ""
+    raw_key = "fixture-only-deepseek-secret"
+    with patch.dict(os.environ, {"DEEPSEEK_API_KEY": raw_key}):
+        masked = LC.bind_llm_crew(default_crew_stubs(), llm=True, llm_model="deepseek-flash")
+    text = " | ".join(LC.describe_binding(masked))
     check("D1 ★★★ 摘要行有模型名", "deepseek" in text or "编剧" in text, text[:80])
-    check("D2 ★★★ 摘要不含完整密钥", (not raw_key) or (raw_key not in text), "")
+    check("D2 ★★★ 摘要不含完整密钥", raw_key not in text, "")
     check("D3 ★★★ 密钥是掩码形式（含 …）",
-          ("…" in text) or (not raw_key), text[:100])
+          raw_key[:6] + "…" + raw_key[-4:] in text, "")
 
     print(); print("E. TLS 只对显式声明的供应商放开（2026-11-14 GLM 小修）")
     from little_crew.models.registry import build_default_registry as _reg
@@ -100,7 +101,7 @@ def main() -> int:
 
     try:
         _llm_mod._net.urlopen = _fake
-        _llm_mod.LlmClient("GLM-5.3-flash").chat("hi", temperature=0)
+        _llm_mod.LlmClient("GLM-5.3-flash", api_key=raw_key).chat("hi", temperature=0)
     except Exception:                                         # noqa: BLE001
         pass
     finally:
@@ -110,7 +111,7 @@ def main() -> int:
     _cap.clear()
     try:
         _llm_mod._net.urlopen = _fake
-        _llm_mod.LlmClient("deepseek-flash").chat("hi", temperature=0)
+        _llm_mod.LlmClient("deepseek-flash", api_key=raw_key).chat("hi", temperature=0)
     except Exception:                                         # noqa: BLE001
         pass
     finally:

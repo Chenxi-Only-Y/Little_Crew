@@ -128,25 +128,32 @@ def layer_of(path: Path) -> str | None:
     return rel.parts[0]
 
 
-def parse_imports(path: Path) -> tuple[list[str], list[str]]:
+def parse_imports(path: Path) -> tuple[list[str], bool]:
     """返回 (little_crew 内部导入的目标层列表, 是否使用了 sys.path 操控)。"""
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     targets: list[str] = []
     uses_syspath = False
 
+    def record(parts: list[str]) -> None:
+        if len(parts) >= 2 and parts[0] == "little_crew" and parts[1] in LAYER_ORDER:
+            targets.append(parts[1])
+
+    package = ["little_crew", *path.relative_to(SRC).parts[:-1]] if path.is_relative_to(SRC) else []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == "sys" or alias.name.startswith("sys."):
-                    pass
+                record(alias.name.split("."))
         elif isinstance(node, ast.ImportFrom):
-            mod = node.module or ""
-            if mod.startswith("little_crew."):
-                parts = mod.split(".")
-                if len(parts) >= 2 and parts[1] in LAYER_ORDER:
-                    targets.append(parts[1])
-            elif mod == "sys":
-                pass
+            parts = node.module.split(".") if node.module else []
+            if node.level:
+                if node.level > len(package):
+                    continue
+                parts = package[:len(package) - node.level + 1] + parts
+            if parts == ["little_crew"]:
+                for alias in node.names:
+                    record(parts + alias.name.split("."))
+            else:
+                record(parts)
         elif isinstance(node, ast.Call):
             func = node.func
             # 检测 sys.path.insert / sys.path.append
@@ -401,7 +408,7 @@ ROOT = Path(__file__).resolve().parents[1]
 #: **规范没有机器检查，就等于没有规范。** 这条守卫把它变成会失败的测试。
 ALLOWED_ROOT_ENTRIES: frozenset[str] = frozenset({
     # 目录（§1 目录职责表逐条对应）
-    "src", "tests", "config", "docs", "research", "outputs", "logs",
+    "src", "frontend", "tests", "config", "docs", "research", "outputs", "logs",
     # 独立校验脚本（2026-11-04）：`tools/verify_evidence.py`
     #
     # 独立的意义：只用标准库、不 import little_crew，

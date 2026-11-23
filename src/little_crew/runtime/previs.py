@@ -83,7 +83,8 @@ def layout_to_spec(layout: Mapping[str, Any], *,
     subj_out = [{"who": str(s.get("who") or f"P{i}"),
                  "x": float(s.get("x") or 0.0),
                  "z": float(s.get("z") or 0.0),
-                 "height_cm": float(s.get("height_cm") or 168.0)}
+                 "height_cm": float(s.get("height_cm") or 168.0),
+                 **{key: float(s[key]) for key in ("elevation_m", "rotation_deg") if key in s}}
                 for i, s in enumerate(subs)]
     if not subj_out:
         warns.append("布局里没有 subjects —— 渲染器会拒绝")
@@ -120,13 +121,13 @@ def layout_to_spec(layout: Mapping[str, Any], *,
 
 
 def find_ffmpeg() -> str:
-    """找 ffmpeg。**优先环境变量，其次 PATH**，都不行就报错 —— 不猜固定路径。"""
-    import os
+    """优先使用白模编码器覆盖值，再走项目通用的 FFmpeg 查找。"""
+    from little_crew.runtime.video import find_ffmpeg as find_video_ffmpeg
 
     cand = (os.environ.get("FFMPEG") or "").strip()
     if cand and (Path(cand).is_file() or shutil.which(cand)):
         return cand
-    got = shutil.which("ffmpeg")
+    got = find_video_ffmpeg()
     if got:
         return got
     raise RuntimeError(
@@ -237,6 +238,16 @@ def render_layout(layout: Mapping[str, Any], *, blender: str,
     spec_path = out_dir / "shot.json"
     spec_path.write_text(json.dumps(spec, ensure_ascii=False, indent=2),
                          encoding="utf-8")
+    from little_crew.config import blender_endpoint, blender_executable
+
+    endpoint = blender_endpoint() if not blender and not script else ""
+    if endpoint:
+        from little_crew.runtime.previs_http import render_remote
+
+        request_layout = {**layout, "shot": {**(layout.get("shot") or {}), "duration_sec": spec["shot"]["duration_sec"]}}
+        result = render_remote(endpoint, request_layout, out_dir, resolution=resolution, fps=fps, with_control=with_control)
+        return {**result, "profile": prof_dict, "warnings": warns + result.get("warnings", [])}
+    blender = blender_executable(blender)
     script_path = Path(script) if script else default_blender_script()
 
     try:

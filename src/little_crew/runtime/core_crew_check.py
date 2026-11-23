@@ -2,7 +2,7 @@
 
 锁住七件事：
 1 **迁移源码守卫**：职位声明已从 `agent/roster.py` 迁出 ——
-   roster 不再有 `AgentSpec(` 字面量；`plugins/core_crew.py` 有 19 条；
+   roster 不再有 `AgentSpec(` 字面量；`agent/roles/` 提供 19 个核心职位；
    `agent/crew_spec.py` 提供结构（枚举 + AgentSpec）；roster 仍 re-export
 2 **注册表**：core_crew 自动注册、positions=19、职位归属索引、默认名册标记、
    ensure 幂等；清单校验（positions 必填 agent_id / 同插件内不重复 /
@@ -56,7 +56,7 @@ def main() -> int:
     SRC = ROOT / "src" / "little_crew"
     roster_src = (SRC / "agent" / "roster.py").read_text(encoding="utf-8")
     crew_spec_src = (SRC / "agent" / "crew_spec.py").read_text(encoding="utf-8")
-    core_src = (SRC / "plugins" / "core_crew.py").read_text(encoding="utf-8")
+    role_dir = SRC / "agent" / "roles"
 
     from little_crew.agent.crew_spec import (AgentSpec, Department,
                                              ExecutionKind, STAGE_ORDER, Stage)
@@ -71,7 +71,7 @@ def main() -> int:
     from little_crew.runtime import crew_profile as CP
     from little_crew.runtime import pipeline_graph as PG
     from little_crew.runtime import position_order as PO
-    from little_crew.plugins import core_crew as CORE
+    from little_crew.agent.roles import core_crew as CORE
 
     reg = get_registry()
     default_ids = _ids(DEFAULT_ROSTER)
@@ -79,9 +79,14 @@ def main() -> int:
     print(); print("A. 迁移源码守卫（19 职位不再硬编码在 roster.py）")
     check("A1 ★★★ roster.py 不再出现 `AgentSpec(` 字面量（职位已迁出）",
           "AgentSpec(" not in roster_src, "")
-    check("A2 ★★★ core_crew.py 有 19 条职位声明且 SPECS=19",
-          core_src.count("AgentSpec(") == 19 and len(CORE.SPECS) == 19
-          and isinstance(CORE.SPECS, tuple), f"{core_src.count('AgentSpec(')}")
+    check("A2 ★★★ 19 个核心职位的声明与执行入口均位于 agent/roles",
+          len(CORE.SPECS) == 19 and isinstance(CORE.SPECS, tuple)
+          and set(CORE.PLUGIN.implementations) == set(default_ids)
+          and all("AgentSpec(" in (role_dir / f"{aid}.py").read_text(encoding="utf-8")
+                  for aid in default_ids)
+          and all(reg.role_implementation(aid, variant) is impl
+                  for aid, variants in CORE.PLUGIN.implementations.items()
+                  for variant, impl in variants.items()), "")
     check("A3 ★★★ crew_spec.py 提供结构（Department/Stage/ExecutionKind/"
           "STAGE_ORDER/AgentSpec）",
           all(x in crew_spec_src for x in (
@@ -111,8 +116,8 @@ def main() -> int:
           str(CORE.PLUGIN.name))
     mand = tuple(s.agent_id for s in DEFAULT_ROSTER
                  if getattr(s, "mandatory", False))
-    check("A8 ★★ 必需职位由 spec.mandatory 声明（仅编剧/分镜）",
-          mand == ("screenwriter", "storyboard_artist"), str(mand))
+    check("A8 ★★ 必需职位由 spec.mandatory 声明（编剧、分镜师、首帧设计师）",
+          mand == ("screenwriter", "storyboard_artist", "first_frame_designer"), str(mand))
 
     print(); print("B. 注册表：core_crew 自动注册 + 职位索引")
     m = reg.get("core_crew")
@@ -164,11 +169,13 @@ def main() -> int:
           cross and reg.get("dup_plugin_b") is None
           and "dup_position" not in _ids(reg.positions()), "")
     check("B12 ★★★ 默认插件模块清单指向 core_crew（DEFAULT_PLUGIN_MODULES）",
-          DEFAULT_PLUGIN_MODULES == ("little_crew.plugins.core_crew",),
+          DEFAULT_PLUGIN_MODULES == ("little_crew.agent.roles.core_crew",),
           str(DEFAULT_PLUGIN_MODULES))
 
     print(); print("C. 20/20 口径：19 核心 + 1 总导演（全部插件 positions）")
     load_plugin("little_crew.plugins.series_showrunner")
+    check("C0 ★★★ 总导演旧加载路径、职位执行入口与能力调用一致",
+          reg.role_implementation("showrunner", "plan") is reg.provider("series.plan"), "")
     all_pos = reg.positions()
     check("C1 ★★★ 加载 showrunner 后注册表 positions=20", len(all_pos) == 20,
           str(len(all_pos)))
@@ -241,7 +248,7 @@ def main() -> int:
           and order.index("screenwriter") < order.index("director")
           < order.index("storyboard_artist"), "")
     check("D8 ★★★ crew_profile.MANDATORY 由 spec.mandatory 派生",
-          CP.MANDATORY == ("screenwriter", "storyboard_artist")
+          CP.MANDATORY == ("screenwriter", "storyboard_artist", "first_frame_designer")
           and CP.MANDATORY == tuple(s.agent_id for s in DEFAULT_ROSTER
                                     if s.mandatory), str(CP.MANDATORY))
     full = CP.resolve(profile="full")
@@ -270,7 +277,10 @@ def main() -> int:
     snapshot = _ids(DEFAULT_ROSTER)
     check("E1 ★★★ 卸载 core_crew -> 注册表职位清空（原始注册表视角）",
           reg.unload("core_crew") is True and reg.positions() == []
-          and reg.default_roster() == (), str(reg.names()))
+          and reg.default_roster() == () and not reg.default_role_factories()
+          and _raises(lambda: reg.role_implementation("director", "llm"))
+          and _raises(lambda: reg.role_implementation("showrunner", "plan")),
+          str(reg.names()))
     check("E2 ★★★ 此时 DEFAULT_ROSTER 快照仍 19 且校验不崩",
           len(DEFAULT_ROSTER) == 19 and _ids(DEFAULT_ROSTER) == snapshot
           and validate_roster() == [], f"{len(DEFAULT_ROSTER)}")

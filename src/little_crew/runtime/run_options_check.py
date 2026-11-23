@@ -4,7 +4,7 @@
 1 `parse_cast_anchors`：列表/字典两种形式；**路径不存在必须报错**（不静默）
 2 外观注入：读同目录 `sheet.json` 的 appearance，并带"禁止换装"约束
 3 `apply_options`：把语义落到 runner 属性（含 cover/char-sheets/云端模型名）
-4 剧本阈值：设置环境变量、0 表示不设
+4 剧本阈值：运行实例独立覆盖，0 保留进程默认值
 5 主渲染模型选择：默认 z-image-turbo；云端模型可选；未注册报错
 """
 from __future__ import annotations
@@ -77,21 +77,23 @@ def main() -> int:
                             render_model="gpt-image-2.6-sunburst",
                             shots_target=12, target_seconds=60,
                             cover=True, cover_title="最后一班",
-                            char_sheets=True, vision_max=6,
+                            char_sheets=True, scene_concepts=True, vision_max=6,
                             script_threshold=55)
+        original_threshold = os.environ.get("LITTLE_CREW_SCRIPT_THRESHOLD")
         eff = RO.apply_options(r, opts)
         check("C1 ★★★ runner 属性全部落地",
               r.shots_target == 12
               and abs(r.target_seconds - 60) < 1e-9 and r.cover_enabled is True
               and r.cover_title == "最后一班" and r.character_sheets_enabled is True
-              and r.vision_max_shots == 6 and r.cast_anchors.get("少女"), "")
+              and r.scene_concepts_enabled and r.vision_max_shots == 6 and r.cast_anchors.get("少女"), "")
         check("C2 ★★★ 外观注入生效（禁止换装）", "禁止换装" in str(r.style_hint), "")
         check("C3 ★★ 摘要可写进证据", eff.get("cover") is True
               and eff.get("scriptThreshold") == 55.0, str(eff))
-        check("C4 ★★★ 阈值写入环境变量",
-              os.environ.get("LITTLE_CREW_SCRIPT_THRESHOLD") == "55.0", "")
-        RO.set_script_threshold(0)
-        os.environ.pop("LITTLE_CREW_SCRIPT_THRESHOLD", None)
+        other = _Runner()
+        RO.apply_options(other, RO.normalize())
+        check("C4 ★★★ 任务阈值不改变进程及其他任务的默认值",
+              r.script_threshold == 55.0 and other.script_threshold is None
+              and os.environ.get("LITTLE_CREW_SCRIPT_THRESHOLD") == original_threshold, "")
 
         print(); print("D. 主渲染模型选择")
         spec1, be1 = RO.pick_main_spec("")

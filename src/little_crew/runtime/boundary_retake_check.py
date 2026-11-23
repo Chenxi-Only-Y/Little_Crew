@@ -28,6 +28,74 @@ def check(name, cond, detail=""):
 ROOT = Path(__file__).resolve().parents[3]
 
 
+def _series_routes_agree() -> bool:
+    """各模式用真实汇总代码、替身出片与判图验证，且续跑复用证据。"""
+    import importlib.util
+    from contextlib import redirect_stdout
+    from io import StringIO
+    from subprocess import CompletedProcess
+    from unittest.mock import patch
+
+    from little_crew.runtime.chapter_plan_check import _plan
+
+    spec = importlib.util.spec_from_file_location("series_run_check_target", ROOT / "tools/series_run.py")
+    assert spec is not None and spec.loader is not None
+    series_run = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(series_run)
+
+    class Buffer(StringIO):
+        def reconfigure(self, **kwargs):
+            pass
+
+    def episode(cmd, **kwargs):
+        work = Path(cmd[cmd.index("--workdir") + 1])
+        delivery, assets = work / "delivery", work / "assets"
+        delivery.mkdir(parents=True, exist_ok=True)
+        assets.mkdir(exist_ok=True)
+        (delivery / "series.json").write_text("{}", encoding="utf-8")
+        (delivery / "run.report.json").write_text('{"ok": true}', encoding="utf-8")
+        (assets / "frame.png").write_bytes(Path(cmd[cmd.index("--story-file") + 1]).read_bytes())
+        return CompletedProcess(cmd, 0, "", "")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        for mode in ("serial", "parallel", "hybrid"):
+            work = home / mode
+            scripts = work / "scripts"
+            scripts.mkdir(parents=True)
+            plan = _plan()
+            for chapter in plan["chapters"]:
+                (scripts / f"{chapter['chapterId']}.txt").write_text("test", encoding="utf-8")
+            outline = work / "plan.json"
+            outline.write_text(json.dumps(plan), encoding="utf-8")
+            argv = ["series_run.py", "--series-dir", str(work), "--out-root", str(work / "out"),
+                    "--plan", str(outline), "--mode", mode, "--boundary-vlm", "--retake-red"]
+            verdicts = [{"level": "red", "ok": False}, {"level": "green", "ok": True}]
+            with (patch.object(sys, "argv", argv),
+                  patch.object(series_run.subprocess, "run", side_effect=episode) as child,
+                  patch("little_crew.runtime.boundary_audit.audit_visual", side_effect=verdicts) as audit,
+                  patch("little_crew.runtime.boundary_retake.run_retake_loop",
+                        return_value={"level": "green", "ok": True, "attempts": 1}) as retake,
+                  redirect_stdout(Buffer())):
+                first, resumed = series_run.main(), series_run.main()
+            summary = json.loads((work / "run-summary.json").read_text(encoding="utf-8"))
+            if (first or resumed or child.call_count != 3 or audit.call_count != 2
+                    or retake.call_count != 1 or not callable(retake.call_args.kwargs["judge"])
+                    or summary["boundaryPending"] or summary["rows"][1].get("retakeAttempts") != 1):
+                return False
+            (scripts / "CH02.txt").write_text("已修改的第二章", encoding="utf-8")
+            with (patch.object(sys, "argv", argv),
+                  patch.object(series_run.subprocess, "run", side_effect=episode) as child,
+                  patch("little_crew.runtime.boundary_audit.audit_visual",
+                        return_value={"level": "green", "ok": True}),
+                  redirect_stdout(Buffer())):
+                changed = series_run.main()
+            summary = json.loads((work / "run-summary.json").read_text(encoding="utf-8"))
+            if changed or child.call_count != 1 or [row["resumed"] for row in summary["rows"]] != [True, False, True]:
+                return False
+        return True
+
+
 def _png(path: Path, color=(30, 30, 30)) -> Path:
     from PIL import Image
 
@@ -433,9 +501,10 @@ def main() -> int:
               and (wd / "delivery" / "retake-result.json").is_file(), "")
         sig_plan = list(inspect.signature(BR.plan).parameters)
         sig_run = list(inspect.signature(BR.run_retake).parameters)
-        check("G5 ★★ plan/run_retake 参数列表未变（调用方不受影响）",
+        check("G5 ★★ 原参数保持兼容，预算授权是可选关键字参数",
               sig_plan == ["boundary", "workdir", "max_shots"]
-              and sig_run == ["workdir", "shots", "hint", "renderer"],
+              and sig_run == ["workdir", "shots", "hint", "renderer", "authorize"]
+              and inspect.signature(BR.run_retake).parameters["authorize"].default is None,
               f"{sig_plan} / {sig_run}")
         check("G6 ★★ __all__ 导出新接口（hint_from_diffs / run_retake_loop）",
               "hint_from_diffs" in BR.__all__ and "run_retake_loop" in BR.__all__, "")
@@ -453,8 +522,7 @@ def main() -> int:
     check("H4 ★★★ 旧硬编码 hint 已移除（不再直接 run_retake）",
           "保持与上一章同一空间/同一背景/同一光线；只补拍接戏镜" not in src
           and "_brt.run_retake(" not in src and "_brt2.run_retake(" not in src, "")
-    check("H5 ★★★ 主循环 + 续跑分支都走 run_retake_loop（>=2 处）",
-          src.count("run_retake_loop(") >= 2, str(src.count("run_retake_loop(")))
+    check("H5 ★★★ 串行、并行和混合共用边界审与重拍，续跑复用结果", _series_routes_agree())
     check("H6 ★★★ 行留痕字段齐全",
           all(k in src for k in ('"retakeAttempts"', '"retakeEscalated"',
                                  '"retakeLevel"', '"retakeResult"')), "")

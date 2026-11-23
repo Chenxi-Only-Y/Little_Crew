@@ -56,9 +56,16 @@ def main() -> int:
     check("B3 ★ 镜头时长被带过来", rows[0]["shotSeconds"] == 5.0, "")
 
     print(); print("C. 合成 + 对齐（假后端）")
+    def write_wav(path, seconds):
+        import wave
+
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(path), "wb") as stream:
+            stream.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+            stream.writeframes(b"\0\0" * (8000 * seconds))
+
     def fake_synth(text, path, voice="", instruction=""):
-        Path(str(path)).parent.mkdir(parents=True, exist_ok=True)
-        Path(str(path)).write_bytes(b"RIFFfake")
+        write_wav(path, 7)
         return {"ok": True, "seconds": 7.0, "voice": voice,
                 "instruction": instruction, "error": "", "sha256": "abc"}
 
@@ -85,8 +92,7 @@ def main() -> int:
         if key not in _seen:
             _seen.add(key)
             return {"ok": False, "seconds": 0.0, "error": "FileNotFoundError: 假故障"}
-        Path(str(path)).parent.mkdir(parents=True, exist_ok=True)
-        Path(str(path)).write_bytes(b"RIFFfake")
+        write_wav(path, 4)
         return {"ok": True, "seconds": 4.0, "voice": voice,
                 "instruction": instruction, "error": "", "sha256": "def"}
 

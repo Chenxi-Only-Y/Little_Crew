@@ -1,14 +1,12 @@
-"""一次性维护脚本：版本号提升 + 测试计数同步 + 一致性校验。
+"""同步并核对应用版本。
 
-用法（从 platform 目录）： python tests/_bump.py 0.4.0-alpha.1 0.4.0-alpha.2
-
-**本脚本是一次性工具**，完成后可删除。之所以用 Python 而非 PowerShell：
-本机 pwsh 5.1 的路径拼接（`Join-Path` 参数个数、`[IO.Path]::Combine` 与
-中文路径交互）反复出问题，而 Python 的 pathlib 行为明确可控。
+用法：python tests/bump_version.py OLD NEW
+传入相同版本时只校验。README、文档索引和变更记录应随发行手动更新。
 """
 
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 import sys
@@ -16,15 +14,11 @@ import sys
 BASE = pathlib.Path(__file__).resolve().parents[1]
 
 #: 需要同步版本号的文件
-VERSION_FILES = [
+PYTHON_VERSION_FILES = (
     "pyproject.toml",
-    "config/project.toml",
     "src/little_crew/version.py",
-    "README.md",
-]
-
-#: 需要同步测试计数的文件
-COUNT_FILES = ["README.md", "ARCHITECTURE.md", "STRUCTURE.md"]
+)
+APP_VERSION_FILES = ("config/project.toml", "frontend/package.json", "frontend/package-lock.json")
 
 
 def pep440(v: str) -> str:
@@ -47,42 +41,33 @@ def main() -> int:
     print(f"版本提升: {old} -> {new}   (PEP440: {old_p} -> {new_p})")
     print("=" * 70)
 
-    for rel in VERSION_FILES:
-        p = BASE / rel
-        if not p.exists():
-            print(f"  skip (不存在) {rel}")
-            continue
-        t = p.read_text(encoding="utf-8")
-        o = t
-        t = t.replace(old, new).replace(old_p, new_p)
-        if t != o:
-            p.write_text(t, encoding="utf-8")
-            print(f"  updated  {rel}")
-        else:
-            print(f"  nochange {rel}")
-
-    print()
-    print("=" * 70)
-    print("测试计数同步: 190 -> 209")
-    print("=" * 70)
-    subs = [
-        ("190 项功能测试", "209 项功能测试"),
-        ("功能用例 190/190", "功能用例 209/209"),
-        ("功能用例 190", "功能用例 209"),
-        ("190/190", "209/209"),
-        ("编译器与能力矩阵                 94 项", "编译器与能力矩阵                 94 项"),
-    ]
-    for rel in COUNT_FILES:
-        p = BASE / rel
-        if not p.exists():
-            continue
-        t = p.read_text(encoding="utf-8")
-        o = t
-        for a, b in subs:
-            t = t.replace(a, b)
-        if t != o:
-            p.write_text(t, encoding="utf-8")
-            print(f"  updated  {rel}")
+    if old != new:
+        updates = {
+            "pyproject.toml": ((f'version = "{old_p}"', f'version = "{new_p}"', 1),),
+            "src/little_crew/version.py": (
+                (f'\nVERSION = "{old}"', f'\nVERSION = "{new}"', 1),
+                (f'\nPEP440_VERSION = "{old_p}"', f'\nPEP440_VERSION = "{new_p}"', 1),
+            ),
+            "config/project.toml": ((f'version = "{old}"', f'version = "{new}"', 1),),
+            "frontend/package.json": ((f'  "version": "{old}"', f'  "version": "{new}"', 1),),
+            "frontend/package-lock.json": (
+                (f'\n  "version": "{old}"', f'\n  "version": "{new}"', 1),
+                (f'\n      "version": "{old}"', f'\n      "version": "{new}"', 1),
+            ),
+        }
+        pending = {}
+        for rel in PYTHON_VERSION_FILES + APP_VERSION_FILES:
+            path = BASE / rel
+            content = path.read_text(encoding="utf-8")
+            for previous, replacement, count in updates[rel]:
+                if previous not in content:
+                    print(f"  [X] {rel} 未找到旧版本字段")
+                    return 1
+                content = content.replace(previous, replacement, count)
+            pending[path] = content
+        for path, content in pending.items():
+            path.write_text(content, encoding="utf-8")
+            print(f"  updated  {path.relative_to(BASE)}")
         else:
             print(f"  nochange {rel}")
 
@@ -114,6 +99,13 @@ def main() -> int:
 
     cp = tomllib.loads((BASE / "config" / "project.toml").read_text(encoding="utf-8"))
     chk("config/project.toml", cp["project"]["version"] == new, cp["project"]["version"])
+
+    package = json.loads((BASE / "frontend/package.json").read_text(encoding="utf-8"))
+    lock = json.loads((BASE / "frontend/package-lock.json").read_text(encoding="utf-8"))
+    chk("frontend/package.json", package["version"] == new, package["version"])
+    chk("frontend/package-lock.json", lock["version"] == lock["packages"][""]["version"] == new, lock["version"])
+    for rel in ("README.md", "docs/README.md"):
+        chk(f"{rel} 含当前版本", new in (BASE / rel).read_text(encoding="utf-8"))
 
     cl = (BASE / "CHANGELOG.md").read_text(encoding="utf-8")
     chk(f"CHANGELOG 含 [{new}]", f"## [{new}]" in cl)

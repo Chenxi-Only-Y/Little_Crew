@@ -1,0 +1,100 @@
+.settings-page {
+  --settings-paper: #fff;
+  --settings-ink: #171717;
+  --settings-muted: #52606a;
+  --settings-rule: #e1e7eb;
+  --settings-accent: #185d53;
+  min-height: 100dvh;
+  background: var(--settings-paper);
+  color: var(--settings-ink);
+  color-scheme: light;
+}
+#root:has(.settings-page) .app-nav {
+  --nav-text: #263640;
+  --nav-glass: rgb(36 63 81 / .07);
+  --nav-glass-hover: rgb(36 63 81 / .16);
+  --nav-glass-active: rgb(36 63 81 / .12);
+}
+
+#root:has(.settings-page) .app-nav a:focus-visible,
+.settings-page :is(button, input, select, textarea):focus-visible { outline-color: #287c70; }
+
+.settings-content {
+  width: min(980px, calc(100% - 2 * clamp(16px, 3vw, 48px)));
+  margin-inline: auto;
+  padding-block: calc(var(--lc-top-capsule-inset) + var(--lc-nav-height) + clamp(24px, 4vh, 38px)) 48px;
+}
+.settings-content h1 {
+  margin: 0 0 clamp(14px, 2.8dvh, 24px); font-size: clamp(38px, 5.1vw, 72px);
+  line-height: 1.05; letter-spacing: -.055em; font-weight: 690;
+}
+.settings-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: clamp(16px, 2.8dvh, 25px); }
+.settings-tabs button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 36px; padding: 6px 13px;
+  border: 1px solid var(--settings-rule); border-radius: 999px; color: var(--settings-muted); font-size: 13px; font-weight: 620;
+  transition: color var(--lc-ease-fast), background var(--lc-ease-fast), border-color var(--lc-ease-fast);
+}
+.settings-tabs button:hover { color: var(--settings-ink); background: #f5f7f8; }
+.settings-tabs button[aria-pressed="true"] { color: var(--settings-accent); background: #e8f5f1; border-color: #b4dacf; }
+.settings-form, .settings-banner {
+  padding: clamp(15px, 3vw, 27px); border: 1px solid var(--settings-rule);
+  border-radius: var(--lc-radius-24); background: var(--settings-paper);
+}
+.settings-section-heading { margin-bottom: 16px; }
+.settings-custom-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.settings-custom-heading h2 { margin-bottom: 0; }
+.settings-section-heading h2 {
+  margin: 0 0 5px; font-weight: 670; font-size: clamp(19px, 2.2vw, 28px); letter-spacing: -.035em; line-height: 1.2;
+}
+.settings-section-heading p, .settings-muted { margin: 0; color: var(--settings-muted); font-size: 13px; line-height: 1.6; }
+.settings-list { display: grid; }
+.settings-input { min-width: 0; display: grid; gap: 3px; }
+.settings-input input, .settings-profile-fields input, .settings-profile-fields textarea,
+.settings-model-row input, .settings-protocol select {
+  min-width: 0; width: 100%; height: 38px; padding-inline: 10px; border: 1px solid #c7d2d9; border-radius: 9px;
+  background: #fbfcfd; color: var(--settings-ink); font-size: 13px;
+}
+.settings-page :is(input, textarea)::placeholder { color: #5e6b76; opacity: 1; }
+.settings-page :is(input, textarea):disabled { background: #f2f5f6; border-color: var(--settings-rule); }
+.settings-profile-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.settings-profile-fields label { min-width: 0; display: grid; gap: 5px; color: var(--settings-ink); font-size: 13px; }
+.settings-request-details summary { cursor: pointer; padding: 5px 0; font-size: 13px; font-weight: 650; }
+.settings-request-details .settings-profile-fields { margin-top: 9px; }
+.settings-profile-template { grid-column: 1 / -1; }
+.settings-profile-fields textarea { height: auto; min-height: 96px; padding: 9px 10px; resize: vertical; font-family: monospace; }
+.settings-connection-list { margin: 0; padding: 0; list-style: none; }
+.settings-connection, .settings-key-field {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding-block: 13px; border-top: 1px solid var(--settings-rule);
+}
+.settings-connection[data-current] strong { color: var(--settings-accent); }
+.settings-connection-info { min-width: 0; display: grid; gap: 3px; overflow-wrap: anywhere; }
+.settings-connection-info > span, .settings-key-field small { color: var(--settings-muted); font-size: 12px; }
+.settings-connection-actions, .settings-editor-heading { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.settings-editor-heading { justify-content: space-between; }
+.settings-editor-heading h3 { margin: 0; font-size: 15px; font-weight: 650; }
+.settings-connection-editor { margin-top: 12px; padding: clamp(12px, 2vw, 18px); border: 1px solid var(--settings-rule); border-radius: var(--lc-radius-14); }
+.settings-protocol { display: grid; gap: 5px; margin-block: 12px; max-width: 320px; font-size: 13px; }
+.settings-connection-fields { display: grid; gap: 14px; min-width: 0; margin: 12px 0 0; padding: 0; border: 0; }
+.settings-models { display: grid; gap: 8px; }
+.settings-model-row { display: grid; grid-template-columns: 64px minmax(0, 1fr) auto; align-items: center; gap: 8px; font-size: 13px; }
+.settings-default-toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--settings-muted); }
+.settings-inline-key { display: flex; align-items: center; gap: 10px; border-top: 1px solid var(--settings-rule); margin-top: 14px; }
+.settings-inline-key .settings-key-field { border-top: 0; flex: 1; }
+.settings-key-field > span { display: grid; gap: 3px; }
+.settings-key-field .settings-input { width: min(100%, 440px); }
+.settings-footer { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 11px; }
+.settings-footer > p { margin-right: auto; }
+
+.settings-page .button { border-radius: 999px; padding-inline: 14px; }
+.settings-page .button--primary { background: #17232a; color: #fff; }
+.settings-page .button--primary:hover { background: #264048; }
+.settings-page .button--secondary { border-color: #c7d2d9; background: var(--settings-paper); color: var(--settings-ink); }
+.settings-page .button--secondary:hover { background: #f1f5f5; }
+.settings-page .form-error, .settings-banner { color: #a42b3c; }
+.settings-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }
+@media (max-width: 560px) {
+  .settings-profile-fields { grid-template-columns: minmax(0, 1fr); }
+  .settings-key-field, .settings-inline-key { align-items: stretch; flex-direction: column; }
+  .settings-tabs button { padding-inline: 9px; }
+}

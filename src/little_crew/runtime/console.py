@@ -200,7 +200,7 @@ def _badge(agent: str, st: dict[str, Any]) -> tuple[str, str]:
     sc = st.get("shotCount") or 0
     if agent == "screenwriter":
         return ("ok", f"{st['scriptRounds']} 轮") if st.get("scriptRounds") else ("idle", "未参与")
-    if agent == "dramaturge":
+    if agent == "script_planner":
         return ("ok", str(st["scriptVerdict"])) if st.get("scriptVerdict") else ("idle", "未参与")
     if agent == "storyboard_artist":
         return ("ok", f"{sc} 镜") if sc else ("idle", "未参与")
@@ -213,7 +213,7 @@ def _badge(agent: str, st: dict[str, Any]) -> tuple[str, str]:
     if agent == "previs":
         n = st.get("previsShots") or 0
         return ("ok" if n else "idle", f"{n}/{sc}") if n else ("idle", "未参与")
-    if agent == "cinematographer":
+    if agent == "first_frame_designer":
         n = st.get("artifacts") or 0
         return ("ok", f"{n}/{sc}") if n else ("idle", "未参与")
     if agent == "line_producer":

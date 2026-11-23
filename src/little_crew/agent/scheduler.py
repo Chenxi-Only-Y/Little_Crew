@@ -112,8 +112,10 @@ class Scheduler:
                 for t in ready:
                     results[t.task_id] = self._one(t)
                 continue
+            from little_crew.agent.llm import map_with_usage
+
             with ThreadPoolExecutor(max_workers=min(workers, len(ready))) as ex:
-                outs = list(ex.map(self._one, ready))
+                outs = map_with_usage(ex, self._one, ready)
             for t, r in zip(ready, outs):
                 results[t.task_id] = r
         # 返回顺序 = 任务声明顺序（并发不改变可读性）

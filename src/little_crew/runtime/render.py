@@ -234,6 +234,33 @@ class RenderChannel(Protocol):
 # HTTP 路径：不编译成节点图，直接构造请求
 # ==========================================================================
 
+def http_request(backend: Backend, values: Mapping[str, Any]) -> dict[str, Any]:
+    params = dict(values)
+    if getattr(backend, "request_model", None) is not None:
+        params["model"] = backend.request_model
+        if "width" in params and "height" in params:
+            params.setdefault("size", f"{params['width']}x{params['height']}")
+    return {"method": backend.method or "POST", "path": backend.path,
+            "body": render_body_template(backend.body_template or "{}", params)}
+
+
+def http_request_hash(backend: Backend, values: Mapping[str, Any],
+                      request: Mapping[str, Any] | None = None) -> str:
+    """缓存和提交使用同一请求身份，保留后端可能省略的重拍种子。"""
+    import hashlib
+    import json
+
+    payload = {
+        "endpoint": backend.endpoint,
+        "request": dict(request) if request is not None else http_request(backend, values),
+        "seed": values.get("seed"),
+        "response": [getattr(backend, key, "") for key in
+                     ("response_path", "response_b64_path", "artifact_kind")],
+    }
+    data = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
 def http_job(
     job_id: str,
     backend: Backend,
@@ -243,6 +270,7 @@ def http_job(
     expect: str = "image",
     timeout_s: int = 900,
     provenance: Mapping[str, Any] | None = None,
+    request: Mapping[str, Any] | None = None,
 ) -> CompiledJob:
     """构造一个 **HTTP 通道**的可提交作业。
 
@@ -263,14 +291,11 @@ def http_job(
     不要手工拼字符串：提示词里出现引号、反斜杠、换行是常态，
     手工拼接会在第一个引号处破坏 JSON。
     """
-    body = render_body_template(backend.body_template or "{}", dict(values))
     return CompiledJob(
         job_id=job_id,
         kind=BackendKind.HTTP,
         backend=backend,
-        request={"method": backend.method or "POST",
-                 "path": backend.path,
-                 "body": body},
+        request=dict(request) if request is not None else http_request(backend, values),
         idempotency_key=idempotency_key,
         expect=expect,
         timeout_s=timeout_s,
@@ -457,20 +482,13 @@ class RenderSession:
                 reason=f"通道不可用：{why}",
                 seconds=time.perf_counter() - t0)
 
-        # 幂等键：后端标识 + 全部入参的内容哈希。
-        # **必须含全部入参** —— 少一个参数就会让"改了参数但复用了旧图"。
-        import hashlib
-        import json as _json
-        blob = _json.dumps({"endpoint": backend.endpoint, "path": backend.path,
-                            "values": dict(values)},
-                           sort_keys=True, ensure_ascii=False)
-        digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
-        idem = f"lc-http-{digest}"
-
         try:
+            request = http_request(backend, values)
+            digest = http_request_hash(backend, values, request)
+            idem = f"lc-http-{digest[:32]}"
             job = http_job(job_id, backend, values, idempotency_key=idem,
                            expect=expect, timeout_s=self.timeout_s,
-                           provenance=provenance)
+                           provenance=provenance, request=request)
         except Exception as exc:                              # noqa: BLE001
             return RenderOutcome(
                 graph_id=job_id, ok=False, failure=FailureKind.COMPILE,

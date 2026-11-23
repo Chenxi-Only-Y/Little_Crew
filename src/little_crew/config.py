@@ -150,6 +150,37 @@ def env_value(key: str, default: str = "",
     return default
 
 
+def local_service_setting(key: str, default: str, *aliases: str) -> tuple[str, str, str]:
+    """Return the effective source, variable name and HTTP service address."""
+    for layer, source in (("env", os.environ), ("file", load_env())):
+        for name in (key, *aliases):
+            value = str(source.get(name) or "").strip().rstrip("/")
+            if value:
+                return layer, name, value
+    return "default", key, default
+
+
+def local_gen_endpoint(override: str = "") -> str:
+    """外置出图服务地址，未配置时禁用。"""
+    if str(override or "").strip():
+        return str(override).strip().rstrip("/")
+    return local_service_setting("LOCAL_GEN_ENDPOINT", "", "LITTLE_CREW_IMAGE_ENDPOINT")[2]
+
+
+def breeze_tts_endpoint() -> str:
+    """外置配音服务地址，未配置时禁用 HTTP 配音通道。"""
+    return local_service_setting("BREEZE_TTS_ENDPOINT", "")[2]
+
+
+def blender_executable(override: str = "") -> str:
+    """白模预演程序。命令行显式路径优先于本机服务配置。"""
+    return override or local_service_setting("BLENDER_EXECUTABLE", "")[2]
+
+
+def blender_endpoint() -> str:
+    return local_service_setting("BLENDER_ENDPOINT", "")[2]
+
+
 def describe(keys: Iterable[str],
              root: Path | None = None) -> list[dict[str, str]]:
     """给每个键说明「值从哪来、有没有值」—— 排查配置问题用。

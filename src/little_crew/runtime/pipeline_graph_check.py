@@ -52,9 +52,9 @@ def main() -> int:
         nodes = {n["id"]: n for n in g["nodes"]}
         check("A1 ★★★ 包含全部 19 个职位节点",
               sum(1 for n in g["nodes"] if n["type"] == "position") == 19, "")
-        check("A2 ★★★ 含通道节点（渲染/合成/证据链）",
-              {"code:shot.image", "code:episode.master",
-               "code:delivery.evidence"} <= set(nodes),
+        check("A2 ★★★ 首帧设计师负责出图，通道负责合成和证据链",
+              {"first_frame_designer", "code:episode.master", "code:delivery.evidence"} <= set(nodes)
+              and "code:shot.image" not in nodes,
               str(sorted(k for k in nodes if k.startswith("code:"))))
         check("A3 ★★ 含外部来源（源小说）",
               any(s["artifact"] == "source.novel" for s in g["sources"]), "")
@@ -90,8 +90,8 @@ def main() -> int:
               any(e["from"] == "scene_designer" and e["to"] == "storyboard_artist"
                   and e["artifact"] == "scene.library" for e in g["edges"]),
               str(g["edges"][:2]))
-        check("B2 ★★★ 渲染通道 -> 审片/质检（shot.image 是通道产物）",
-              any(e["from"] == "code:shot.image"
+        check("B2 ★★★ 首帧设计师 -> 摄影师（镜头首帧）",
+              any(e["from"] == "first_frame_designer" and e["to"] == "camera_operator"
                   and e["artifact"] == "shot.image" for e in g["edges"]), "")
 
         check("C1 ★★★ 有证据的场景设计师 = done",

@@ -62,7 +62,7 @@ from little_crew.runtime.channels.base import (
     ProgressEvent,
 )
 
-__all__ = ["ComfyChannel", "ComfyEvent", "CACHE_HIT_NODE_KINDS"]
+__all__ = ["ComfyChannel", "ComfyEvent"]
 
 
 #: ComfyUI 广播的 ``execution_cached`` 消息里列出的节点 = **命中缓存**，未实算。

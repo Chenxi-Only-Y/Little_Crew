@@ -133,7 +133,7 @@ def write(workdir: str | Path, retake: Mapping[str, Any]) -> Path:
 
 
 def run_retake(workdir: str | Path, shots: list[str], hint: str,
-               *, renderer: Any = None) -> dict[str, Any]:
+               *, renderer: Any = None, authorize=None) -> dict[str, Any]:
     """B2 执行层：给边界镜加 hint → 只重渲这些镜 → 更新 shot manifest。
 
     `renderer` 可注入（测试用）；默认走云端 `cloud_render.render_one`。
@@ -159,10 +159,11 @@ def run_retake(workdir: str | Path, shots: list[str], hint: str,
             fake = SimpleNamespace(shot_id=sid,
                                    description=str(new.get("prompt") or ""),
                                    characters="")
+            options = {"authorize": authorize} if authorize is not None else {}
             res = _cr.render_one(fake, str(new.get("anchor") or ""),
                                  wd / "assets" / "cloud_render",
                                  model=str(new.get("model") or _cr.DEFAULT_MODEL),
-                                 extra="")
+                                 extra="", **options)
         else:
             res = renderer(sid, str(new.get("prompt") or ""))
         if not res.get("ok"):
@@ -398,7 +399,7 @@ def _write_json(path: Path, doc: Mapping[str, Any]) -> Path:
 # --------------------------------------------------------------------------- #
 def run_retake_loop(workdir: str | Path, boundary: Mapping[str, Any], *,
                     retake_shots: list[str] | None = None,
-                    renderer: Any = None, judge: Any = None,
+                    renderer: Any = None, judge: Any = None, authorize=None,
                     max_retries: int = MAX_RETRIES,
                     episode_id: str = "",
                     series_id: str = "") -> dict[str, Any]:
@@ -477,7 +478,8 @@ def run_retake_loop(workdir: str | Path, boundary: Mapping[str, Any], *,
         for attempt in range(1, mr + 1):
             hint = hint_from_diffs(boundary_cur)
             last_hint = hint
-            res = run_retake(wd, list(shots), hint, renderer=renderer)
+            options = {"authorize": authorize} if authorize is not None else {}
+            res = run_retake(wd, list(shots), hint, renderer=renderer, **options)
             last_result = res
             attempts = attempt
             cost = round(cost + float(res.get("costCny") or 0), 4)

@@ -72,9 +72,9 @@ def audit_visual(prev_frames: Sequence[str | Path] | None,
                 "diffs": ["边界帧缺失，无法自动判"], "judge": "",
                 "evidence": "frames missing"}
     comp = Path(str(composite)) if composite else (p.parent / "boundary_compare.jpg")
-    _side_by_side(p, c, comp)
     j = judge or _default_vlm
     try:
+        _side_by_side(p, c, comp)
         out = str(j(comp) or "")
     except Exception as e:                                   # noqa: BLE001
         return {"kind": "boundary.visual", "ok": None, "level": "yellow",
@@ -89,16 +89,16 @@ def audit_visual(prev_frames: Sequence[str | Path] | None,
         verdict = _json.loads(m.group(0)) if m else {}
     except Exception:                                        # noqa: BLE001
         verdict = {}
+    checks = (("sameSpace", "空间不一致"), ("sameCostume", "人物造型不一致"),
+              ("sameLighting", "光线/时段不连续"))
+    if not isinstance(verdict, dict) or any(type(verdict.get(key)) is not bool for key, _ in checks):
+        return {"kind": "boundary.visual", "ok": None, "level": "yellow",
+                "diffs": ["VLM 必须返回三个布尔判定，转人工"],
+                "judge": out[:300], "evidence": str(comp)}
     bad: list[str] = []
-    for k, label in (("sameSpace", "空间不一致"),
-                     ("sameCostume", "人物造型不一致"),
-                     ("sameLighting", "光线/时段不连续")):
+    for k, label in checks:
         if verdict.get(k) is False:
             bad.append(label)
-    if not verdict:
-        return {"kind": "boundary.visual", "ok": None, "level": "yellow",
-                "diffs": ["VLM 返回不可解析，转人工"], "judge": out[:300],
-                "evidence": str(comp)}
     return {"kind": "boundary.visual", "ok": not bad,
             "level": "green" if not bad else "red",
             "diffs": bad, "judge": str(verdict.get("diff") or "")[:200],

@@ -11,10 +11,12 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 _r = []
 
@@ -119,7 +121,6 @@ def main() -> int:
         png1x1 = (b"\x89PNG\r\n\x1a\n" + b"0" * 64)
         import base64 as _b64
         fake = json.dumps({"data": [{"b64_json": _b64.b64encode(png1x1).decode()}]}).encode()
-        orig = _net.post_multipart
         calls = {"n": 0}
 
         def fake_post(url, fields, files, **kw):
@@ -128,11 +129,9 @@ def main() -> int:
             assert "prompt" in fields and "image" in files
             return fake
 
-        _net.post_multipart = fake_post
-        try:
+        with patch.dict(os.environ, {"SUDORELAY_API_KEY": "fixture-only-image-key"}), \
+                patch.object(_net, "post_multipart", fake_post):
             rep_g = CD.generate_cover([ok[0][1]], d / "g2", character="测试角色")
-        finally:
-            _net.post_multipart = orig
         check("D2 ★★★ 生成模式落盘 cover_generated.png",
               rep_g.get("ok") and Path(str(rep_g.get("out"))).name == "cover_generated.png",
               str(rep_g.get("error")))
@@ -143,9 +142,10 @@ def main() -> int:
         rep_s = CD.build_cover([], {s: str(p) for s, p in ok}, d / "b1", mode="select",
                                client=_Client({"pick": 1}))
         check("E1 ★★ mode=select 走选帧", rep_s.get("mode") == "select", str(rep_s.get("mode")))
-        rep_g2 = CD.build_cover([ok[0][1]], {}, d / "b2", mode="generate")
+        with patch.object(CD, "generate_cover", return_value={"mode": "generate"}) as generate:
+            rep_g2 = CD.build_cover([ok[0][1]], {}, d / "b2", mode="generate")
         check("E2 ★★ mode=generate 走生成", rep_g2.get("mode") == "generate",
-              str(rep_g2.get("mode")))
+              str(generate.call_count))
 
     print(); print("F. 标题（后合成叠字 / 模型画 / 不加）")
     with tempfile.TemporaryDirectory() as td2:

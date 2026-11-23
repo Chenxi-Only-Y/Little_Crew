@@ -30,14 +30,12 @@ __all__ = ["cmd_probe", "cmd_compile", "cmd_shot", "cmd_episode"]
 
 def _endpoints(args: Any) -> tuple[str, str]:
     """解析两个端点。**参数 > .env > 默认**。"""
-    from little_crew.config import env_value
+    from little_crew.config import env_value, local_gen_endpoint
 
     comfy = (getattr(args, "comfyui", "") or ""
              or env_value("COMFYUI_ENDPOINT", "")
              or "http://127.0.0.1:8188")
-    local = (getattr(args, "local_gen", "") or ""
-             or env_value("LOCAL_GEN_ENDPOINT", "")
-             or "http://127.0.0.1:8100")
+    local = local_gen_endpoint(getattr(args, "local_gen", ""))
     return comfy.rstrip("/"), local.rstrip("/")
 
 
@@ -348,6 +346,30 @@ def cmd_episode(args: Any) -> int:
                                              write_delivery)
     from little_crew.runtime.render import RenderSession
 
+    # 开跑前校验可选阶段，避免渲完才发现输入不齐。
+    from little_crew.runtime.run_options import media_options
+    from little_crew.config import blender_endpoint, blender_executable
+
+    blender = str(getattr(args, "blender", "") or "")
+    qc = bool(getattr(args, "llm_qc", False))
+    voice = bool(getattr(args, "voice", False))
+    vision = bool(getattr(args, "vision_review", False)) or qc
+    vision_max = int(getattr(args, "vision_max", 12))
+    try:
+        media_options(voice=voice, vision_review=vision, vision_max=vision_max,
+                      lipsync=bool(getattr(args, "lipsync", False)))
+        llm_roles = ("director", "previs", "art", "scene", "schedule", "gaffer", "compliance", "critics", "qc")
+        selected_llm = [f"--llm-{name}" for name in llm_roles if getattr(args, f"llm_{name}", False)]
+        if selected_llm and not getattr(args, "llm", False):
+            raise ValueError(f"{'、'.join(selected_llm)} 需要 --llm")
+        if getattr(args, "vision_model", "") and not vision:
+            raise ValueError("--vision-model 需要 --vision-review 或 --llm-qc")
+        if getattr(args, "llm_previs", False) and not (blender_executable(blender) or blender_endpoint()):
+            raise ValueError("--llm-previs 需要在外置服务配置 Blender，或传入 --blender <exe>")
+    except ValueError as exc:
+        print(f"运行选项无效：{exc}", file=sys.stderr)
+        return ExitCode.USAGE
+
     # ---- 集号与防串集 ----
     #
     # ⚠️ 集号原来写死成 `"CLI"`（2026-10-23 审计 H-4）：每一集都进同一个
@@ -430,6 +452,7 @@ def cmd_episode(args: Any) -> int:
 
         ch = HttpChannel(be, timeout_s=1800)
         if _is_local_be(be):
+            print(f"  外置 local-gen HTTP：{be.endpoint}")
             ok, why = ch.available()
             if not ok:
                 print(f"本地渲染后端不可用：{why}", file=sys.stderr)
@@ -454,7 +477,11 @@ def cmd_episode(args: Any) -> int:
     _stubs = default_crew_stubs()
     from little_crew.runtime import crew_profile as _cp
 
+    requested_roles = [role for enabled, role in (
+        (voice, "dialogue_editor"), (qc, "continuity_supervisor"),
+        (getattr(args, "llm_previs", False), "previs")) if enabled]
     _crew = _cp.resolve(
+        feature_roles=requested_roles,
         profile=str(getattr(args, "crew_profile", "standard") or "standard"),
         add=[x for x in str(getattr(args, "crew_add", "") or "").split(",")
              if x.strip()],
@@ -464,6 +491,10 @@ def cmd_episode(args: Any) -> int:
     if not _crew["ok"]:
         print("[X] 编制不可用：" + "；".join(_crew["errors"]), file=sys.stderr)
         return ExitCode.ENVIRONMENT
+    for role in requested_roles:
+        if not _cp.feature_allowed(_crew, role):
+            print(f"剧组编制未启用 {role}，无法运行所选功能", file=sys.stderr)
+            return ExitCode.USAGE
     print(f"  剧组编制：{_crew['preset']} · 启用 {len(_crew['active'])} 位"
           + (f" · 自动补齐 {','.join(_crew['autoAdded'])}" if _crew["autoAdded"] else "")
           + f" · 验证级别 {_crew['level']}")
@@ -482,14 +513,22 @@ def cmd_episode(args: Any) -> int:
         schedule=bool(getattr(args, "llm_schedule", False)),
         gaffer=bool(getattr(args, "llm_gaffer", False)),
         critics=bool(getattr(args, "llm_critics", False)),
-        qc=bool(getattr(args, "llm_qc", False)),
+        qc=qc,
+        qc_max_shots=vision_max,
         compliance=bool(getattr(args, "llm_compliance", False)),
     )
+    if qc and _binfo.get("qcError"):
+        print(f"视觉质检装配失败：{_binfo['qcError']}", file=sys.stderr)
+        return ExitCode.ENVIRONMENT
     if not _binfo["ok"]:
         print(f"[X] {_binfo['error']}", file=sys.stderr)
         return ExitCode.ENVIRONMENT
     for _line in _describe_bind(_binfo):
         print(f"  {_line}")
+    if voice:
+        from little_crew.agent.roles import role_implementation
+
+        _stubs["dialogue_editor"] = role_implementation("dialogue_editor", "rules")()
     _cp.apply_to_stubs(_stubs, _crew)
     orch.bind_many(_stubs)
 
@@ -504,6 +543,7 @@ def cmd_episode(args: Any) -> int:
     runner.engine_steps = args.steps
     runner.verify_artifacts = not args.no_gate
     runner.assemble_video = not args.no_video
+    runner.blender_exe = blender
     # ⚠️ **必须设解析器**（2026-10-23 审计 H-21）。
     #
     # `assemble_video=True` 只表示"想合成"，而合成要从**产物名**找到真实文件；
@@ -548,10 +588,14 @@ def cmd_episode(args: Any) -> int:
             char_sheet_style=str(getattr(args, "char_sheet_style", "") or ""),
             char_sheet_refine=bool(getattr(args, "char_sheet_refine", False)),
             char_sheet_qc=bool(getattr(args, "char_sheet_qc", False)),
-            vision_max=int(getattr(args, "vision_max", 12) or 12),
+            voice=voice, vision_review=vision,
+            vision_model=str(getattr(args, "vision_model", "") or ""),
+            vision_max=vision_max,
             script_threshold=float(getattr(args, "script_threshold", 0.0) or 0.0),
+            scene_concepts=bool(getattr(args, "scene_concepts", False)),
         )
         _eff = _apply_run_opts(runner, _opts)
+        runner.series_dir = str(getattr(args, "series_dir", "") or "")
         if _eff.get("castAnchors"):
             print(f"  角色锚点：{'、'.join(_eff['castAnchors'])}"
                   + (f" · 外观锁定 {_eff['anchorAppearances']} 个"
@@ -612,6 +656,11 @@ def cmd_episode(args: Any) -> int:
     lines.append(f"  交付   {out_dir}（run.report / episode.master / "
                  f"delivery.evidence）")
 
+    report = work / "report" / "index.html"
+    if report.is_file():
+        payload["reportPath"] = str(report.resolve())
+        lines.append(f"  报告   {report.resolve()}")
+
     _emit(args, "\n".join(lines), payload)
     return ExitCode.OK if res.ok else ExitCode.FAILED
 
@@ -620,7 +669,7 @@ def cmd_episode(args: Any) -> int:
 # ---------------------------------------------------------------------------
 
 def _http_json(url: str, *, method: str = "GET",
-               body: dict | None = None, timeout: float = 30.0):
+               body: dict | None = None, timeout: float = 30.0, raw_response: bool = False):
     """最小 JSON 客户端（只用标准库）。返回 `(status, payload)`。"""
     import json as _json
     import urllib.error as _ue
@@ -635,6 +684,8 @@ def _http_json(url: str, *, method: str = "GET",
     try:
         with _ur.urlopen(req, timeout=timeout) as r:
             raw = r.read()
+            if raw_response:
+                return r.status, raw
             try:
                 return r.status, _json.loads(raw.decode("utf-8"))
             except Exception:                                 # noqa: BLE001
@@ -685,7 +736,11 @@ def cmd_submit(args: Any) -> int:
         return 2
     body = {"script": script, "episodeId": args.episode_id,
             "out": args.out, "limit": args.limit or None,
-            "gate": not args.no_gate, "allowReuse": True}
+            "gate": not args.no_gate, "allowReuse": bool(getattr(args, "allow_reuse", False))}
+    if getattr(args, "series_dir", ""):
+        body["seriesDir"] = args.series_dir
+    if getattr(args, "scene_concepts", False):
+        body["sceneConcepts"] = True
     st, payload = _http_json(f"{args.server}/v1/episode", method="POST", body=body)
     _emit(args, f"  提交：HTTP {st} · runId {(payload or {}).get('runId')}",
           {"status": st, **(payload if isinstance(payload, dict) else {})})
@@ -709,6 +764,9 @@ def cmd_fetch(args: Any) -> int:
     """把某次运行交付目录里的文件全部下载到 --out。"""
     from pathlib import Path
 
+    from urllib.parse import quote
+    from little_crew.runtime.scene_concepts import is_concept_asset
+
     base = f"{args.server}/v1/runs/{args.run_id}"
     st, listing = _http_json(base + "/artifacts")
     if st != 200:
@@ -723,13 +781,21 @@ def cmd_fetch(args: Any) -> int:
     got = 0
     for f in files:
         name = str(f.get("name") or "")
-        if not name:
+        if not is_concept_asset(name) and (name in ("", ".", "..")
+                or any(ch in name for ch in ("/", "\\", ":", "\x00"))):
+            print(f"    ✗ 非法产物名称：{name!r}")
             continue
-        st2, data = _http_json(base + f"/artifacts/{name}", timeout=300.0)
+        st2, data = _http_json(base + f"/artifacts/{quote(name, safe='')}", timeout=300.0,
+                              raw_response=True)
         if st2 != 200 or not isinstance(data, (bytes, bytearray)):
             print(f"    ✗ {name}：HTTP {st2}")
             continue
-        (out / name).write_bytes(bytes(data))
+        target = out / name
+        if not target.resolve().is_relative_to(out.resolve()):
+            print(f"    ✗ 产物目标越界：{name!r}")
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(bytes(data))
         got += 1
         print(f"    ✓ {name}  {len(data)/1024:.1f} KB")
     print(f"  已下载 {got}/{len(files)} 个 -> {out}")

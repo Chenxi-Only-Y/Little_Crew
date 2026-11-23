@@ -153,13 +153,14 @@ class HttpImageCompiler:
                 notices.append(f"IR 含{label}节点（{kind}），该出口不保证支持 —— "
                                "已忽略，降级由上层决定")
 
+        request_model = getattr(backend, "request_model", None)
         values = {"prompt": prompt, "negative_prompt": negative,
                   "width": width, "height": height,
                   # `size` / `model`：OpenAI 兼容的图像接口（含自定义供应商）
                   # 用 `"size": "1024x1024"` 与模型名，而不是宽高两个数字。
                   # 缺这两个变量时模板填充会直接报错（实测踩到）。
                   "size": f"{width}x{height}",
-                  "model": str(_model_id(ir) or ""),
+                  "model": request_model if request_model is not None else str(_model_id(ir) or ""),
                   "steps": steps,
                   "seed": _seed, "cfg": float(sampler.get("cfg") or 4.0),
                   "sampler": str(sampler.get("sampler") or "euler"),

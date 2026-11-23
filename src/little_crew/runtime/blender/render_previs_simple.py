@@ -282,10 +282,29 @@ def main() -> None:
         z = float(s.get("z") or dist)
         x = float(s.get("x") or 0.0)
         h = float(s.get("height_cm") or 168) / 100.0
-        pos = Vector((cam_obj.location.x, cam_obj.location.y, 0.0)) \
+        elevation = float(s.get("elevation_m", 0.0))
+        pos = Vector((cam_obj.location.x, cam_obj.location.y, elevation)) \
             + fwd * z + right * x
-        _subject(str(s.get("who") or "A"), pos, h,
-                 form=str(spec.get("form") or "marker"))
+        form = str(spec.get("form") or "marker")
+        name = str(s.get("who") or "A")
+        # Build around the ground pivot, then transform every part around it.
+        pivot = Vector((pos.x, pos.y, 0.0))
+        parts = _subject(name, pivot, h, form=form)
+        if "rotation_deg" in s:
+            if form == "marker":
+                bpy.ops.mesh.primitive_cube_add(size=1, location=(pos.x, pos.y - h * 0.09, h * 0.68))
+                indicator = bpy.context.object
+                indicator.name = f"{name}_facing"
+                indicator.scale = (h * 0.1, h * 0.07, h * 0.04)
+                parts.append(indicator)
+            turn = math.radians(float(s["rotation_deg"])) + azim
+            c, d = math.cos(turn), math.sin(turn)
+            for part in parts:
+                dx, dy = part.location.x - pos.x, part.location.y - pos.y
+                part.location.x, part.location.y = pos.x + dx * c - dy * d, pos.y + dx * d + dy * c
+                part.rotation_euler.z += turn
+        for part in parts:
+            part.location.z += elevation
         placed.append({"who": s.get("who"), "z": z, "x": x})
 
     # ---- 场景：地面 + 道具盒体 ----

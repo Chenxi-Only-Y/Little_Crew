@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
+from types import SimpleNamespace
 
 from little_crew.runtime import vision_rework as VRW
 
@@ -67,6 +69,27 @@ def main() -> int:
               content_hash(_irx) != content_hash(_ir2), "")
     except Exception as e:                                    # noqa: BLE001
         check("B6 ★★★ 改 attempt 会改内容哈希", False, f"{type(e).__name__}: {e}")
+
+    from little_crew.agent.ir_bridge import shot_to_ir
+    from little_crew.agent.messages import Shot
+    from little_crew.models.spec import Backend, BackendKind
+    from little_crew.runtime.episode import EpisodeRunner
+    from little_crew.runtime.render import http_request_hash
+
+    graph = shot_to_ir(Shot(frm="storyboard_artist", to="*", shot_id="SH1",
+                            scene_id="S01", description="回头"), episode_id="E1")
+    bumped, _ = VRW.bump_attempt(graph)
+    runner = SimpleNamespace(engine_steps=8, engine_seed=7)
+    first = EpisodeRunner._values(runner, graph)
+    next_attempt = EpisodeRunner._values(runner, bumped)
+    backend = Backend(BackendKind.HTTP, endpoint="http://fake:8100", path="/render",
+                      body_template='{"model":"a","prompt":"{prompt}"}')
+    other_model = replace(backend, body_template=backend.body_template.replace('"a"', '"b"'))
+    key = http_request_hash(backend, first)
+    check("B7 HTTP 重拍换种子，请求重拍或模型改变均生成新缓存键",
+          first["seed"] != next_attempt["seed"]
+          and key != http_request_hash(backend, next_attempt)
+          and key != http_request_hash(other_model, first), "")
 
     print(); print("C. 重画流程")
     calls = []

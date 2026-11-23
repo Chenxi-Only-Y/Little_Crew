@@ -27,6 +27,8 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from little_crew.agent.roles import role_implementation
+
 #: 审核方默认模型（与生成方不同族）
 DEFAULT_REVIEWER = "mimo-v2.6-flash"
 #: 文学策划（文风批评家）默认模型
@@ -48,6 +50,7 @@ def bind_llm_crew(
     gaffer: bool = False,
     critics: bool = False,
     qc: bool = False,
+    qc_max_shots: int = 12,
     compliance: bool = False,
 ) -> dict[str, Any]:
     """把 `stubs` 里的桩替换成真实 LLM 实现（原地修改并返回摘要）。
@@ -59,7 +62,6 @@ def bind_llm_crew(
     if not llm:
         return out
 
-    from little_crew.agent.crew_llm import DramaturgeLlm, ScreenwriterLlm
     from little_crew.agent.llm import LlmClient
 
     try:
@@ -87,50 +89,34 @@ def bind_llm_crew(
                         f"跨模型族盲读要求两者不同族")
         return out
 
-    stubs["screenwriter"] = ScreenwriterLlm(client=writer)
-    stubs["dramaturge"] = DramaturgeLlm(client=reviewer)
+    stubs["screenwriter"] = role_implementation("screenwriter", "llm")(client=writer)
+    stubs["dramaturge"] = role_implementation("dramaturge", "llm")(client=reviewer)
     # 规则 2：编剧换真实现 -> 分镜师必须同时换
-    from little_crew.agent.storyboard_llm import StoryboardArtistLlm
-
-    stubs["storyboard_artist"] = StoryboardArtistLlm(client=writer)
+    stubs["storyboard_artist"] = role_implementation("storyboard_artist", "llm")(client=writer)
     out["bound"].extend(["screenwriter", "dramaturge", "storyboard_artist"])
 
     # ---- 可选：创作类职位（生成方同族）----
     if director:
-        from little_crew.agent.director_llm import DirectorLlm
-
-        stubs["director"] = DirectorLlm(client=writer)
+        stubs["director"] = role_implementation("director", "llm")(client=writer)
         out["bound"].append("director")
     if previs:
-        from little_crew.agent.previs_agent_llm import PrevisAgentLlm
-
-        stubs["previs"] = PrevisAgentLlm(client=writer)
+        stubs["previs"] = role_implementation("previs", "llm")(client=writer)
         out["bound"].append("previs")
     if art:
-        from little_crew.agent.production_designer_llm import ProductionDesignerLlm
-
-        stubs["production_designer"] = ProductionDesignerLlm(client=writer)
+        stubs["production_designer"] = role_implementation("production_designer", "llm")(client=writer)
         out["bound"].append("production_designer")
     if scene:
-        from little_crew.agent.scene_designer_llm import SceneDesignerLlm
-
-        stubs["scene_designer"] = SceneDesignerLlm(client=writer)
+        stubs["scene_designer"] = role_implementation("scene_designer", "llm")(client=writer)
         out["bound"].append("scene_designer")
     if schedule:
-        from little_crew.agent.line_producer_llm import LineProducerLlm
-
-        stubs["line_producer"] = LineProducerLlm(client=writer)
+        stubs["line_producer"] = role_implementation("line_producer", "llm")(client=writer)
         out["bound"].append("line_producer")
     if gaffer:
-        from little_crew.agent.gaffer_llm import GafferLlm
-
-        stubs["gaffer"] = GafferLlm(client=writer)
+        stubs["gaffer"] = role_implementation("gaffer", "llm")(client=writer)
         out["bound"].append("gaffer")
 
     # ---- 可选：审查类职位（审核方族）----
     if critics:
-        from little_crew.agent.critic_llm import CriticLlm
-
         critic = LlmClient(str(llm_critic_model or DEFAULT_CRITIC))
         c_d = critic.describe()
         out["critic"] = c_d
@@ -138,14 +124,15 @@ def bind_llm_crew(
             out["ok"] = False
             out["error"] = (f"文风批评家未配置密钥（{c_d.get('apiKeyEnv')}）")
             return out
-        stubs["story_editor"] = CriticLlm("story_editor", client=critic)
+        stubs["story_editor"] = role_implementation("story_editor", "llm")(client=critic)
         out["bound"].append("story_editor")
         out["clients"]["critic"] = critic
     if qc:
         try:
-            from little_crew.review.qc_inspector import QcInspector
+            from little_crew.review.vision_review import review
 
-            stubs["continuity_supervisor"] = QcInspector(client=reviewer)
+            stubs["continuity_supervisor"] = role_implementation("continuity_supervisor", "vision")(
+                review_images=review, client=reviewer, max_shots=qc_max_shots)
             out["bound"].append("continuity_supervisor")
         except Exception as exc:                              # noqa: BLE001
             out["qcError"] = f"{type(exc).__name__}: {exc}"
@@ -153,18 +140,15 @@ def bind_llm_crew(
     # ---- 合规官内容初审（2026-11-15）：有视觉客户端才做，否则如实标"未做" ----
     if compliance:
         try:
-            from little_crew.agent.compliance_audit import ComplianceAudit
-
-            stubs["compliance_officer"] = ComplianceAudit(client=reviewer)
+            stubs["compliance_officer"] = role_implementation("compliance_officer", "vision")(
+                client=reviewer)
             out["bound"].append("compliance_officer")
         except Exception as exc:                              # noqa: BLE001
             out["complianceError"] = f"{type(exc).__name__}: {exc}"
 
     # ---- 电影整体审（review_board）用审核方 ----
     try:
-        from little_crew.agent.critic_llm import CriticLlm
-
-        stubs["review_board"] = CriticLlm("review_board", client=reviewer)
+        stubs["review_board"] = role_implementation("review_board", "llm")(client=reviewer)
         out["bound"].append("review_board")
     except Exception:                                         # noqa: BLE001
         pass

@@ -2,9 +2,9 @@
 # 平台本体只需要 src/ + pyproject + tools；其余是产物、存档与本地环境。
 .git
 .gitignore
-# 密钥/配置不进构建上下文（容器用环境变量注入）
-config
+# 只允许仓库内公开的供应商声明进入构建上下文
 config/**
+!config/providers.custom.json
 .env
 .env.*
 *.env
@@ -22,6 +22,7 @@ research
 research/**
 docs
 logs
+frontend
 *.mp4
 *.wav
 *.png

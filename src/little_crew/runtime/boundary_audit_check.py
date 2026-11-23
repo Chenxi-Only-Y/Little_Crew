@@ -58,7 +58,11 @@ def main() -> int:
                                     "sameLighting": True, "diff": ""})
         v1 = BA.audit_visual([str(prev)], [str(cur)], judge=okj,
                              composite=wd / "cmp.jpg")
-        check("B2 ★★★ VLM 三项全 true -> green", v1["level"] == "green", str(v1))
+        unknown = [BA.audit_visual([str(prev)], [str(cur)], judge=lambda _, reply=reply: reply,
+                                   composite=wd / "invalid.jpg")["level"]
+                   for reply in ('{"sameSpace":true}', '{"sameSpace":"false","sameCostume":true,"sameLighting":true}')]
+        check("B2 ★★★ 三项全 true 才绿，缺项和字符串判定均转人工",
+              v1["level"] == "green" and unknown == ["yellow", "yellow"], str(v1))
         check("B3 ★★★ 对比图真的生成了（左上一章/右本章）",
               Path(str(v1["evidence"])).is_file()
               and Path(str(v1["evidence"])).stat().st_size > 1000, str(v1.get("evidence")))

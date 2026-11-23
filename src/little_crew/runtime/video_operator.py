@@ -31,9 +31,8 @@ from pathlib import Path
 #: 目前可用的后端（顺序即优先）
 BACKENDS = ("kenburns", "h3", "cloud")
 
-#: 本机 H3 图生视频服务的默认地址（`local-ai/media`，端口 8100）
+#: 兼容旧版 H3 地址覆盖。未指定时使用已配置的外置生成服务。
 H3_URL_ENV = "LITTLE_CREW_H3_URL"
-H3_DEFAULT = "http://127.0.0.1:8100"
 #: H3 单镜最长秒数（**实测 12s 必 OOM**，见 local-gen 技能文档）
 H3_MAX_SECONDS = 10
 
@@ -55,8 +54,9 @@ def available_backends() -> list[str]:
 
 def _h3_url() -> str:
     import os
+    from little_crew.config import local_gen_endpoint
 
-    return (os.environ.get(H3_URL_ENV) or H3_DEFAULT).rstrip("/")
+    return local_gen_endpoint(os.environ.get(H3_URL_ENV, ""))
 
 
 def _h3_ready(timeout: float = 1.5) -> bool:
@@ -64,8 +64,11 @@ def _h3_ready(timeout: float = 1.5) -> bool:
     import json as _json
     import urllib.request
 
+    endpoint = _h3_url()
+    if not endpoint:
+        return False
     try:
-        with urllib.request.urlopen(f"{_h3_url()}/health", timeout=timeout) as r:
+        with urllib.request.urlopen(f"{endpoint}/health", timeout=timeout) as r:
             _json.loads(r.read().decode("utf-8", "replace"))
         return True
     except Exception:                                         # noqa: BLE001
@@ -236,7 +239,9 @@ def _render_h3(image, out_path, *, duration: float, fps: int = 24,
         f"{_h3_url()}/v1/videos/generations", data=body,
         headers={"Content-Type": "application/json"}, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=120) as r:
+        from little_crew import net
+
+        with net.urlopen(req, timeout=120) as r:
             job = _json.loads(r.read().decode("utf-8", "replace"))
     except Exception as e:                                    # noqa: BLE001
         return _err(f"提交失败：{type(e).__name__}: {e}")

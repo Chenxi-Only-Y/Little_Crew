@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import nullcontext
 import hashlib
 import json
 import time
@@ -370,6 +371,8 @@ def generate(*, scene_cards: Mapping[str, Mapping[str, Any]],
              checker: Callable[[Path], str] | None = None,
              tier3_enabled: bool = True,
              tier3_max: int = 2,
+             budget=None,
+             scene_keys: Mapping[str, str] | None = None,
              ) -> dict:
     """按上游决策生成场景视图；返回证据 dict（不抛）。"""
     wd = Path(str(workdir))
@@ -391,6 +394,7 @@ def generate(*, scene_cards: Mapping[str, Mapping[str, Any]],
     _t2i = t2i or _default_t2i
     _edit = edit or _default_edit
     _check = checker or (_default_people_check if verify else None)
+    provider_ready = budget is None or t2i is not None or edit is not None or bool(_cloud_key())
     # ---- 档位来源：外部决策（LLM/人工）优先，否则频率启发式 ----
     if tiers is not None:
         _decisions = {}
@@ -442,17 +446,43 @@ def generate(*, scene_cards: Mapping[str, Mapping[str, Any]],
                 _decisions[sid]["tier"] = 3
                 _decisions[sid]["factors"] = list(_decisions[sid]["factors"]) + [
                     f"Tier3：九宫格+平面图（每集上限 {tier3_max} 场）"]
-    for sid in sorted(per_scene):
+    scene_order = sorted(per_scene, key=lambda sid: (-int(_decisions[sid]["tier"]), sid)) if budget else sorted(per_scene)
+    for sid in scene_order:
         card = dict(scene_cards.get(sid) or {})
         dec = _decisions[sid]
         tier = int(dec["tier"])
-        prompts = build_prompts(sid, card, tier, language)
         outdir = wd / "assets" / "scene_views" / sid
         rows: list[dict] = []
         base: Path | None = None
         _reuse = (reuse_map or {}).get(sid) or {}
         _reuse_views = (dict(_reuse.get("assets") or {})
                         if _reuse.get("reuse") else {})
+        allocation = None
+        if budget:
+            _reuse_views = dict(_reuse.get("availableAssets") or _reuse_views)
+            candidates = []
+            for candidate in range(tier, 0, -1):
+                views = build_prompts(sid, card, candidate, language)
+                missing = sum(not _reuse_views.get(view) or
+                              not Path(_reuse_views[view]).is_file() for view in views)
+                if provider_ready or not missing:
+                    candidates.append((candidate, missing))
+            reason = "缺少 SUDORELAY_API_KEY" if not provider_ready else ""
+            if candidates:
+                allocation = budget.allocate_scene((scene_keys or {}).get(sid) or sid, candidates)
+                reason = allocation.reason or reason
+            resolved_tier = allocation.tier if allocation else 0
+            dec.update(requestedTier=tier, tier=resolved_tier, budgetReason=reason)
+            if reason:
+                dec["factors"].append(reason)
+            tier = resolved_tier
+            if not tier:
+                rep["scenes"][sid] = {"sceneId": sid, "tier": 0, "decision": dec,
+                                      "shots": per_scene[sid], "images": [],
+                                      "ok": False, "skipped": True, "reason": reason}
+                rep["budgetSkippedScenes"] = rep.get("budgetSkippedScenes", 0) + 1
+                continue
+        prompts = build_prompts(sid, card, tier, language)
 
         def _copy_reused(view: str, dst: Path) -> dict | None:
             src = _reuse_views.get(view)
@@ -461,57 +491,71 @@ def generate(*, scene_cards: Mapping[str, Mapping[str, Any]],
             import shutil as _sh
 
             dst.parent.mkdir(parents=True, exist_ok=True)
-            _sh.copy2(str(src), str(dst))
+            if Path(src).resolve() != dst.resolve():
+                _sh.copy2(str(src), str(dst))
             return {"ok": True, "out": str(dst), "seconds": 0.0, "reused": True}
+
+        def _render(fn, *args, retry=False):
+            if allocation:
+                from little_crew import net
+                from little_crew.runtime.series_budget import BudgetExceeded
+
+                try:
+                    allocation.authorize(retry=retry)
+                except BudgetExceeded as exc:
+                    return {"ok": False, "error": str(exc), "budgetBlocked": True}
+                with net.request_budget(None):
+                    return fn(*args)
+            return fn(*args)
         n_expected = len(prompts)
         _first_view = ("front_wide" if tier >= 3 else "base")
-        for view, prompt in prompts.items():
-            dst = outdir / f"{view}.png"
-            ref_used = None
-            _pre = _copy_reused(view, dst)
-            if _pre is not None:
-                res = _pre
-            elif view == _first_view:
-                res = _t2i(prompt, dst)
-            else:
-                # 反向/45°/正俯都以基准图为参考；正俯只用于空间草图（不再回灌）
-                ref_used = base
-                if base is None:
-                    res = {"ok": False, "error": "基准图未生成，跳过派生视图"}
+        with allocation or nullcontext():
+            for view, prompt in prompts.items():
+                dst = outdir / f"{view}.png"
+                ref_used = None
+                _pre = _copy_reused(view, dst)
+                if _pre is not None:
+                    res = _pre
+                elif view == _first_view:
+                    res = _render(_t2i, prompt, dst)
                 else:
-                    res = _edit(base, prompt, dst)
-            # ---- 空景 QC（模型经常无视"无人物"）----
-            _people = ""
-            _tries = 1
-            if (_check is not None and res.get("ok") and res.get("out")
-                    and not res.get("reused")):
-                _people = str(_check(Path(str(res["out"]))) or "")
-                if _people == "yes":
-                    # 重试一次：提示词追加硬约束
-                    _dst2 = outdir / f"{view}__retry.png"
-                    _p2 = prompt + _EMPTY_HARD
-                    _res2 = (_t2i if view == _first_view else
-                             (lambda p_, d_: _edit(base, p_, d_)))(_p2, _dst2)
-                    _tries = 2
-                    if _res2.get("ok"):
-                        res, _dst_used = _res2, _dst2
-                        _people = str(_check(Path(str(_res2["out"]))) or "")
+                    # 反向/45°/正俯都以基准图为参考；正俯只用于空间草图（不再回灌）
+                    ref_used = base
+                    if base is None:
+                        res = {"ok": False, "error": "基准图未生成，跳过派生视图"}
                     else:
-                        row2 = {"view": view, "promptHash": _hash(_p2),
-                                "ok": False, "error": _res2.get("error", ""),
-                                "retry": True}
-                        res = _res2
-            row = {"view": view, "promptHash": _hash(prompt),
-                   "reference": (str(ref_used) if ref_used else ""),
-                   "ok": bool(res.get("ok")), "out": res.get("out"),
-                   "seconds": res.get("seconds"), "error": res.get("error", ""),
-                   "peopleDetected": _people, "tries": _tries,
-                   "reused": bool(res.get("reused"))}
-            if _people == "yes":
-                rep["peopleWarnings"] += 1
-            rows.append(row)
-            if row["ok"] and view == _first_view:
-                base = Path(str(row["out"]))
+                        res = _render(_edit, base, prompt, dst)
+                # ---- 空景 QC（模型经常无视"无人物"）----
+                _people = ""
+                _tries = 1
+                if (_check is not None and res.get("ok") and res.get("out")
+                        and not res.get("reused")):
+                    _people = str(_check(Path(str(res["out"]))) or "")
+                    if _people == "yes":
+                        # 重试一次：提示词追加硬约束
+                        _dst2 = outdir / f"{view}__retry.png"
+                        _p2 = prompt + _EMPTY_HARD
+                        _res2 = (_render(_t2i, _p2, _dst2, retry=True) if view == _first_view else
+                                 _render(_edit, base, _p2, _dst2, retry=True))
+                        if _res2.get("budgetBlocked"):
+                            res["qcRetrySkipped"] = _res2["error"]
+                        else:
+                            _tries = 2
+                            res = _res2
+                            if res.get("ok"):
+                                _people = str(_check(Path(str(res["out"]))) or "")
+                row = {"view": view, "promptHash": _hash(prompt),
+                       "reference": (str(ref_used) if ref_used else ""),
+                       "ok": bool(res.get("ok")), "out": res.get("out"),
+                       "seconds": res.get("seconds"), "error": res.get("error", ""),
+                       "peopleDetected": _people, "tries": _tries,
+                       "reused": bool(res.get("reused")),
+                       "qcRetrySkipped": res.get("qcRetrySkipped", "")}
+                if _people == "yes":
+                    rep["peopleWarnings"] += 1
+                rows.append(row)
+                if row["ok"] and view == _first_view:
+                    base = Path(str(row["out"]))
         ok_n = sum(1 for r in rows if r["ok"])
         _attempts = sum(int(r.get("tries") or 1) for r in rows
                         if r["ok"] and not r.get("reused"))
@@ -531,7 +575,7 @@ def generate(*, scene_cards: Mapping[str, Mapping[str, Any]],
             "matrix": ([{"view": k, "row": r, "col": c, "label": lb}
                         for k, r, c, lb, _d in TIER3_VIEWS] if tier >= 3 else []),
             "shots": per_scene[sid], "anchors": anchor_facts(card),
-            "reused": bool(_reuse.get("reuse")),
+            "reused": _reused_n == n_expected,
             "reusedFrom": str(_reuse.get("from") or ""),
             "reusedViews": sum(1 for r in rows if r.get("reused")),
             "generatedViews": sum(1 for r in rows

@@ -103,6 +103,8 @@ def wav_seconds(path: str | pathlib.Path) -> float:
 def _req(url: str, *, key: str, method: str = "GET", body: bytes | None = None,
          content_type: str = "application/json", extra: dict | None = None,
          timeout: float = 120) -> tuple[int, dict]:
+    from little_crew import net
+
     headers = {"Authorization": f"Bearer {key}", "Accept": "application/json",
                "User-Agent": "little-crew-lipsync/1.0"}
     if content_type:
@@ -111,7 +113,7 @@ def _req(url: str, *, key: str, method: str = "GET", body: bytes | None = None,
         headers.update(extra)
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with net.urlopen(req, timeout=timeout) as r:
             raw = r.read().decode("utf-8", errors="replace")
             return r.status, (json.loads(raw) if raw.strip() else {})
     except urllib.error.HTTPError as e:
@@ -176,7 +178,9 @@ class DashScopeClient:
             headers={"Content-Type": f"multipart/form-data; boundary={boundary}",
                      "User-Agent": "little-crew-lipsync/1.0"})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as r:
+            from little_crew import net
+
+            with net.urlopen(req, timeout=self.timeout_s) as r:
                 if r.status not in (200, 201, 204):
                     raise RuntimeError(f"上传失败 HTTP {r.status}")
         except urllib.error.HTTPError as e:

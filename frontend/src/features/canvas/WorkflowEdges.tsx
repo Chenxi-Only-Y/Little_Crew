@@ -1,0 +1,49 @@
+import { BaseEdge, EdgeLabelRenderer, getBezierPath, type ConnectionLineComponentProps, type Edge, type EdgeProps } from "@xyflow/react";
+import { Plus, Trash2 } from "lucide-react";
+import { Button } from "../../shared/ui/primitives";
+import type { BoardEdge } from "../../shared/workspace";
+
+export type WorkflowEdge = Edge<{
+  link: BoardEdge;
+  spread: number;
+  insert?: (x: number, y: number) => void;
+  remove?: () => void;
+}, "workflow">;
+
+export function WorkflowCurve({ id, sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition,
+  markerEnd, style, interactionWidth, selected, data }: EdgeProps<WorkflowEdge>) {
+  let [path, x, y] = getBezierPath({ sourceX, sourceY, targetX, targetY, sourcePosition, targetPosition, curvature: .2 });
+  // Separate parallel handoffs briefly so they can still be edited individually.
+  const spread = data?.spread ?? 0;
+  if (spread) {
+    const distance = targetX - sourceX;
+    const bend = distance >= 0 ? distance / 2 : 5 * Math.sqrt(-distance);
+    path = `M${sourceX},${sourceY} C${sourceX + bend},${sourceY + spread} ${targetX - bend},${targetY + spread} ${targetX},${targetY}`;
+    y += spread * .75;
+  }
+  return <>
+    <BaseEdge id={id} path={path} markerEnd={markerEnd} style={style} interactionWidth={interactionWidth} />
+    {selected && (data?.insert || data?.remove) && <EdgeLabelRenderer>
+      <div className="curve-actions nodrag nopan" style={{ left: x, top: y }}>
+      {data.insert && <Button type="button" className="curve-insert"
+        aria-label="在线上插入职业" title="在线上插入职业" onClick={event => {
+          event.stopPropagation();
+          const rect = event.currentTarget.getBoundingClientRect();
+          data.insert?.(rect.right, rect.top + rect.height / 2);
+        }}><Plus size={14} /></Button>}
+      {data.remove && <Button type="button" variant="ghost" className="curve-remove" aria-label="删除连线"
+        title="删除连线" onClick={event => { event.stopPropagation(); data.remove?.(); }}><Trash2 size={13} /></Button>}
+      </div>
+    </EdgeLabelRenderer>}
+  </>;
+}
+
+export function ConnectionPreview({ fromX, fromY, toX, toY, fromPosition, toPosition, connectionStatus }: ConnectionLineComponentProps) {
+  const [path] = getBezierPath({ sourceX: fromX, sourceY: fromY, targetX: toX, targetY: toY,
+    sourcePosition: fromPosition, targetPosition: toPosition, curvature: .2 });
+  return <g className={"curve-preview" + (connectionStatus === "invalid" ? " curve-preview--invalid" : "")}>
+    <path d={path} />
+    <circle cx={fromX} cy={fromY} r={3} />
+    <circle cx={toX} cy={toY} r={5} />
+  </g>;
+}

@@ -128,6 +128,7 @@ class RoundResult:
     outcomes: tuple[StageOutcome, ...] = ()
     #: 整体作废的原因（跨族失败 / 自报不可信 / 自签收）
     invalidated_reason: str = ""
+    planning: dict[str, Any] | None = None
 
     @property
     def accepted(self) -> bool:
@@ -145,6 +146,7 @@ class RoundResult:
             "reviewerCount": len(self.reviews),
             "invalidatedReason": self.invalidated_reason,
             "stages": [o.as_dict() for o in self.outcomes],
+            **({"planning": self.planning} if self.planning is not None else {}),
         }
 
 
@@ -481,6 +483,7 @@ def merge_reviews(
     phase: str = "draft",
     weights: Mapping[Dimension, float] | None = None,
     model_families: Mapping[str, str] | None = None,
+    threshold: float | None = None,
 ) -> tuple[Verdict, float, tuple[ReviewIssue, ...], tuple[RepairHint, ...], str]:
     """合并多份审查意见。
 
@@ -557,7 +560,7 @@ def merge_reviews(
         if _SEV_RANK[iss.severity] >= _SEV_RANK[BLOCKING_SEVERITY]
     )
     hard = max((r.verdict for r in reviews), key=lambda v: _VERDICT_RANK[v])
-    below = total < pass_threshold()
+    below = total < (pass_threshold() if threshold is None else threshold)
     if hard in (Verdict.ESCALATE, Verdict.REJECT):
         verdict = hard                      # 作废/驳回优先
     elif blocking:
@@ -729,6 +732,7 @@ class CrewOrchestrator:
         self.runtime = LayerRuntime(self.registry, self.blackboard)
         self.max_rounds = max(1, int(max_rounds))
         self.phase = phase
+        self.script_threshold: float | None = None
         #: 职位 -> 模型族（用于跨族盲读判定）
         self.model_families = dict(model_families or {})
         #: 已绑定的职位实现
@@ -925,7 +929,10 @@ class CrewOrchestrator:
 
     def _spec(self, agent_id: str) -> AgentSpec | None:
         from little_crew.agent.roster import DEFAULT_ROSTER
+        from little_crew.agent.roles.core_crew import LEGACY_REVIEWERS
 
+        if agent_id in LEGACY_REVIEWERS:
+            return LEGACY_REVIEWERS[agent_id].SPEC
         for a in DEFAULT_ROSTER:
             if a.agent_id == agent_id:
                 return a
@@ -1010,9 +1017,7 @@ class CrewOrchestrator:
 
         返回 `(reviews, outcomes)`；`None` 表示"并发这条路不可用"。
         """
-        from concurrent.futures import ThreadPoolExecutor
-
-        from little_crew.agent.scheduler import Task as SchedulerTask
+        from little_crew.agent.scheduler import Scheduler, Task as SchedulerTask
 
         def _one_from_result(rid, res):
             """把一条 `CallResult` 解析成 `ReviewFeedback`（并发/串行共用）。"""
@@ -1035,22 +1040,18 @@ class CrewOrchestrator:
                 raise RuntimeError(f"审核者 {rid} 未产出可解析的审查意见")
             return fb
 
-        def _one(rid):
-            spec = self._spec(rid)
-            if spec is None or rid not in self._impls:
-                raise RuntimeError(f"审核者 {rid} 未注册或未绑定实现")
-            cap = next(iter(spec.capabilities), "")
-            return _one_from_result(rid, self._invoke_as(rid, cap, payload, None))
-
         # 并发交给**协议层调度器**（2026-11-12）：
         # 以前这里自己开线程池，于是"并发"在三个地方各写一份（分镜/双审/…），
         # 每份都要自己处理预算与失败语义。统一走 Scheduler 之后：
         # 依赖分层、失败隔离、预算收口都只有一处实现。
         try:
-            from little_crew.agent.scheduler import Scheduler
-
-            _tasks = [SchedulerTask(tid, str(r), next(iter(self._spec(r).capabilities), ""))
-                      for r in rids]
+            _tasks = []
+            for rid in map(str, rids):
+                spec = self._spec(rid)
+                if spec is None or rid not in self._impls:
+                    return None
+                capability = next(iter(spec.capabilities), "")
+                _tasks.append(SchedulerTask(rid, rid, capability, payload))
             _res = Scheduler(self, max_workers=len(rids)).run(_tasks)
             reviews = []
             for r in rids:
@@ -1113,13 +1114,16 @@ class CrewOrchestrator:
             if r > 1 and draft is not None:
                 prev = rounds[-1]
                 payload["script.draft"] = draft
-                payload["script.critique"] = {
-                    "issues": [i.as_dict() if hasattr(i, "as_dict") else {
-                        "severity": i.severity.value, "dimension": i.dimension.value,
-                        "problem": i.problem, "suggestion": i.suggestion,
-                    } for i in prev.issues],
-                    "repairHints": [h.as_dict() for h in prev.repair_hints],
-                }
+                if prev.planning is not None:
+                    payload["script.critique"] = {key: prev.planning[key] for key in ("issues", "repairHints")}
+                else:
+                    payload["script.critique"] = {
+                        "issues": [i.as_dict() if hasattr(i, "as_dict") else {
+                            "severity": i.severity.value, "dimension": i.dimension.value,
+                            "problem": i.problem, "suggestion": i.suggestion,
+                        } for i in prev.issues],
+                        "repairHints": [h.as_dict() for h in prev.repair_hints],
+                    }
             out = self.run_stage(screenwriter, cap, payload, budget=budget)
             outcomes.append(out)
             if not out.ok:
@@ -1175,12 +1179,28 @@ class CrewOrchestrator:
 
             # ---- 3) 合并 ----
             verdict, total, issues, hints, inval = merge_reviews(
-                reviews, phase=self.phase, model_families=self.model_families)
+                reviews, phase=self.phase, model_families=self.model_families,
+                threshold=self.script_threshold)
+            planning = None
+            if "script_planner" in self._impls:
+                from little_crew.agent.roles.script_planner import REVIEW_CAPABILITIES
+
+                checks = {REVIEW_CAPABILITIES[review.frm]: review for review in reviews
+                          if review.frm in REVIEW_CAPABILITIES}
+                planner_outcome = self.run_stage("script_planner", "script.planning", {
+                    "script.draft": draft, **checks,
+                    "decision": {"verdict": verdict.value.lower(),
+                                 "issues": [issue.as_dict() for issue in issues],
+                                 "repairHints": [hint.as_dict() for hint in hints]},
+                })
+                outcomes.append(planner_outcome)
+                if planner_outcome.ok:
+                    planning = self.blackboard.value("script.planning")
 
             rr = RoundResult(round_index=r, draft=draft, reviews=reviews,
                              verdict=verdict, total=total, issues=issues,
                              repair_hints=hints, outcomes=tuple(outcomes),
-                             invalidated_reason=inval)
+                             invalidated_reason=inval, planning=planning)
             rounds.append(rr)
 
             # ---- 4) 收工判定 ----

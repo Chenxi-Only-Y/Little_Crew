@@ -32,7 +32,10 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import tempfile
 from pathlib import Path
 
 #: 阶段顺序（与 `episode.run()` 的注释编号一致）
@@ -53,17 +56,25 @@ def _path(workdir) -> Path:
     return Path(str(workdir)) / _FILE
 
 
+def input_hash(source: str, options: dict | None = None) -> str:
+    data = json.dumps({"source": source, "options": options or {}},
+                      ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
 def load(workdir) -> dict:
     p = _path(workdir)
     if not p.is_file():
         return {}
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        value = json.loads(p.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
     except Exception:                                        # noqa: BLE001
         return {}
 
 
-def save(workdir, stage: str, data: dict, *, meta: dict | None = None) -> dict:
+def save(workdir, stage: str, data: dict, *, meta: dict | None = None,
+         invalidate_after: bool = False) -> dict:
     """写一个阶段的结果（**合并**写，不覆盖别的阶段）。"""
     if stage not in STAGES:
         raise ValueError(f"未知阶段 {stage!r}（可选 {STAGES}）")
@@ -72,11 +83,22 @@ def save(workdir, stage: str, data: dict, *, meta: dict | None = None) -> dict:
     p.parent.mkdir(parents=True, exist_ok=True)
     cur = load(root)
     stages = dict(cur.get("stages") or {})
+    if invalidate_after:
+        stages = {key: stages[key] for key in STAGES[:STAGES.index(stage)] if key in stages}
     stages[stage] = {"done": True, "data": dict(data or {}),
                      "meta": dict(meta or {})}
     cur["kind"] = "stage.checkpoint"
     cur["stages"] = stages
-    p.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=p.parent,
+                                         prefix=".stages-", delete=False) as stream:
+            temp = Path(stream.name)
+            json.dump(cur, stream, ensure_ascii=False, indent=2)
+        os.replace(temp, p)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
     return cur
 
 
@@ -108,9 +130,12 @@ def check(workdir, from_stage: str, *, inputs: dict | None = None) -> dict:
                 "recompute": list(STAGES)}
     # 输入一致性：集号 + 脚本来源（不同输入重放=错）
     old = (stages.get(need[0]) or {}).get("meta") or {} if need else {}
-    if inputs:
+    if need and inputs:
         for k, v in inputs.items():
-            if k in old and str(old[k]) != str(v):
+            if k not in old:
+                return {"ok": False, "reason": f"checkpoint 缺输入指纹字段 {k}，需重新计算",
+                        "reuse": [], "recompute": list(STAGES)}
+            if str(old[k]) != str(v):
                 return {"ok": False,
                         "reason": f"输入不一致（{k}: 上次 {old[k]!r} vs 本次 {v!r}）—— "
                                   f"重放会把别人的产物当成这次的",
