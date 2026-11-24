@@ -14,7 +14,6 @@ export interface BoardItem {
   media?: Media;
   description?: string;
   roleId?: string;
-  executionChannel?: boolean;
   requiredInputs?: string[];
   optionalInputs?: string[];
   manyInputs?: string[];
@@ -31,10 +30,19 @@ export interface BoardItem {
   workflowShotNumber?: number;
   workflowAudio?: string;
   workflowCard?: { metric?: string; detail?: string; issue?: string };
+  // Plan preview only: the run option this node switches, and whether it is skipped.
+  toggle?: string;
+  skipped?: boolean;
+  // Result/stage projections (2026-11-24): card type badge, source role, projected status.
+  actionType?: string;
+  actionTypeLabel?: string;
+  sourceRole?: string;
+  actionStatus?: "ready" | "waiting" | "skipped";
+  stageId?: string;
   facts?: Array<{ name: string; value: string }>;
 }
 
-export type BoardEdge = { from: string; to: string; label?: string; editable?: boolean; mode?: "after-review"; derived?: boolean };
+export type BoardEdge = { from: string; to: string; label?: string; editable?: boolean; mode?: "after-review"; derived?: boolean; optional?: boolean };
 
 export interface Board {
   id: string;

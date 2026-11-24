@@ -360,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--allow-reuse", action="store_true",
                     help="允许往已有**别的集**的工作目录里写（默认拒绝）")
     ap.add_argument("--stop-after", default="",
-                    choices=["", "script", "director", "storyboard",
+                    choices=["", "script", "producer", "storyboard",
                              "previs", "render_start", "assemble"],
                     help="跑到这个阶段就停下，并写半成品报告（默认不停）")
     ap.add_argument("--no-video", action="store_true",
@@ -429,7 +429,7 @@ def main(argv: list[str] | None = None) -> int:
 
     _crew = _cp.resolve(
         feature_roles=[role for enabled, role in (
-            (args.voice, "dialogue_editor"), (args.llm_previs, "previs")) if enabled],
+            (args.voice, "audio_engineer"), (args.llm_previs, "previs")) if enabled],
         profile=str(getattr(args, "crew_profile", "standard") or "standard"),
         add=[x for x in str(getattr(args, "crew_add", "") or "").split(",")
              if x.strip()],
@@ -450,7 +450,7 @@ def main(argv: list[str] | None = None) -> int:
         args.char_sheets = False
     if not _cp.feature_allowed(_crew, "cover_designer"):
         args.cover = False
-    if args.voice and not _cp.feature_allowed(_crew, "dialogue_editor"):
+    if args.voice and not _cp.feature_allowed(_crew, "audio_engineer"):
         print("运行选项无效：--voice 需要启用 dialogue_editor", file=sys.stderr)
         return 3
     if not _cp.feature_allowed(_crew, "camera_operator"):
@@ -501,7 +501,7 @@ def main(argv: list[str] | None = None) -> int:
         # 所以这里只绑定实现；由 `EpisodeRunner._run_director()` 在剧本定稿后
         # 调它、并把拿到的 plan 交给分镜师。
         if args.llm_director:
-            stubs["director"] = role_implementation("director", "llm")(client=writer)
+            stubs["producer"] = role_implementation("producer", "llm")(client=writer)
             print("  导演：**真实 LLM**（定基调与每场镜头预算）")
         if args.llm_previs:
             stubs["previs"] = role_implementation("previs", "llm")(client=writer)
@@ -513,7 +513,7 @@ def main(argv: list[str] | None = None) -> int:
             stubs["scene_designer"] = role_implementation("scene_designer", "llm")(client=writer)
             print("  场景设计师：**真实 LLM**（逐场场景卡：空间/材质/道具/色板/年代）")
         if args.llm_schedule:
-            stubs["line_producer"] = role_implementation("line_producer", "llm")(client=writer)
+            stubs["producer"] = role_implementation("producer", "llm")(client=writer)
             print("  制片主任：**真实 LLM**（按实测单价排期 + 标风险镜）")
         if getattr(args, "llm_compliance", False):
             stubs["compliance_officer"] = role_implementation("compliance_officer", "vision")(
@@ -575,7 +575,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         from little_crew.runtime.music_bed import resolve
 
-        stubs["composer"] = role_implementation("composer", "rules")(
+        stubs["audio_engineer"] = role_implementation("audio_engineer", "rules")(
             resolve_music=resolve,
             ffmpeg=getattr(args, "ffmpeg", "") or "ffmpeg")
         print("  配乐：composer 已绑定（素材优先，程序垫音兜底）")
@@ -600,7 +600,7 @@ def main(argv: list[str] | None = None) -> int:
     # **不调模型** —— 断句与停顿是可数的事，让模型重写只会引入抖动。
     if getattr(args, "voice", False):
         try:
-            stubs["dialogue_editor"] = role_implementation("dialogue_editor", "rules")()
+            stubs["audio_engineer"] = role_implementation("audio_engineer", "rules")()
             print("  对白编辑：dialogue_editor 已绑定（确定性，不调模型）")
         except Exception as _e_de:                              # noqa: BLE001
             print(f"  ⚠️ dialogue_editor 绑定失败：{type(_e_de).__name__}: {_e_de}")
@@ -633,12 +633,12 @@ def main(argv: list[str] | None = None) -> int:
     # ---- 导演（2026-11-05 补）----
     #
     # 🔴 **整集链路里一直没有导演。**
-    # `bind("director", ...)` 只出现在测试里；`episode_demo` 从不绑定它，
+    # `bind("producer", ...)` 只出现在测试里；`episode_demo` 从不绑定它，
     # 于是 `_run_director()` 一开始就早退，`episode.plan` **从来没被产出过**。
     # 后果：① 分镜拿不到预算 ② 接口清单的「预算偏差」永远没有输入
     #      （真跑里 `inputs.planScenes = 0` 才被发现）。
     if args.llm:
-        stubs["director"] = role_implementation("director", "llm")(client=LlmClient(args.llm_model))
+        stubs["producer"] = role_implementation("producer", "llm")(client=LlmClient(args.llm_model))
         print("  导演：**真实 LLM**（产出 episode.plan，喂给分镜师的预算）")
 
     if not args.llm:

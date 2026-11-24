@@ -1,7 +1,6 @@
 import { roleItem, roles } from "../../features/crew/roles";
 import type { Board } from "../../shared/workspace";
 import { artifactCard } from "../../features/canvas/graphDraft";
-import { completeEpisodeGraph } from "./episodeWorkflow";
 import { cameraWorkflowExample, workflowExample, workflowRoleCard, workflowScriptCard } from "../../features/canvas/nodeWorkflow";
 import { episodeNodeTemplate } from "./episodeNodeTemplate";
 
@@ -14,16 +13,14 @@ export const workflowTemplates = [
   { id: "crew-node-episode-planning", title: "完整单集 · 19 职业", description: "剧本策划检查结构与文风。一张镜头表供多个首帧设计师取镜。" },
 ] as const;
 
-export type WorkflowTemplate = typeof workflowTemplates[number]["id"] | "blank" | "crew-episode" | "complete-episode" |
-  "shot-review" | "scene-storyboard" | "shotlist-review" | "crew-node-episode" | "crew-node-episode-frames";
+export type WorkflowTemplate = typeof workflowTemplates[number]["id"] | "blank" |
+  "shot-review" | "scene-storyboard" | "shotlist-review";
 
 const templateRole = (id: string, x: number, y: number) => roleItem(roles.find(role => role.id === id)!, { x, y });
 
 export function templateGraph(id?: WorkflowTemplate): Pick<Board, "items" | "edges" | "sections" | "nodeWorkflow"> {
   if (id === "node-workflow") return workflowExample();
   if (id === "camera-workflow") return cameraWorkflowExample();
-  if (id === "crew-node-episode") return episodeNodeTemplate(false, false);
-  if (id === "crew-node-episode-frames") return episodeNodeTemplate(true, false);
   if (id === "crew-node-episode-planning") return episodeNodeTemplate();
   if (id === "blank-nodes") return { items: [], edges: [], nodeWorkflow: true };
   if (id === "scene-storyboard-nodes" || id === "shotlist-review-nodes") {
@@ -39,8 +36,6 @@ export function templateGraph(id?: WorkflowTemplate): Pick<Board, "items" | "edg
       : [["script", "shots"], ["shots", "review"]];
     return { nodeWorkflow: true, items: [script, board, ...stages], edges: paths.map(([from, to]) => ({ from, to, editable: true })) };
   }
-  if (id === "crew-episode") return completeEpisodeGraph();
-  if (id === "complete-episode") return completeEpisodeGraph(true);
   if (id === "scene-storyboard") return {
     items: [templateRole("screenwriter", 30, 210), templateRole("scene_designer", 485, 75),
       templateRole("character_designer", 485, 345), templateRole("storyboard_artist", 980, 210),

@@ -48,7 +48,7 @@ PLAN = {"tone": "克制", "pacing": "前松后紧",
 class _OkDirector:
     """成功产出 episode.plan 的假导演。"""
 
-    agent_id = "director"
+    agent_id = "producer"
     calls = 0
 
     def __call__(self, *, envelope: Any, runtime: Any) -> CallResult:
@@ -57,7 +57,7 @@ class _OkDirector:
 
 
 class _BadDirector:
-    agent_id = "director"
+    agent_id = "producer"
 
     def __call__(self, *, envelope: Any, runtime: Any) -> CallResult:
         return CallResult.fail("F-LLM", "模拟导演失败")
@@ -66,7 +66,7 @@ class _BadDirector:
 class _WeirdDirector:
     """产出不是 Mapping —— 应该判失败，而不是硬塞进分镜师。"""
 
-    agent_id = "director"
+    agent_id = "producer"
 
     def __call__(self, *, envelope: Any, runtime: Any) -> CallResult:
         return CallResult.success({"episode.plan": "这不是一个 plan"})
@@ -99,7 +99,7 @@ def _orch(director: Any = None, storyboard: Any = None):
     o = CrewOrchestrator(model_families={})
     o.bind_many(default_crew_stubs())
     if director is not None:
-        o.bind("director", director)
+        o.bind("producer", director)
     if storyboard is not None:
         o.bind("storyboard_artist", storyboard)
     return o

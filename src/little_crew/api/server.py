@@ -38,6 +38,50 @@ __all__ = ["RunState", "RunRegistry", "ApiServer", "serve"]
 #: 放行任意字符串等于把那三处都交给调用方决定。
 _EPISODE_ID = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
+#: 静态托管（`--web`）要认的后缀 → Content-Type。
+#:
+#: 只列 Vite 产物里会出现的类型：漏了会退化成 `application/octet-stream`，
+#: 而浏览器对 `text/javascript` 之外的 js 会**拒绝执行** —— 页面白屏、控制台报
+#: "MIME type" 错，很难联想到是服务端的问题。
+_STATIC_TYPES: dict[str, str] = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".ico": "image/x-icon",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2",
+    ".ttf": "font/ttf",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".txt": "text/plain; charset=utf-8",
+    ".map": "application/json; charset=utf-8",
+}
+
+
+def content_type_for(path: str) -> str:
+    """按请求路径给出 `Content-Type`（工作流媒体 / 静态前端 / 兜底）。
+
+    抽成函数是为了**能被自检直接断言** —— 类型错了的表现是"页面白屏 +
+    控制台 MIME 报错"，而那看起来不像服务端问题，很难查。
+    """
+    suffix = Path(unquote(path)).suffix.lower()
+    if path.startswith("/v1/workflow-media/"):
+        from little_crew.runtime.node_workflow_media import MEDIA_TYPES
+
+        return MEDIA_TYPES.get(suffix, "application/octet-stream")
+    # `/` 与目录路径最终都发 `index.html`，按 HTML 标注
+    return _STATIC_TYPES.get(suffix or ".html", "application/octet-stream")
+
 
 def out_root() -> Path:
     """`POST /v1/episode` 允许写盘的**唯一根目录**。
@@ -274,6 +318,23 @@ class RunRegistry:
             return sorted(self._runs.values(), key=lambda r: r.created_at,
                           reverse=True)
 
+    def workdir(self, rid: str) -> "Path | None":
+        """这次任务的工作目录（运行中取内存表，结束后从 deliveryDir 反推）。
+
+        GET /v1/runs/{id}/graph 与暂停/继续都要它 —— 运行中 _active_workdirs
+        有值；跑完会被释放，但交付目录 delivery/ 的父目录就是工作目录。
+        """
+        wd = self._active_workdirs.get(rid)
+        if wd is not None:
+            return wd
+        run = self._runs.get(rid)
+        if run is None:
+            return None
+        delivery = str((run.result or {}).get("deliveryDir") or "")
+        if not delivery:
+            return None
+        return Path(delivery).parent
+
     def start(self, run: Run, fn: Callable[[Run], Any]) -> None:
         """执行后台任务，保存业务结果并释放输出目录。"""
         def _wrap() -> None:
@@ -327,10 +388,10 @@ class _Handlers:
         from little_crew.config import breeze_tts_endpoint
         from little_crew.governance.model_routing import ROUTES
 
-        chain = {"screenwriter", "director", "production_designer",
+        chain = {"screenwriter", "producer", "production_designer",
                  "scene_designer", "previs",
-                 "storyboard_artist", "gaffer", "line_producer",
-                 "dialogue_editor", "composer", "review_board"}
+                 "storyboard_artist", "gaffer", "producer",
+                 "audio_engineer", "audio_engineer", "review_board"}
         return {
             "platform": "little-crew",
             "roster": len(DEFAULT_ROSTER),
@@ -347,6 +408,10 @@ class _Handlers:
                     "GET /v1/runs/{id}", "GET /v1/runs/{id}/artifacts",
                     "GET /v1/runs/{id}/artifacts/{name}",
                     "GET /v1/runs/{id}/events (SSE)",
+                    # 2026-11-24：先建画布再跑 / 实时图 / 暂停继续 / 打回
+                    "POST /v1/plan", "GET /v1/params/schema", "GET /v1/runs/{id}/graph",
+                    "POST /v1/runs/{id}/pause", "POST /v1/runs/{id}/resume",
+                    "POST /v1/runs/{id}/rework",
                     "POST /v1/compile", "POST /v1/shot", "POST /v1/workflow", "GET /v1/env",
                     "GET /v1/crew", "GET /v1/settings", "POST /v1/settings",
                     "POST /v1/settings/test", "GET /v1/capabilities", "GET /healthz"],
@@ -612,7 +677,7 @@ class _Handlers:
 
         role_settings = parse_role_settings(body.get("crewLlm"))
         _crew0 = _cp0.resolve(
-            feature_roles=("dialogue_editor",) if voice else (),
+            feature_roles=("audio_engineer",) if voice else (),
             profile=str(body.get("crewProfile") or "standard"),
             add=tuple(dict.fromkeys((*(body.get("crewAdd") or ()), *role_settings))),
             remove=body.get("crewRemove") or (),
@@ -620,11 +685,11 @@ class _Handlers:
         if not _crew0["ok"]:
             raise RuntimeError("编制不可用：" + "；".join(_crew0["errors"]))
         if voice:
-            if not _cp0.feature_allowed(_crew0, "dialogue_editor"):
+            if not _cp0.feature_allowed(_crew0, "audio_engineer"):
                 raise ValueError("voice 需要启用 dialogue_editor")
             from little_crew.agent.roles import role_implementation
 
-            _stubs0["dialogue_editor"] = role_implementation("dialogue_editor", "rules")()
+            _stubs0["audio_engineer"] = role_implementation("audio_engineer", "rules")()
         _cp0.apply_to_stubs(_stubs0, _crew0)
         families = bind_role_settings(_stubs0, role_settings, active=set(_crew0["active"]))
         orch = CrewOrchestrator(max_rounds=3, model_families=families)
@@ -639,6 +704,63 @@ class _Handlers:
         runner.crew_profile = _crew0
         runner.engine_steps = steps
         runner.engine_seed = seed
+        # 后期开关（P1，2026-11-24）：字幕/响度默认开，请求体可关。
+        runner.subtitles_enabled = bool(body.get("subtitles", True))
+        runner.loudnorm_enabled = bool(body.get("loudnorm", True))
+        # 人工打回（2026-11-24）：同一份请求重开时，给一个**新随机数**，
+        # 让被打回（及其下游）的产物真的重算 —— 否则内容缓存会原样返回上一版。
+        # 但"从音频/合成阶段重做"时不要动图：图应命中缓存，只重跑声音与交付。
+        from little_crew.runtime.stage_resume import (checkpoint_options as _ck_opts,
+                                                      inputs_for as _ck_inputs,
+                                                      payload as _ck_payload)
+
+        _from_stage = str(body.get("from") or "").strip()
+        _rework = body.get("rework") if isinstance(body.get("rework"), dict) else None
+        _rw_shots = [str(x) for x in ((_rework or {}).get("shots") or ()) if str(x)]
+        if _rework:
+            _nonce = int(_rework.get("nonce") or 0) or 1
+            # 有 shots：只给这几镜的 IR 加 attempt（缓存 miss 只发生在它们身上），
+            # 不动全局 seed；否则按阶段整体换种子重渲。
+            if _rw_shots:
+                runner.rework_shots = set(_rw_shots)
+                runner.rework_attempt = 1
+            elif _from_stage in ("", "script", "storyboard", "render"):
+                runner.engine_seed = int(seed) + _nonce * 7919
+            # 音频打回（2026-11-24）：TTS 对同一文本可能确定性输出，换一个种子
+            # 才会真的重新合成出不同的声音（voice_track 会把 seed 传给合成后端）。
+            _rw_arts = {str(a) for a in (_rework.get("artifacts") or ())}
+            if _rw_arts & {"shot.voice", "shot.music"}:
+                runner.voice_rework_seed = 1 + int(_nonce) % 99991
+            runner.rework = dict(_rework)
+            try:
+                from little_crew.runtime.progress import clear_rework as _clr_rw
+
+                _clr_rw(out)
+            except Exception:                                 # noqa: BLE001
+                pass
+            try:
+                (out / "rework.json").write_text(
+                    json.dumps({"kind": "episode.rework", "applied": _rework},
+                               ensure_ascii=False, indent=2), encoding="utf-8")
+            except OSError:
+                pass
+        # 按阶段续跑（2026-11-24）：把 `from` 之前已完成的阶段产物交给 runner 复用，
+        # 让"打回"只重跑受影响段（剧本/分镜/白模不再重算）。
+        _resume_meta: dict[str, Any] = {}
+        _ck = _ck_inputs(episode_id=ep_id, script=source,
+                         options=_ck_opts(body))
+        runner.checkpoint_inputs = _ck
+        if _from_stage:
+            _resume = _ck_payload(out, _from_stage, inputs=_ck)
+            if _resume.get("resume"):
+                runner.resume_data = _resume["resume"]
+                _resume_meta = {"from": _from_stage,
+                                "reusedStages": list(_resume.get("reuse") or ()),
+                                "recomputeStages": list(_resume.get("recompute") or ())}
+                print(f"  ↩ 按阶段续跑：from={_from_stage}"
+                      f" 复用 {', '.join(_resume_meta['reusedStages']) or '无'}")
+            else:
+                print(f"  ⚠️ 续跑不可用（{_resume.get('reason')}），改为完整重跑")
         runner.verify_artifacts = gate
         # 视频/配音/白模（2026-11-12）：以前这三个开关在 API 里**写死**，
         # 客户端没法选；现在按请求体来，默认与以前一致（只出图、不配音）。
@@ -719,6 +841,18 @@ class _Handlers:
 
             write_delivery(out, result=res, manifest=res.manifest,
                            evidence=res.evidence)
+            # 尾帧导出（P2，2026-11-24）：镜头衔接/剪辑要拿上一镜结尾画面。
+            try:
+                from little_crew.runtime.tail_frames import export_tail_frames
+
+                _tails = export_tail_frames(
+                    out, res.manifest,
+                    enabled=bool(body.get("tailFrames", True)))
+                run.emit("尾帧导出", ok=not _tails.get("skipped") or bool(_tails.get("count")),
+                         count=_tails.get("count", 0),
+                         skipped=len(_tails.get("skipped") or ()))
+            except Exception as _tail_e:                      # noqa: BLE001
+                run.emit("尾帧导出失败", error=str(_tail_e)[:120])
         except Exception as exc:                              # noqa: BLE001
             # 落盘失败不该让"跑完了"变成"失败了" —— 但要留痕
             run.emit("交付落盘失败", error=f"{type(exc).__name__}: {exc}")
@@ -728,6 +862,43 @@ class _Handlers:
         report = out / "report" / "index.html"
         if report.is_file():
             _out["reportPath"] = str(report.resolve())
+        # 人工介入留痕（2026-11-24）：报告/结果里能回答"这版是打回来的第几版、
+        # 重跑了哪些段、只重算了哪几镜" —— 否则续跑省了多少无从核对。
+        if _rework:
+            _out["rework"] = {"applied": _rework, "shots": _rw_shots,
+                              "mode": ("shots" if _rw_shots else
+                                       ("seed" if _from_stage in
+                                        ("", "script", "storyboard", "render")
+                                        else "resume"))}
+        if _resume_meta:
+            _out["resume"] = _resume_meta
+        # 写一份人干预证据到交付目录，并重建报告页（报告里要有这一段）
+        try:
+            _hc = {
+                "kind": "human.control",
+                "rework": _out.get("rework") or {},
+                "resume": _out.get("resume") or {},
+                "cache": {"hits": int(getattr(res, "cache_hits", 0) or 0),
+                          "rendered": int(getattr(res, "rendered", 0) or 0),
+                          "secondsSaved": float(getattr(res, "seconds_saved", 0.0) or 0.0)},
+            }
+            _delivery_dir = out / "delivery"
+            _delivery_dir.mkdir(parents=True, exist_ok=True)
+            (_delivery_dir / "human_control.json").write_text(
+                json.dumps(_hc, ensure_ascii=False, indent=2), encoding="utf-8")
+            # 参数证据（P0，2026-11-24）：报告要能回答"这版用了什么参数"。
+            _params_used = body.get("params") if isinstance(body.get("params"), dict) else {}
+            if _params_used or body.get("crewLlm"):
+                (_delivery_dir / "params.json").write_text(json.dumps({
+                    "kind": "episode.params",
+                    "project": _params_used,
+                    "crewLlm": body.get("crewLlm") or {},
+                }, ensure_ascii=False, indent=2), encoding="utf-8")
+            from little_crew.runtime.report_html import build_report as _br
+
+            _br(out)
+        except Exception as _hc_e:                            # noqa: BLE001
+            run.emit("人工干预证据写入失败", error=str(_hc_e)[:120])
         run.emit("完成", ok=res.ok)
         return _out
 
@@ -782,9 +953,19 @@ def _real_compile(ir: Mapping[str, Any]) -> dict[str, Any]:
 class ApiServer:
     """把 `RunRegistry` 与 `_Handlers` 组装成 HTTP 服务。"""
 
-    def __init__(self, *, host: str = "127.0.0.1", port: int = 8787) -> None:
+    def __init__(self, *, host: str = "127.0.0.1", port: int = 8787,
+                 web_root: Any = None) -> None:
         self.host = host
         self.port = port
+        #: 前端构建产物的根目录（可选）。设了它，`/` 与静态资源就由本服务托管；
+        #: 不设则与 0.9.0 之前一样只有 API（`/v1/*`）。
+        #:
+        #: 为什么由后端托管：`npm run build` 产出的 `frontend/dist/` 之前**没有
+        #: 部署路径** —— 只能 `npm run dev`（5173 代理）。而"前后端分离"不等于
+        #: "必须两个进程"：同一个域下由后端发静态文件，同时省掉跨域与反代配置。
+        #: 反过来，纯静态部署（nginx/CDN + 反代 `/v1`）也照样支持 —— 这个开关只是
+        #: 给"单进程能跑"的场合一个答案。
+        self.web_root = Path(str(web_root)).expanduser().resolve() if web_root else None
         # 任务表落盘目录（2026-11-12）：默认 `outputs/.api-runs`，
         # 可用 `LITTLE_CREW_RUNS_DIR` 改。落盘失败不影响服务（只丢重启可见性）。
         import os as _os_runs
@@ -798,6 +979,45 @@ class ApiServer:
         #: **不该依赖 ComfyUI 是否在跑**。否则别人 clone 下来跑测试必失败，
         #: 而那与契约对不对毫无关系。
         self._compile_impl: Any = _real_compile
+        # A/B 双运行组（2026-11-24）：内存态。运行本身在 runs.json 里，
+        # 重启后"哪两版是一组"会丢 —— 对比页拿不到组时提示重新发起即可。
+        self.compares: dict[str, dict[str, Any]] = {}
+        self._compare_lock = threading.RLock()
+
+    # ---- 静态前端（可选）----
+
+    def _static(self, parts: list[str]) -> tuple[int, Any]:
+        """把 `GET` 的路径当**前端构建产物**找文件；找不到就回退 `index.html`。
+
+        三条边界，缺一条都会出事：
+          · **只接受 GET**，且只在 `web_root` 已配置时启用（否则 `/` 仍是 404）；
+          · **不许越界**：`..`、绝对路径、符号链接解析后都必须落在 `web_root` 内；
+          · **回退有上限**：SPA 回退只给"不像静态资源"的路径（带后缀的 404 就 404，
+            否则一个拼错的 `/assets/x.js` 会返回 index.html 的 HTML ——
+            浏览器报 MIME 错，人却以为文件在）。
+        """
+        from urllib.parse import unquote as _unquote
+
+        root = self.web_root
+        if root is None:
+            return 404, {"error": "未配置前端目录（用 --web 指定构建产物）"}
+        rel = Path(*[_unquote(p) for p in parts]) if parts else Path()
+        target = (root / rel).resolve()
+        if target != root and not target.is_relative_to(root):
+            return 403, {"error": "越界：静态路径不在前端目录内"}
+        if target.is_dir():
+            target = target / "index.html"
+        if not target.is_file():
+            if rel.suffix:
+                return 404, {"error": f"没有这个静态文件：{'/'.join(parts)}"}
+            index = root / "index.html"
+            if not index.is_file():
+                return 404, {"error": "前端目录里没有 index.html（先 npm run build）"}
+            target = index
+        try:
+            return 200, target.read_bytes()
+        except OSError as e:
+            return 500, {"error": f"读取静态文件失败：{e}"}
 
     def _workflow_image(self, body: dict) -> Path:
         status, response = self.route("POST", "/v1/shot", {**body, "render": True, "saveImage": True})
@@ -936,6 +1156,41 @@ class ApiServer:
             if not _EPISODE_ID.match(ep_id):
                 return 400, {"error": (f"episodeId 非法：{ep_id!r}"
                                        "（只允许字母数字与 _-，1~32 字符）")}
+            # 计划画布（2026-11-24）：带上 plan = "按计划跑"。
+            # 校验在这里做完 —— 关掉了别人还需要的产物生产者，必须**开跑前**就拒绝，
+            # 而不是跑一半才发现（那正是计划画布要消灭的失败形态）。
+            plan_payload: Any = None
+            if body.get("plan") is not None:
+                from little_crew.runtime.canvas_plan import body_from_plan, validate_plan
+
+                patch, plan_errors = validate_plan(body.get("plan"))
+                if plan_errors:
+                    return 400, {"error": "计划不可执行：" + "；".join(plan_errors)}
+                body = {**body, **body_from_plan(patch)}
+                plan_payload = body.get("plan")
+            # 项目级参数（P0，2026-11-24）：schema 在 contracts/role_params.json，
+            # 校验后翻译成请求字段；显式请求体里的同名字段优先（不被默认值覆盖）。
+            if body.get("params") is not None:
+                from little_crew.runtime.role_params import (
+                    crew_defaults as _params_crew,
+                    to_episode_body as _params_body,
+                    validate as _params_validate,
+                )
+
+                _clean, _param_errors = _params_validate(body.get("params"))
+                if _param_errors:
+                    return 400, {"error": "参数不可用：" + "；".join(_param_errors)}
+                # 项目级文本温度 → 所有可配置文本岗位的 crewLlm 默认值；
+                # 单个岗位显式设置的 crewLlm 优先（不被默认值覆盖）。
+                _crew_patch = _params_crew(_clean)
+                _existing_crew = {str(k): dict(v) for k, v in (body.get("crewLlm") or {}).items()
+                                  if isinstance(v, dict)}
+                if _crew_patch:
+                    _merged_crew = {**_existing_crew}
+                    for _role, _values in _crew_patch.items():
+                        _merged_crew[_role] = {**_values, **(_existing_crew.get(_role) or {})}
+                    body["crewLlm"] = _merged_crew
+                body = {**_params_body(_clean), **body, "params": _clean}
             try:
                 from little_crew.runtime.role_overrides import parse_role_settings
 
@@ -943,6 +1198,30 @@ class ApiServer:
                 _episode_media(body)
                 target = resolve_out(body.get("out"))
                 episode_series_dir(body)
+                # 按阶段续跑（2026-11-24）：显式要 `from` 却没检查点/输入不一致时
+                # 必须在**开跑前** 400 —— 否则客户端以为"只重跑受影响段"，
+                # 实际却整条链路重算，费用和等待都翻倍。
+                _from_req = str(body.get("from") or "").strip()
+                if _from_req:
+                    from little_crew.runtime import stage_checkpoint as _sc_req
+                    from little_crew.runtime.stage_resume import (
+                        checkpoint_options as _cp_req,
+                        inputs_for as _in_req,
+                        payload as _pl_req,
+                    )
+
+                    if _from_req not in _sc_req.STAGES:
+                        raise ValueError(
+                            f"from 必须是 {list(_sc_req.STAGES)} 之一，收到 {_from_req!r}")
+                    _chk_req = _pl_req(
+                        target, _from_req,
+                        inputs=_in_req(episode_id=ep_id,
+                                       script=str(body.get("script") or ""),
+                                       options=_cp_req(body)))
+                    if not _chk_req.get("resume"):
+                        raise ValueError(
+                            f"无法从 {_from_req} 续跑：{_chk_req.get('reason')}"
+                            "（去掉 from 可完整重跑）")
             except (TypeError, ValueError) as e:
                 return 400, {"error": str(e)}
             try:
@@ -952,10 +1231,433 @@ class ApiServer:
                 return 409, {"error": str(exc)}
             except ValueError as exc:
                 return 400, {"error": str(exc)}
+            if plan_payload is not None:
+                # 计划落盘：跑完的交付目录里能对账"当初是按哪份计划跑的"
+                try:
+                    (target / "plan.json").write_text(
+                        json.dumps({"kind": "canvas.plan.used", "plan": plan_payload},
+                                   ensure_ascii=False, indent=2), encoding="utf-8")
+                except OSError:
+                    pass
+            # 原始请求落盘（2026-11-24）：人工打回后要用**同一份请求**重开一个运行。
+            # 不存它，"暂停 -> 打回"就只能靠调用方重新拼参数，而拼错是静默的。
+            # ⚠️ **按 runId 存**：工作目录会被同一集重跑/重开复用，只存一份
+            # `run.request.json` 会被后来者覆盖，导致打回旧 run 时重放新请求。
+            try:
+                base = {k: v for k, v in body.items() if k != "rework"}
+                payload = json.dumps(base, ensure_ascii=False, indent=2)
+                runs_dir = target / "runs"
+                runs_dir.mkdir(parents=True, exist_ok=True)
+                (runs_dir / f"{run.run_id}.request.json").write_text(
+                    payload, encoding="utf-8")
+                # 兼容旧路径（已有工具/测试按这个位置找）
+                (target / "run.request.json").write_text(payload, encoding="utf-8")
+            except (OSError, TypeError):
+                pass
             # 直接传函数（返回值会被 `start` 当作结果）——
             # 不要用 lambda 包一层去赋值 `run.result`，那会绕过异常处理机制。
             self.runs.start(run, lambda r: self.handlers.episode(body, r))
             return 202, {"runId": run.run_id, "state": run.state}
+
+        if method == "POST" and parts == ["v1", "plan"]:
+            from little_crew.runtime.canvas_plan import build_plan
+            from little_crew.runtime.role_params import (
+                to_episode_body as _params_body,
+                validate as _params_validate,
+            )
+
+            _clean_params: dict[str, Any] = {}
+            if body.get("params") is not None:
+                _clean_params, _param_errors = _params_validate(body.get("params"))
+                if _param_errors:
+                    return 400, {"error": "参数不可用：" + "；".join(_param_errors)}
+
+            try:
+                plan = build_plan(
+                    episode_id=str(body.get("episodeId") or ""),
+                    script=str(body.get("script") or ""),
+                    profile=str(body.get("crewProfile") or "standard"),
+                    crew_add=body.get("crewAdd") or (),
+                    crew_remove=body.get("crewRemove") or (),
+                    commercial=bool(body.get("commercial")),
+                    options={k: bool(body.get(k)) for k in (
+                        "cover", "visionReview", "voice", "lipsync",
+                        "charSheets", "sceneConcepts")})
+            except (TypeError, ValueError) as exc:
+                return 400, {"error": str(exc)}
+            plan["params"] = _clean_params
+            plan["paramsApplied"] = _params_body(_clean_params)
+            return 200, plan
+
+        if method == "GET" and parts == ["v1", "params", "schema"]:
+            from little_crew.runtime.role_params import schema as _params_schema
+
+            return 200, {"kind": "role.params", **_params_schema()}
+
+        # ---- A/B：双计划对比 + 双运行编排（2026-11-24）----
+        if method == "POST" and parts == ["v1", "compare"]:
+            from uuid import uuid4
+
+            from little_crew.runtime.canvas_plan import build_plan as _build_plan
+            from little_crew.runtime.compare import diff_plans as _diff_plans
+            from little_crew.runtime.role_params import (
+                to_episode_body as _cmp_body,
+                validate as _cmp_validate,
+            )
+
+            _script = str(body.get("script") or "").strip()
+            if not _script:
+                return 400, {"error": "请求体缺少 `script`"}
+            _ep = str(body.get("episodeId") or "API")
+            if not _EPISODE_ID.match(_ep):
+                return 400, {"error": f"episodeId 非法：{_ep!r}"}
+            _pa, _pa_err = _cmp_validate(body.get("paramsA"))
+            _pb, _pb_err = _cmp_validate(body.get("paramsB"))
+            if _pa_err or _pb_err:
+                return 400, {"error": "参数不可用：" + "；".join(list(_pa_err) + list(_pb_err))}
+
+            def _mk_plan(_params: Any) -> Any:
+                _plan = _build_plan(
+                    episode_id=_ep, script=_script,
+                    profile=str(body.get("crewProfile") or "standard"),
+                    crew_add=body.get("crewAdd") or (),
+                    crew_remove=body.get("crewRemove") or (),
+                    commercial=bool(body.get("commercial")),
+                    options={k: bool(_params.get(k)) for k in (
+                        "cover", "visionReview", "voice", "lipsync",
+                        "charSheets", "sceneConcepts")})
+                _plan["params"] = _params
+                _plan["paramsApplied"] = _cmp_body(_params)
+                return _plan
+
+            _plan_a, _plan_b = _mk_plan(_pa), _mk_plan(_pb)
+            _diff = _diff_plans(_plan_a, _plan_b)
+            _gid = uuid4().hex[:8]
+            if bool(body.get("planOnly")):
+                return 200, {"kind": "compare.plan", "groupId": _gid,
+                             "plans": {"a": _plan_a, "b": _plan_b},
+                             "params": {"a": _pa, "b": _pb},
+                             "planDiff": _diff}
+
+            try:
+                _base = safe_out(str(body.get("out")
+                                     or f"outputs/compare/{_gid}"))
+            except (TypeError, ValueError) as exc:
+                return 400, {"error": str(exc)}
+            _dirs = {"a": _base / "A", "b": _base / "B"}
+            for _d in _dirs.values():
+                _d.mkdir(parents=True, exist_ok=True)
+            _bodies: dict[str, dict[str, Any]] = {}
+            for _side, _params, _out in (("a", _pa, _dirs["a"]),
+                                         ("b", _pb, _dirs["b"])):
+                _req = {k: v for k, v in body.items()
+                        if k not in ("paramsA", "paramsB", "planOnly", "plan")}
+                _req.update({"params": _params, "out": str(_out), "episodeId": _ep,
+                             "allowReuse": True})
+                _bodies[_side] = _req
+            _runs: dict[str, Any] = {}
+            try:
+                for _side in ("a", "b"):
+                    _runs[_side] = self.runs.create(
+                        "episode", workdir=_dirs[_side], episode_id=_ep,
+                        allow_reuse=True)
+            except WorkdirBusy as exc:
+                return 409, {"error": str(exc)}
+            except ValueError as exc:
+                return 400, {"error": str(exc)}
+            for _side in ("a", "b"):
+                _req = _bodies[_side]
+                self.runs.start(_runs[_side],
+                                lambda r, _x=_req: self.handlers.episode(_x, r))
+            _group = {"groupId": _gid, "createdAt": time.time(),
+                      "episodeId": _ep,
+                      "params": {"a": _pa, "b": _pb},
+                      "planDiff": _diff, "baseDir": str(_base),
+                      "runs": {k: v.run_id for k, v in _runs.items()},
+                      "chosen": ""}
+            with self._compare_lock:
+                self.compares[_gid] = _group
+            return 202, {"kind": "compare.group", "groupId": _gid,
+                         "runs": _group["runs"], "params": _group["params"],
+                         "planDiff": _diff}
+
+        if method == "GET" and parts == ["v1", "compare"]:
+            with self._compare_lock:
+                _items = [{"groupId": g.get("groupId"), "createdAt": g.get("createdAt"),
+                           "episodeId": g.get("episodeId"),
+                           "runs": g.get("runs"), "chosen": g.get("chosen")}
+                          for g in self.compares.values()]
+            return 200, {"groups": sorted(_items, key=lambda x: x.get("createdAt") or 0,
+                                          reverse=True)}
+
+        if (method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "compare"]):
+            _group = self.compares.get(str(parts[2]))
+            if _group is None:
+                return 404, {"error": f"未知对比组 {parts[2]!r}"}
+            _sides: dict[str, Any] = {}
+            for _side, _rid in (_group.get("runs") or {}).items():
+                _run = self.runs.get(_rid)
+                if _run is None:
+                    _sides[_side] = {"runId": _rid, "state": "unknown",
+                                     "error": "运行记录不存在（服务重启过？）"}
+                    continue
+                _res = dict(_run.result or {})
+                _artifacts: list[Any] = []
+                try:
+                    _listing = self.handlers.artifacts(
+                        str(_res.get("deliveryDir") or ""))
+                    _artifacts = [f.get("name") for f in _listing.get("files") or ()]
+                except Exception:                                 # noqa: BLE001
+                    _artifacts = []
+                _sides[_side] = {
+                    "runId": _rid, "state": _run.state, "stage": _run.stage,
+                    "error": _run.error,
+                    "result": {k: _res.get(k) for k in (
+                        "ok", "coverage", "totalSeconds", "wallSeconds",
+                        "rendered", "plannedShots", "cacheHits") if k in _res},
+                    "artifacts": _artifacts,
+                }
+            return 200, {"kind": "compare.group", **_group, "sides": _sides}
+
+        if (method == "POST" and len(parts) == 4 and parts[:2] == ["v1", "compare"]
+                and parts[3] == "promote"):
+            _group = self.compares.get(str(parts[2]))
+            if _group is None:
+                return 404, {"error": f"未知对比组 {parts[2]!r}"}
+            _side = str(body.get("side") or "").lower()
+            if _side not in ("a", "b"):
+                return 400, {"error": "side 必须是 a 或 b"}
+            _group["chosen"] = _side
+            try:
+                (Path(_group["baseDir"]) / "chosen.json").write_text(
+                    json.dumps({"kind": "compare.chosen", "groupId": _group["groupId"],
+                                "chosen": _side,
+                                "runId": (_group.get("runs") or {}).get(_side)},
+                               ensure_ascii=False, indent=2), encoding="utf-8")
+            except OSError:
+                pass
+            return 200, {"ok": True, "chosen": _side,
+                         "runId": (_group.get("runs") or {}).get(_side)}
+
+        if (method == "POST" and len(parts) == 4 and parts[:2] == ["v1", "compare"]
+                and parts[3] == "cancel"):
+            from little_crew.runtime.progress import request_cancel
+
+            _group = self.compares.get(str(parts[2]))
+            if _group is None:
+                return 404, {"error": f"未知对比组 {parts[2]!r}"}
+            _side = str(body.get("side") or "").lower()
+            if _side not in ("a", "b"):
+                return 400, {"error": "side 必须是 a 或 b"}
+            _rid = (_group.get("runs") or {}).get(_side) or ""
+            _run = self.runs.get(_rid)
+            if _run is None:
+                return 404, {"error": f"未知 runId {_rid!r}"}
+            _wd = self.runs.workdir(_rid)
+            if _wd is None:
+                return 409, {"error": "该运行已结束，不能取消"}
+            request_cancel(_wd, "A/B 对比：取消该版")
+            return 200, {"ok": True, "cancelled": True, "runId": _rid}
+
+        if (method == "GET" and len(parts) == 4 and parts[:2] == ["v1", "runs"]
+                and parts[3] == "graph"):
+            from little_crew.runtime.pipeline_graph import build_graph
+            from little_crew.runtime.progress import (pause_effective,
+                                                      pause_requested)
+
+            r = self.runs.get(parts[2])
+            if r is None:
+                return 404, {"error": f"未知 runId {parts[2]!r}"}
+            wd = self.runs.workdir(r.run_id)
+            graph = build_graph(roster=None, workdir=wd,
+                                episode_id=str((r.result or {}).get("episodeId") or ""))
+            # 镜头清单（2026-11-24）：前端打回要能选"只重算哪几镜"。
+            # 来源是交付清单 `episode.master.json` 的 `shots`；运行中还没写就返回空。
+            _shots: list[dict[str, str]] = []
+            try:
+                if wd is not None:
+                    _man = wd / "delivery" / "episode.master.json"
+                    if _man.is_file():
+                        _mj = json.loads(_man.read_text(encoding="utf-8")) or {}
+                        for _s in (_mj.get("shots") or ()):
+                            if not isinstance(_s, dict):
+                                continue
+                            _sid = str(_s.get("shotId") or _s.get("shot_id")
+                                       or _s.get("id") or "")
+                            if _sid:
+                                _shots.append({"id": _sid,
+                                               "title": str(_s.get("title") or _sid)})
+            except (OSError, json.JSONDecodeError, TypeError):
+                _shots = []
+            return 200, {"graph": graph, "view": "position",
+                         "paused": bool(wd and pause_effective(wd)),
+                         "pauseRequested": bool(wd and pause_requested(wd)),
+                         "shots": _shots,
+                         "state": r.state, "stage": r.stage}
+
+        if (method == "POST" and len(parts) == 4 and parts[:2] == ["v1", "runs"]
+                and parts[3] in ("pause", "resume")):
+            from little_crew.runtime.progress import (pause_requested,
+                                                      request_pause,
+                                                      request_resume)
+
+            r = self.runs.get(parts[2])
+            if r is None:
+                return 404, {"error": f"未知 runId {parts[2]!r}"}
+            if r.state not in (RunState.PENDING, RunState.RUNNING):
+                return 409, {"error": "该任务已结束，不能暂停/继续"}
+            wd = self.runs.workdir(r.run_id)
+            if wd is None:
+                return 409, {"error": "找不到该任务的工作目录"}
+            if parts[3] == "pause":
+                request_pause(wd, "来自 API 的人工暂停")
+                r.emit("人工暂停请求", note="将在下一个阶段边界停住")
+            else:
+                request_resume(wd)
+                r.emit("人工继续", note="若在等待中则立即继续")
+            from little_crew.runtime.progress import pause_effective as _pe
+
+            return 200, {"ok": True,
+                         "pauseRequested": pause_requested(wd),
+                         "paused": bool(_pe(wd))}
+
+        # 人工打回（2026-11-24）：暂停之后，指定某个产物/职位"重做"。
+        # 做法：写 REWORK 标记 -> 暂停中的运行在阶段边界停下 -> 用**落盘的原始请求**
+        # + 新随机数在同一工作目录重开一个运行。不做原地回退（会绕开门禁/检查点语义）。
+        if (method == "POST" and len(parts) == 4 and parts[:2] == ["v1", "runs"]
+                and parts[3] == "rework"):
+            from little_crew.runtime.canvas_plan import stage_for_artifacts
+            from little_crew.runtime.progress import (clear_rework, pause_requested,
+                                                      write_rework)
+
+            r = self.runs.get(parts[2])
+            if r is None:
+                return 404, {"error": f"未知 runId {parts[2]!r}"}
+            if r.state not in (RunState.PENDING, RunState.RUNNING):
+                return 409, {"error": "该任务已结束，不能打回"}
+            wd = self.runs.workdir(r.run_id)
+            if wd is None:
+                return 409, {"error": "找不到该任务的工作目录"}
+            if not pause_requested(wd):
+                return 409, {"error": "请先暂停任务，再在运行图上打回（暂停发生在上一个阶段边界）"}
+            artifacts = [str(a) for a in (body.get("artifacts") or ()) if str(a)]
+            roles = [str(x) for x in (body.get("roles") or ()) if str(x)]
+            shots = [str(x) for x in (body.get("shots") or ()) if str(x)]
+            if not artifacts and not roles and not shots:
+                return 400, {"error": "要打回哪个产物/职位/镜头？请给 artifacts、roles 或 shots"}
+            # ⚠️ 按 runId 找原始请求：工作目录会被复用，只存一份会被后来者覆盖。
+            request_file = wd / "runs" / f"{r.run_id}.request.json"
+            if not request_file.is_file():
+                request_file = wd / "run.request.json"       # 兼容老路径
+            if not request_file.is_file():
+                return 409, {"error": "该任务没有保存原始请求，无法自动重开；请重新提交一集"}
+            try:
+                original = json.loads(request_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return 409, {"error": "原始请求损坏，无法重开；请重新提交一集"}
+            if not isinstance(original, dict):
+                return 409, {"error": "原始请求格式不对，无法重开"}
+            # 能只重跑受影响段吗？看上一轮有没有留下该阶段之前的检查点。
+            from little_crew.runtime.stage_resume import (
+                checkpoint_options as _cp_opts,
+                checkpoint_stage as _ck_stage,
+                inputs_for as _ck_inputs2,
+                payload as _ck_payload2,
+            )
+
+            _canvas_stage = stage_for_artifacts(artifacts, roles)
+            _cp_stage = _ck_stage(_canvas_stage)
+            _ckinfo = _ck_payload2(
+                wd, _cp_stage,
+                inputs=_ck_inputs2(episode_id=str(original.get("episodeId") or "API"),
+                                   script=str(original.get("script") or ""),
+                                   options=_cp_opts(original)))
+            _resumed = bool(_ckinfo.get("resume"))
+            rework = {
+                "kind": "episode.rework",
+                "artifacts": artifacts,
+                "roles": roles,
+                "shots": shots,
+                "note": str(body.get("note") or "")[:500],
+                "stage": _canvas_stage,
+                "checkpointStage": _cp_stage,
+                "resumed": _resumed,
+                "reuse": list(_ckinfo.get("reuse") or ()),
+                "recompute": list(_ckinfo.get("recompute") or ()),
+                "nonce": int(time.time() * 1000) % 1_000_000,
+                "requestedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            }
+            write_rework(wd, rework)
+            # 等暂停中的运行在边界停下（正常 <1s；慢阶段给 60s 上限）
+            _wait_s = float(os.environ.get("LITTLE_CREW_REWORK_WAIT") or 60.0)
+            deadline = time.time() + _wait_s
+            while time.time() < deadline:
+                cur = self.runs.get(r.run_id)
+                if cur is not None and cur.state in RunState.TERMINAL:
+                    break
+                time.sleep(0.2)
+            cur = self.runs.get(r.run_id)
+            if cur is not None and cur.state not in RunState.TERMINAL:
+                # 等不到边界就把标记撤掉 —— 否则会留下"标记在、运行已结束"的死状态，
+                # 用户再点打回只会得到"任务已结束，不能打回"。
+                clear_rework(wd)
+                return 409, {"error": f"任务未能在 {_wait_s:.0f} 秒内停在阶段边界，"
+                                     "已撤销本次打回标记；请等阶段边界后再试"}
+            rebody = {**original, "rework": rework, "allowReuse": True}
+            if _resumed:
+                rebody["from"] = _cp_stage
+            # 版本留痕（2026-11-24）：打回会在同一目录覆盖 delivery/。用**硬链接**
+            # 把上一版拷到 revisions/<时间>/（同盘零拷贝）；硬链接不可用就只记
+            # 文件清单 —— 绝不为了"留证"把几百 MB 视频真拷一遍。
+            revision = ""
+            try:
+                delivery = wd / "delivery"
+                if delivery.is_dir() and any(delivery.iterdir()):
+                    rev = wd / "revisions" / time.strftime("%Y%m%d-%H%M%S")
+                    rev.mkdir(parents=True, exist_ok=True)
+                    import shutil as _shutil
+
+                    try:
+                        _shutil.copytree(delivery, rev / "delivery",
+                                         copy_function=os.link)
+                    except Exception:                       # noqa: BLE001
+                        files = sorted(str(p.relative_to(delivery))
+                                       for p in delivery.rglob("*") if p.is_file())
+                        (rev / "filelist.json").write_text(
+                            json.dumps({"files": files}, ensure_ascii=False,
+                                       indent=2), encoding="utf-8")
+                    (rev / "meta.json").write_text(json.dumps(
+                        {"kind": "revision", "runId": r.run_id, "rework": rework},
+                        ensure_ascii=False, indent=2), encoding="utf-8")
+                    revision = str(rev)
+            except Exception:                               # noqa: BLE001
+                pass
+            try:
+                new_run = self.runs.create(
+                    "episode", workdir=wd,
+                    episode_id=str(rebody.get("episodeId") or "API"),
+                    allow_reuse=True)
+            except WorkdirBusy as exc:
+                return 409, {"error": str(exc)}
+            except ValueError as exc:
+                return 400, {"error": str(exc)}
+            self.runs.start(new_run, lambda rr: self.handlers.episode(rebody, rr))
+            try:
+                new_run.emit("人工打回",
+                             note=rework["note"] or "无备注",
+                             target="、".join(shots or roles or artifacts),
+                             scope=("只重跑受影响段" if _resumed else "完整重跑"))
+            except Exception:                               # noqa: BLE001
+                pass
+            return 200, {"ok": True, "runId": new_run.run_id,
+                         "previousRunId": r.run_id,
+                         "from": _canvas_stage, "checkpointStage": _cp_stage,
+                         "resumed": _resumed,
+                         "reusedStages": list(_ckinfo.get("reuse") or ()),
+                         "recomputeStages": list(_ckinfo.get("recompute") or ()),
+                         "artifacts": artifacts, "roles": roles, "shots": shots,
+                         "revision": revision,
+                         "note": rework["note"]}
 
         if method == "GET" and parts == ["v1", "capabilities"]:
             return 200, self.handlers.capabilities()
@@ -977,7 +1679,25 @@ class ApiServer:
             r = self.runs.get(parts[2])
             if r is None:
                 return 404, {"error": f"未知 runId {parts[2]!r}"}
-            return 200, r.as_dict()
+            payload = dict(r.as_dict())
+            # 暂停状态（2026-11-24）：`pauseRequested` 是"请求了"，`paused` 是
+            # "runner 真停在边界上等" —— 两者分开，UI 才不会在渲染中途谎报已暂停。
+            try:
+                from little_crew.runtime.progress import (pause_effective,
+                                                          pause_requested)
+
+                wd = self.runs.workdir(r.run_id)
+                payload["pauseRequested"] = bool(wd and pause_requested(wd))
+                payload["paused"] = bool(wd and pause_effective(wd))
+            except Exception:                                 # noqa: BLE001
+                payload["pauseRequested"] = False
+                payload["paused"] = False
+            return 200, payload
+
+        # 静态前端（可选）：**只兜底非 `/v1` 的 GET**。
+        # `/v1/nope` 必须继续是 404 JSON，不能被 SPA 回退吞成 index.html。
+        if method == "GET" and self.web_root is not None and not (parts and parts[0] == "v1"):
+            return self._static(parts)
 
         return 404, {"error": f"未知路径 {method} {path}"}
 
@@ -1013,12 +1733,14 @@ class _Handler(BaseHTTPRequestHandler):
             data = bytes(payload)
             self.send_response(status)
             path = urlparse(self.path).path
-            media_type = "application/octet-stream"
-            if path.startswith("/v1/workflow-media/"):
-                from little_crew.runtime.node_workflow_media import MEDIA_TYPES
-
-                media_type = MEDIA_TYPES.get(Path(path).suffix, media_type)
-            self.send_header("Content-Type", media_type)
+            self.send_header("Content-Type", content_type_for(path))
+            if self.api.web_root is not None and not path.startswith("/v1/"):
+                # `index.html` 每次都要回源（它引用带哈希的 js）；
+                # `assets/` 下的文件名带内容哈希，可以长缓存。
+                self.send_header(
+                    "Cache-Control",
+                    "public, max-age=31536000, immutable"
+                    if path.startswith("/assets/") else "no-store")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)

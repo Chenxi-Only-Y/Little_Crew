@@ -222,6 +222,7 @@ def build_graph(*, roster: Sequence[Any] | None = None,
 
     return {
         "kind": "pipeline.graph",
+        "view": "position",
         "episodeId": str(episode_id or ""),
         "crew": {
             "preset": crew.get("preset"),

@@ -196,6 +196,16 @@ def _server() -> None:
             check("E6 ★★ 路径穿越被拒（403/404，不是把文件读出去）",
                   code2 in (403, 404), str(code2))
             # POST 不配 blender -> 明确拒绝，不静默
+            #
+            # ⚠️ 2026-11-23：这里原来直接依赖"本机没配 Blender"。
+            # 而 `config.blender_executable("")` 会**回落到 config/.env** ——
+            # 谁在本机配了 Blender（例如 D:\Blender\blender.exe），这条断言就必红。
+            # 断言的是"没配时的行为"，所以条件必须**由本测试制造**，不能由机器状态决定。
+            import little_crew.config as _cfg
+
+            _old = (_cfg.blender_executable, _cfg.blender_endpoint)
+            _cfg.blender_executable = lambda override="": ""
+            _cfg.blender_endpoint = lambda: ""
             body = json.dumps({"azimuth_deg": 5}).encode("utf-8")
             req = urllib.request.Request(base + "api/shot/SH-T-001", data=body,
                                          headers={"Content-Type": "application/json"},
@@ -209,6 +219,8 @@ def _server() -> None:
                     j3 = json.loads(e.read().decode("utf-8"))
                 except Exception:                              # noqa: BLE001
                     j3 = {}
+            finally:
+                _cfg.blender_executable, _cfg.blender_endpoint = _old
             check("E7 ★ 没配 Blender -> 400 且带原因（不假装成功）",
                   code3 == 400 and bool(j3.get("reason")),
                   f"{code3} {str(j3.get('reason'))[:50]}")

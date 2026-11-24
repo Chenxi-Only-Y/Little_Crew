@@ -67,7 +67,7 @@ def main() -> int:
     check("B1 ★★★ 选灯光师 -> 自动补齐场景设计师",
           "scene_designer" in r_g["autoAdded"]
           and "scene_designer" in r_g["active"], str(r_g["autoAdded"]))
-    r_lp = CP.resolve(profile="custom", add=["line_producer"])
+    r_lp = CP.resolve(profile="custom", add=["producer"])
     check("B2 ★★★ 选制片主任 -> 自动补齐分镜师（已有）",
           "storyboard_artist" in r_lp["active"], "")
     r_pv = CP.resolve(profile="custom", add=["previs"])
@@ -80,7 +80,7 @@ def main() -> int:
 
     print(); print("C. 三预设 + 自定义")
     f = CP.resolve(profile="full")
-    check("C1 ★★★ full = 全部 19 位且 level=full",
+    check("C1 ★★★ full = 全部 17 位且 level=full",
           set(f["active"]) == all_ids and f["level"] == "full"
           and not f["unverified"], f"{len(f['active'])}/{f['level']}")
     s = CP.resolve(profile="standard")
@@ -91,9 +91,9 @@ def main() -> int:
           m["level"] == "draft"
           and {"review_board", "continuity_supervisor",
                "compliance_officer"} <= set(m["unverified"]), str(m["unverified"]))
-    c1 = CP.resolve(profile="custom", add=["director"])
+    c1 = CP.resolve(profile="custom", add=["producer"])
     check("C4 ★★ custom = 核心 + 指定职位 + 闭包",
-          "director" in c1["active"] and set(CP.MANDATORY) <= set(c1["active"]),
+          "producer" in c1["active"] and set(CP.MANDATORY) <= set(c1["active"]),
           str(c1["active"]))
 
     print(); print("D. 跳过 ≠ 通过（验证口径）")
@@ -120,9 +120,9 @@ def main() -> int:
           and CP.feature_allowed(f, "continuity_supervisor") is True, "")
 
     print(); print("F. 回归：服务端字符串输入 / 移除依赖生产者")
-    s1 = CP.resolve(profile="custom", add="gaffer,director")
+    s1 = CP.resolve(profile="custom", add="gaffer,audio_engineer")
     check("F1 ★★★ 字符串形式 crewAdd 正确解析（服务端 body 可能是字符串）",
-          {"gaffer", "director"} <= set(s1["active"]) and s1["ok"],
+          {"gaffer", "audio_engineer"} <= set(s1["active"]) and s1["ok"],
           str(s1["active"]))
     s2 = CP.resolve(profile="standard", remove=["scene_designer"])
     check("F2 ★★★ 移除了依赖的生产者 -> 拒绝（不许静默断契约）",

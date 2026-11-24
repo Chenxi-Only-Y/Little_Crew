@@ -97,8 +97,8 @@ def bind_llm_crew(
 
     # ---- 可选：创作类职位（生成方同族）----
     if director:
-        stubs["director"] = role_implementation("director", "llm")(client=writer)
-        out["bound"].append("director")
+        stubs["producer"] = role_implementation("producer", "llm")(client=writer)
+        out["bound"].append("producer")
     if previs:
         stubs["previs"] = role_implementation("previs", "llm")(client=writer)
         out["bound"].append("previs")
@@ -109,8 +109,8 @@ def bind_llm_crew(
         stubs["scene_designer"] = role_implementation("scene_designer", "llm")(client=writer)
         out["bound"].append("scene_designer")
     if schedule:
-        stubs["line_producer"] = role_implementation("line_producer", "llm")(client=writer)
-        out["bound"].append("line_producer")
+        stubs["producer"] = role_implementation("producer", "llm")(client=writer)
+        out["bound"].append("producer")
     if gaffer:
         stubs["gaffer"] = role_implementation("gaffer", "llm")(client=writer)
         out["bound"].append("gaffer")

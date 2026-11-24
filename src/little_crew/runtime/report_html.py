@@ -270,6 +270,13 @@ def build_report(workdir: Path, *, title: str = "") -> Path:
     continuity = _read_json(delivery / "continuity_audit.json")
     visual = _read_json(delivery / "vision_review.json")
     rework = _read_json(delivery / "vision_rework.json")
+    # 人工干预与续跑（2026-11-24）：暂停/打回/按阶段续跑的证据。
+    # 缺席也要能区分"没人干预"和"干预过但没记录" —— 所以缺文件时写明"本次无人为介入"。
+    human = _read_json(delivery / "human_control.json")
+    # 参数证据（P0，2026-11-24）：项目参数 + 各职业 crewLlm 设置。
+    params_used = _read_json(delivery / "params.json")
+    # 尾帧导出（P2，2026-11-24）：镜头衔接/剪辑取用
+    tails = _read_json(delivery / "tails.json")
 
     outdir = workdir / "report"
     outdir.mkdir(parents=True, exist_ok=True)
@@ -359,6 +366,86 @@ def build_report(workdir: Path, *, title: str = "") -> Path:
                      "报告只展示能读到的部分。")
     for n in notes:
         A(f"<div class='note'>{n}</div>")
+
+    A("<h2>尾帧导出</h2>")
+    if tails:
+        _frames = [f for f in (tails.get("frames") or ()) if isinstance(f, Mapping)]
+        A("<div class='cols'>")
+        A(kpi(len(_frames), "尾帧"))
+        A(kpi(len(tails.get("skipped") or ()), "跳过"))
+        A(kpi("开" if tails.get("enabled", True) else "关", "开关"))
+        A("</div>")
+        if _frames:
+            A("<div class='grid'>")
+            for _f in _frames:
+                _name = str(_f.get("file") or "")
+                _target = delivery / _name
+                if not _target.is_file():
+                    continue
+                A(f"<figure><img src='{_esc(_rel(_target, outdir))}' "
+                  f"style='max-width:220px' alt='{_esc(str(_f.get('shotId') or ''))}'>"
+                  f"<figcaption>{_esc(str(_f.get('shotId') or ''))}"
+                  f" · {_esc(str(_f.get('source') or ''))}</figcaption></figure>")
+            A("</div>")
+        if tails.get("skipped"):
+            A("<details><summary>未导出的镜头</summary><ul>")
+            for _s in tails.get("skipped") or ():
+                if isinstance(_s, Mapping):
+                    A(f"<li>{_esc(str(_s.get('shotId') or '') or '整集')}："
+                      f"{_esc(str(_s.get('reason') or ''))}</li>")
+            A("</ul></details>")
+    else:
+        A("<div class='note'>本次没有尾帧记录（旧运行或未开启）。</div>")
+
+    A("<h2>参数</h2>")
+    if params_used:
+        _proj = params_used.get("project") or {}
+        _crew = params_used.get("crewLlm") or {}
+        if _proj:
+            _items = "、".join(f"{k}={v}" for k, v in _proj.items()
+                              if v not in (None, "", 0, False))
+            A(f"<div class='box'>项目参数：{_esc(_items or '全部默认')}</div>")
+        _rows = [f"{role}: " + "、".join(f"{k}={v}" for k, v in values.items())
+                 for role, values in _crew.items() if isinstance(values, dict) and values]
+        if _rows:
+            A("<details><summary>职业模型设置</summary><ul>")
+            for row in _rows:
+                A(f"<li>{_esc(row)}</li>")
+            A("</ul></details>")
+        if not _proj and not _rows:
+            A("<div class='note'>本次没有显式参数（全部走默认）。</div>")
+    else:
+        A("<div class='note'>本次没有参数记录（旧运行或未传参数）。</div>")
+
+    A("<h2>人工干预与续跑</h2>")
+    if human:
+        _rw = (human.get("rework") or {}) if isinstance(human.get("rework"), Mapping) else {}
+        _applied = (_rw.get("applied") or {}) if isinstance(_rw.get("applied"), Mapping) else {}
+        _rs = (human.get("resume") or {}) if isinstance(human.get("resume"), Mapping) else {}
+        _cache = (human.get("cache") or {}) if isinstance(human.get("cache"), Mapping) else {}
+        A("<div class='cols'>")
+        A(kpi("打回" if _rw else "未打回", "人工介入"))
+        A(kpi(str(_rw.get("mode") or _applied.get("checkpointStage") or "—"), "重跑范围"))
+        A(kpi(_esc(_cache.get("hits", 0)), "缓存命中"))
+        A(kpi(_esc(_cache.get("secondsSaved", 0)), "省下秒数"))
+        A("</div>")
+        _target = (_applied.get("artifacts") or []) + (_applied.get("roles") or [])
+        if _applied.get("shots"):
+            _target = _target + [f"镜头 {n}" for n in (_applied.get("shots") or ())]
+        if _target:
+            A(f"<p>打回对象：{_esc('、'.join(map(str, _target)))}</p>")
+        if _applied.get("note"):
+            A(f"<p>打回备注：{_esc(_applied['note'])}</p>")
+        _reuse = _rs.get("reusedStages") or _applied.get("reuse") or []
+        _recompute = _rs.get("recomputeStages") or _applied.get("recompute") or []
+        if _reuse or _recompute:
+            A(f"<p>复用阶段：{_esc('、'.join(map(str, _reuse)) or '无')}"
+              f" · 重算阶段：{_esc('、'.join(map(str, _recompute)) or '无')}</p>")
+        if not (_rw or _rs):
+            A("<div class='note'>本次有交付记录，但没有打回/续跑记录。</div>")
+    else:
+        A("<div class='note'>本次无人为介入（未暂停、打回或按阶段续跑）；"
+          "或该次运行较旧、没有写 human_control.json。</div>")
 
     A("<h2>视觉质检与返工</h2>")
     if visual:
@@ -703,7 +790,7 @@ def build_report(workdir: Path, *, title: str = "") -> Path:
 
     # ---- 其它阶段 ----
     A("<h2>其它职位</h2><table>")
-    for label, key in (("导演助理", "director"), ("灯光", "gaffer"),
+    for label, key in (("制片主任", "producer"), ("灯光", "gaffer"),
                        ("美术", "art"), ("排期", "schedule")):
         v = rep.get(key)
         state = "有产出" if v else "无"

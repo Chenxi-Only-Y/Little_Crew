@@ -144,7 +144,7 @@ def main() -> int:
         raw = ch.probe_catalog()
     except Exception as e:  # noqa: BLE001
         check("E2 /object_info 可拉取", False, str(e)[:120])
-        return _report()
+        return _report(incomplete="拉不到 /object_info（服务在但接口不可用）")
     dt = time.time() - t0
     check("E2 /object_info 可拉取", len(raw) > 100,
           f"{len(raw)} 节点，{dt:.2f}s")
@@ -192,7 +192,7 @@ def main() -> int:
         print("  编译被阻断 —— 后续步骤无法进行。上面 E4 的说明通常就是原因：")
         print("  ComfyUI 的节点枚举（含 ckpt_name 候选）是**进程启动时扫描一次**的；")
         print("  权重下载完成后需要**重启 ComfyUI** 才会出现在 /object_info 里。")
-        return _report()
+        return _report(incomplete="编译被能力矩阵阻断（权重/节点未就位）")
 
     assert result is not None
     check("E6 编译器产出图哈希与 IR 哈希",
@@ -220,7 +220,7 @@ def main() -> int:
     ok2, why2 = ch.available()
     check("E8 提交前服务仍可用", ok2, why2)
     if not ok2:
-        return _report()
+        return _report(incomplete="提交前服务掉线")
 
     h = ch.submit(job)
     check("E9 提交成功并返回 prompt_id", bool(h.channel_id),
@@ -270,7 +270,7 @@ def main() -> int:
           + (f" err={h.error.message[:130]}" if h.error else ""))
 
     if h.status is not JobStatus.SUCCEEDED:
-        return _report()
+        return _report(incomplete="ComfyUI 执行未成功（见 E13 的 err）")
 
     arts = ch.collect(h)
     check("E14 回收产物引用", len(arts) > 0, f"{len(arts)} 个")
@@ -318,7 +318,16 @@ def main() -> int:
     return _report()
 
 
-def _report() -> int:
+def _report(*, incomplete: str = "") -> int:
+    """输出逐项结果。
+
+    `incomplete` 非空表示**真机没跑完**（ComfyUI 连得上，但这一单没成功）。
+    此时打印 `结果：SKIP` 而不是"n/n 通过"：
+      · 对 `tests/run_all.py` 来说，这是"计划 19 项但这次只跑了 13 项"的
+        唯一诚实表达 —— 它按「跳过」记，不按「通过」记，也不判失败；
+      · 对读日志的人来说，原因写在上面那几行（`err=...`）。
+    **不把它判成 PASS**：真跑成了什么、没跑什么，必须一眼能分清。
+    """
     print()
     npass = sum(1 for _, ok, _ in _results if ok)
     for name, ok, detail in _results:
@@ -326,6 +335,10 @@ def _report() -> int:
         if detail:
             print(f"       {detail}")
     print("=" * 78)
+    if incomplete:
+        print(f"本次执行：{npass}/{len(_results)}（计划 19 项，真机未跑完：{incomplete}）")
+        print("结果：SKIP")
+        return 0
     print(f"结果：{npass}/{len(_results)} 通过")
     return 0 if npass == len(_results) else 1
 

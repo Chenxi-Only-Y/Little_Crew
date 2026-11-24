@@ -8,16 +8,18 @@ import { openWorkspaceLocation, replaceWorkspaceLocation, useWorkspaceLocation }
 import { WorkspaceShell } from "./WorkspaceShell";
 import { ProductionCanvas } from "../../features/canvas/ProductionCanvas";
 import type { Board, BoardEdge, BoardItem, Position } from "../../shared/workspace";
-import { currentRoleTitle, episodeCanvasRoles, roleItem, roles, type CrewRole, type TextModel } from "../../features/crew/roles";
+import { episodeCanvasRoles, roleItem, roles, type CrewRole, type TextModel } from "../../features/crew/roles";
 import { demoBoards } from "./demo";
-import { displayRun, useDelivery } from "../../features/delivery/live";
+import { displayRun, useDelivery, useRunGraph } from "../../features/delivery/live";
 import { NodeDetails } from "../../features/inspector/Inspector";
 import { dependencyLabel, itemOutputs, roleDependencies } from "../../features/crew/dependencies";
 import { runLabels, useRun, useRuns } from "../../features/runs/useRuns";
-import { artifactUrl, generateCanvasImage, readJson, runNodeWorkflow, submitEpisode, type ImageServiceChoice, type NewEpisode, type NodeWorkflowRequest } from "../../shared/api/client";
+import { runGraphBoard, reworkTargetFor } from "../../features/runs/runGraphBoard";
+import { buildPlan, artifactUrl, generateCanvasImage, getParamsSchema, pauseRun, readJson, resumeRun, reworkRun, runNodeWorkflow, submitEpisode,
+  type ImageServiceChoice, type NewEpisode, type NodeWorkflowRequest, type ParamField, type ParamValues, type Plan, type PlanRequest, type ReworkRequest } from "../../shared/api/client";
 import { Button, Modal } from "../../shared/ui/primitives";
 import {
-  artifactCard, canvasLayoutKey, connectionError, planInsertion, productKind, readCanvasLayout, resolveImageSettings, productVersions, roleArtifactTypes, selectedProductVersion,
+  artifactCard, canvasLayoutKey, connectionError, planInsertion, productKind, resolveImageSettings, productVersions, roleArtifactTypes, selectedProductVersion,
   useCanvasDraft, type CardConfig, type PrevisSession, type ProductVersion,
 } from "../../features/canvas/graphDraft";
 import { ProductComposer, type EditorProps } from "../../features/inspector/ProductEditor";
@@ -32,6 +34,10 @@ import { deleteSavedEpisode, deleteSavedProject, hideDemoEpisodes, nextEpisodeCo
 import { templateGraph, workflowTemplates, type WorkflowTemplate } from "./workflowTemplates";
 import { ArtifactUploadDialog } from "../../features/canvas/ArtifactUploadDialog";
 import { artifactUploadLabel, fileFamily, useArtifactFileUrls } from "../../features/canvas/artifactFiles";
+import { planToggleState, togglePlanOption } from "../../features/canvas/planBoard";
+import { PlanPreview } from "../../features/canvas/PlanPreview";
+import { CompareDialog } from "../../features/compare/CompareDialog";
+import { ComparePage } from "../../features/compare/ComparePage";
 import { assetCompanionType, groupDefinition, groupSlot, groupWorkflow, isEditableWorkflowDocument, isEmptyAssetSetting,
   isInternalWorkflowArtifact, presentWorkflow, reviewedShotList } from "../../features/canvas/workflowPresentation";
 
@@ -39,7 +45,7 @@ type Placement = { roleId: string; position: Position };
 
 function readPlacements(boardId: string): Placement[] {
   try {
-    const value = JSON.parse(localStorage.getItem(`lc-crew:${boardId}`) || "[]");
+    const value = JSON.parse(localStorage.getItem(`lc-crew:v2:${boardId}`) || "[]");
     return Array.isArray(value) ? value : [];
   }
   catch { return []; }
@@ -57,6 +63,12 @@ function projectBoard(project: SeriesProject, episode: ProjectEpisode): Board {
 }
 
 const demoEpisodes = demoBoards.map((sample, index) => ({ id: sample.id, code: sample.code, title: "第 " + (index + 1) + " 集" }));
+
+// Fallback labels for the run switches (the backend plan can also ship its own
+// `toggles` title map).
+const planOptionTitles: Record<string, string> = {
+  cover: "封面", visionReview: "视觉抽检", voice: "配音", lipsync: "口型", charSheets: "角色设定板", sceneConcepts: "逐场概念图",
+};
 
 export function Workspace() {
   const href = useWorkspaceLocation();
@@ -83,9 +95,25 @@ export function Workspace() {
     roles: CrewRole[]; textModels?: TextModel[]; imageServices?: ImageServiceChoice[];
   }>("/v1/crew"), retry: false });
   const catalogRoles = useMemo(() => episodeCanvasRoles(catalog.data?.roles), [catalog.data?.roles]);
-  const visibleRoles = useMemo(() => catalogRoles.filter(role => !role.executionChannel), [catalogRoles]);
+  const visibleRoles = catalogRoles;
+  // 项目参数（P0，2026-11-24）：schema 来自 /v1/params/schema，前端按它生成表单，
+  // 后端按同一份 schema 校验并翻译成单集请求字段。
+  const paramsSchema = useQuery({ queryKey: ["param-schema"], queryFn: getParamsSchema, retry: false });
+  const [projectParams, setProjectParams] = useState<ParamValues>({});
+  useEffect(() => {
+    const fields = paramsSchema.data?.groups?.project?.fields;
+    if (!fields) return;
+    setProjectParams(previous => {
+      const next: ParamValues = { ...previous };
+      for (const [key, field] of Object.entries(fields)) {
+        if (!(key in next)) next[key] = field.default;
+      }
+      return next;
+    });
+  }, [paramsSchema.data]);
 
   const [runId, setRunId] = useState<string | undefined>(() => new URLSearchParams(location.search).get("run") || undefined);
+  const [compareId, setCompareId] = useState<string | undefined>(() => new URLSearchParams(location.search).get("compare") || undefined);
   const [base, setBase] = useState<Board>(() => {
     const project = projects.find(entry => entry.id === projectId);
     const episode = project?.episodes.find(entry => entry.id === new URLSearchParams(location.search).get("episode")) || project?.episodes[0];
@@ -116,6 +144,14 @@ export function Workspace() {
   };
 
   const [showRun, setShowRun] = useState(false);
+  const [planPreview, setPlanPreview] = useState<{ plan: Plan; warnings: string[] }>();
+  const [planToggles, setPlanToggles] = useState<Record<string, boolean>>({});
+  const [reworkTarget, setReworkTarget] = useState<{ title: string; artifacts: string[]; roles: string[]; shotLevel: boolean }>();
+  const [reworkNote, setReworkNote] = useState("");
+  const [reworkShotIds, setReworkShotIds] = useState<string[]>([]);
+  const [reworkHint, setReworkHint] = useState("");
+  const [reworkNotice, setReworkNotice] = useState<{ runId: string; text: string }>();
+  const [compareOpen, setCompareOpen] = useState(false);
   const [episodeId, setEpisodeId] = useState("");
   const [script, setScript] = useState(() => projects.find(project => project.id === projectId)?.episodes.find(episode => episode.id === base.id)?.script || "");
   const [formError, setFormError] = useState("");
@@ -123,15 +159,47 @@ export function Workspace() {
   const delivery = useDelivery(runId, ["succeeded", "failed"].includes(run.data?.state || ""));
   const online = history.isSuccess;
   const pending = run.data?.state === "pending" || run.data?.state === "running";
+  const liveGraph = useRunGraph(runId, pending);
+  const liveBoard = useMemo<Board | undefined>(() => {
+    const graph = liveGraph.data?.graph;
+    if (!runId || !graph?.nodes || !Array.isArray(graph.nodes)) return undefined;
+    return runGraphBoard(graph, { id: runId, title: run.data ? displayRun(run.data) : "任务工作台",
+      code: run.data?.result?.episodeId || graph.episodeId || "" });
+  }, [liveGraph.data, run.data, runId]);
+  const [pausedOverride, setPausedOverride] = useState<boolean>();
+  const [pauseRequestedOverride, setPauseRequestedOverride] = useState<boolean>();
+  const paused = pausedOverride ?? liveGraph.data?.paused ?? run.data?.paused ?? false;
+  // 暂停的"请求了"和"已经停住了"是两件事：渲染阶段可能还要跑几分钟。
+  const pauseRequested = pauseRequestedOverride ?? liveGraph.data?.pauseRequested ?? run.data?.pauseRequested ?? false;
+  useEffect(() => { setPausedOverride(undefined); setPauseRequestedOverride(undefined); }, [runId]);
+  const pauseMutation = useMutation({
+    mutationFn: () => pauseRun(runId!),
+    onSuccess: result => {
+      setPausedOverride(result.paused);
+      setPauseRequestedOverride(result.pauseRequested ?? true);
+      setReworkHint("");
+      void client.invalidateQueries({ queryKey: ["run", runId] });
+      void client.invalidateQueries({ queryKey: ["run-graph", runId] });
+    },
+  });
+  const resumeMutation = useMutation({
+    mutationFn: () => resumeRun(runId!),
+    onSuccess: result => {
+      setPausedOverride(result.paused);
+      setPauseRequestedOverride(result.pauseRequested ?? false);
+      void client.invalidateQueries({ queryKey: ["run", runId] });
+      void client.invalidateQueries({ queryKey: ["run-graph", runId] });
+    },
+  });
 
   const fetched = useMemo<Board>(() => {
+    if (pending && liveBoard) return liveBoard;
     const items: BoardItem[] = [];
     const edges: Board["edges"] = [];
     if (runId) {
       const graph = delivery.data?.graph;
       graph?.nodes.forEach((node, index) => items.push({
         id: `crew:${node.id}`, kind: "crew", title: node.title, label: node.department,
-        executionChannel: node.type === "channel",
         status: node.status === "done" ? "ready" : "waiting", roleId: node.id,
         position: { x: 40 + (index % 4) * 210, y: 32 + Math.floor(index / 4) * 76 },
         description: node.evidence?.length ? `关联证据 ${node.evidence.length} 项` : undefined,
@@ -167,24 +235,30 @@ export function Workspace() {
         id: "film:delivery", kind: "film", title: "交付成片", label: "MP4", status: "ready",
         position: { x: 830, y }, media: { video: delivery.data.film, image: delivery.data.cover, alt: "交付成片" },
       });
+      // 尾帧导出（P2，2026-11-24）：镜头衔接/剪辑取用；只出图的镜头引用原图。
+      (delivery.data?.tails?.frames ?? []).forEach((frame, index) => {
+        items.push({
+          id: `tail:${frame.shotId}`, kind: "data",
+          title: `尾帧 · ${frame.shotId}`,
+          label: frame.source === "image" ? "尾帧（原图）" : "尾帧导出",
+          status: "ready",
+          position: { x: 830, y: y + 220 + index * 200 },
+          media: { image: artifactUrl(runId!, frame.file), alt: `尾帧 ${frame.shotId}` },
+          description: "镜头最后一帧，供衔接 / 剪辑取用。",
+          groupTitle: "尾帧",
+        });
+      });
     }
     return { id: runId || "loading", title: run.data ? displayRun(run.data) : "任务工作台",
       code: run.data?.result?.episodeId || "", items, edges };
-  }, [delivery.data, run.data, runId]);
+  }, [delivery.data, liveBoard, pending, run.data, runId]);
 
   const source = runId ? fetched : base;
   const { draft, update: updateDraft, remove: removeDraft, storageError } = useCanvasDraft(source.id);
   const fileUrls = useArtifactFileUrls(draft.uploads);
   const episode = !runId ? projects.find(project => project.id === projectId)?.episodes.find(entry => entry.id === source.id) : undefined;
-  const legacyPositions = useMemo(() => episode && !episode.template ? readCanvasLayout(episode.id).positions : undefined, [episode]);
-  const legacyRoles = legacyPositions ? catalogRoles.flatMap(role => {
-    if (role.id !== "storyboard_artist" && role.id !== "review_board") return [];
-    const id = `crew:${role.id}`;
-    const used = legacyPositions[id] || draft.configs[id] || draft.items.some(item => item.ownerId === id)
-      || draft.links.some(edge => edge.from === id || edge.to === id);
-    return used && !placements.some(item => item.roleId === role.id)
-      ? [roleItem(role, { x: role.id === "storyboard_artist" ? 90 : 700, y: 155 })] : [];
-  }) : [];
+  // 旧项目（没有 template、靠 `little-crew:canvas:1:<id>` 恢复角色的那一代）
+  // 已随 2026-11-23 的清理一起删除：不再回填 storyboard_artist / review_board 的旧节点。
   const [previews, setPreviews] = useState<Record<string, string>>({});
   const [generating, setGenerating] = useState<Record<string, boolean>>({});
   const inFlight = useRef(new Set<string>());
@@ -193,7 +267,7 @@ export function Workspace() {
   const rawBoard: Board = {
     ...source, edges: [...source.edges.filter(edge => !draft.removedPresetLinks?.some(link => link.from === edge.from && link.to === edge.to)), ...draft.links]
       .filter(edge => !removedIds.has(edge.from) && !removedIds.has(edge.to)),
-    items: [...source.items, ...legacyRoles, ...draft.items, ...placements.flatMap(placement => {
+    items: [...source.items, ...draft.items, ...placements.flatMap(placement => {
       const role = catalogRoles.find(item => item.id === placement.roleId);
       return role && !source.items.some(item => item.roleId === role.id) ? [roleItem(role, placement.position)] : [];
     })].filter(item => !removedIds.has(item.id)).map(original => {
@@ -202,7 +276,7 @@ export function Workspace() {
       // Keep previously saved overrides from the former combined storyboard node.
       const roleId = original.roleId === firstFrameDesigner && artifactType !== "shot.image" ? storyboardArtist : original.roleId;
       const ports = source.nodeWorkflow ? workflowPorts(roleId, artifactType) : undefined;
-      const item = { ...original, roleId, title: currentRoleTitle(roleId, original.title),
+      const item = { ...original, roleId, title: original.title,
         artifactType, workflowFrame: draft.configs[original.id]?.workflowFrame ?? original.workflowFrame,
         ...(ports ? { requiredInputs: ports.required, optionalInputs: ports.optional, manyInputs: ports.many } : {}),
         groupWith: draft.groupLinks?.[original.id] ?? original.groupWith,
@@ -319,7 +393,7 @@ export function Workspace() {
       : "V" + indexOf(preview?.id) + " 预览 · V" + indexOf(selectedVersion?.id) + " 已选用") : undefined;
     return {
       ...item, title: config?.title?.trim() || item.title, label: role?.department ?? item.label,
-      executionChannel: role?.executionChannel ?? item.executionChannel, versionBadge,
+      versionBadge,
       media: preview?.media || item.media,
       status: generating[cardKey(item.id)] ? "active" : preview ? "ready" : item.status,
     };
@@ -339,6 +413,12 @@ export function Workspace() {
   } : visibleBoard;
   const selectedMember = selected ? replacedBy.get(selected) ?? selected : null;
   const chosen = board.items.find(item => item.id === selectedMember);
+  // 人工打回（2026-11-24）：运行图上的节点 → 该节点负责的产物/职位/镜头范围。
+  const reworkNode = chosen && runId
+    ? reworkTargetFor(chosen, liveGraph.data?.graph?.nodes || [])
+    : undefined;
+  // 本集镜头清单（来自交付清单；运行中可能为空）。只在暂停且目标是镜头级时给多选。
+  const reworkShots = Array.isArray(liveGraph.data?.shots) ? liveGraph.data.shots : [];
   const [openedArtifact, setOpenedArtifact] = useState<{ id: string; revision: number } | null>(null);
   const original = rawBoard.items.find(item => item.id === selectedMember);
   const owner = original?.ownerId ? rawBoard.items.find(item => item.id === original.ownerId) : undefined;
@@ -398,7 +478,7 @@ export function Workspace() {
   } : undefined;
   const currentMembers = group?.members.map(member => member.item) ?? (host ? [host] : []);
   const slotOptions = (host ? groupDefinition(host)?.slots : undefined)?.flatMap(slot => {
-    if (slot.type === "director") return [];
+    if (slot.type === "producer") return [];
     const current = currentMembers.find(item => groupSlot(item) === slot.type);
     if (current && (current.id === host?.id || !isEmptyAssetSetting(current, rawBoard))) return [];
     const candidates = board.items.filter(item => groupSlot(item) === slot.type && !item.groupWith &&
@@ -636,7 +716,25 @@ export function Workspace() {
 
   const chooseRun = (id: string) => {
     setRunId(id); setProjectId(""); setPlacements(readPlacements(id)); setSelected(null); closeProjects();
+    setReworkHint("");
     replaceWorkspaceLocation(`/workspace?run=${encodeURIComponent(id)}`);
+  };
+  // A/B 对比（2026-11-24）：对比页用 `?compare=<groupId>`，与 `?run=` 同一套 URL 习惯。
+  const enterCompare = (groupId: string) => {
+    setCompareOpen(false); setShowRun(false); setPlanPreview(undefined);
+    setCompareId(groupId); setRunId(undefined); setProjectId(""); setSelected(null);
+    replaceWorkspaceLocation(`/workspace?compare=${encodeURIComponent(groupId)}`);
+  };
+  const leaveCompare = () => { setCompareId(undefined); replaceWorkspaceLocation("/workspace"); };
+  const openCompareRun = (id: string) => { setCompareId(undefined); chooseRun(id); };
+  const openCompareForm = () => {
+    const id = episodeId.trim();
+    if (!/^[A-Za-z0-9_-]{1,32}$/.test(id) || !script.trim()) {
+      setFormError("请填写由字母、数字、下划线或连字符组成的集号和剧本。"); return;
+    }
+    if (!online) { setFormError("连接后端后才能做 A/B 对比。"); return; }
+    setFormError("");
+    setCompareOpen(true);
   };
   const chooseDemo = (sample: Board) => {
     setRunId(undefined); setProjectId(""); setBase(sample); setPlacements(readPlacements(sample.id));
@@ -652,7 +750,7 @@ export function Workspace() {
     try {
       for (const id of ids) {
         localStorage.removeItem(canvasLayoutKey(id));
-        localStorage.removeItem(`lc-crew:${id}`);
+        localStorage.removeItem(`lc-crew:v2:${id}`);
       }
     } catch { /* The episode index was already saved. */ }
   };
@@ -733,7 +831,7 @@ export function Workspace() {
     if (!removedIds.has(card.id) && !rawBoard.items.some(item => item.roleId === id)) {
       const next = [...placements, { roleId: id, position }];
       setPlacements(next);
-      try { localStorage.setItem("lc-crew:" + board.id, JSON.stringify(next)); } catch { /* storage may be unavailable */ }
+      try { localStorage.setItem("lc-crew:v2:" + board.id, JSON.stringify(next)); } catch { /* storage may be unavailable */ }
     }
     if (from || removedIds.has(card.id)) updateDraft(source.id, previous => {
       const linkExists = previous.links.some(edge => edge.from === from && edge.to === card.id) ||
@@ -748,6 +846,8 @@ export function Workspace() {
     mutationFn: ({ request }: { request: NewEpisode; projectEpisodeId?: string }) => submitEpisode(request),
     onSuccess: (response, { request, projectEpisodeId }) => {
       setShowRun(false);
+      setPlanPreview(undefined);
+      setPlanToggles({});
       if (request.seriesKey) {
         const stored = readProjects().map(project => project.id === request.seriesKey ? {
           ...project, episodes: project.episodes.map(episode => episode.id === projectEpisodeId ?
@@ -758,9 +858,74 @@ export function Workspace() {
       void client.invalidateQueries({ queryKey: ["runs"] });
     },
   });
-  const openForm = () => { closeProjects(); setEpisodeId(board.code); setFormError(""); mutation.reset(); setShowRun(true); };
-  const runForm = (event: FormEvent) => {
-    event.preventDefault();
+  const planMutation = useMutation({
+    mutationFn: (request: PlanRequest) => buildPlan(request),
+    onSuccess: response => { setPlanPreview(response); setPlanToggles(planToggleState(response.plan)); },
+  });
+  // 人工打回：后端会停下当前暂停中的运行，并在同一工作目录按原始请求重开一个
+  // 新 run；前端只负责把视图切到新 runId。
+  const reworkMutation = useMutation({
+    mutationFn: (request: ReworkRequest) => reworkRun(runId!, request),
+    onSuccess: result => {
+      setReworkTarget(undefined);
+      setReworkNote("");
+      setReworkShotIds([]);
+      setReworkHint("");
+      const reused = (result.reusedStages || []).join("、");
+      const scope = result.resumed
+        ? `（只重跑受影响段${reused ? `，已复用 ${reused}` : ""}）`
+        : "（没有可复用检查点，完整重跑）";
+      const shots = result.shots?.length ? `，只重算 ${result.shots.length} 镜` : "";
+      setReworkNotice({ runId: result.runId, text: `已打回：从〈${result.from || "当前阶段"} 阶段〉重做${scope}${shots}，新运行已开始` });
+      chooseRun(result.runId);
+      void client.invalidateQueries({ queryKey: ["runs"] });
+    },
+  });
+  const requestReworkNode = () => {
+    if (!reworkNode) return;
+    if (!paused) { setReworkHint("请先暂停任务，再在运行图上打回节点。"); return; }
+    if (!reworkNode.artifacts.length && !reworkNode.roles.length) {
+      setReworkHint("这个节点没有可打回的产物或职位。"); return;
+    }
+    setReworkHint("");
+    reworkMutation.reset();
+    setReworkNote("");
+    setReworkShotIds([]);
+    setReworkTarget(reworkNode);
+  };
+  // 镜头多选只在「已暂停 + 有镜头清单 + 打回目标是镜头级」时出现。
+  const showReworkShots = !!reworkTarget?.shotLevel && paused && reworkShots.length > 0;
+  const toggleReworkShot = (id: string) => setReworkShotIds(previous =>
+    previous.includes(id) ? previous.filter(entry => entry !== id) : [...previous, id]);
+  const openForm = () => {
+    closeProjects(); setEpisodeId(board.code); setFormError(""); mutation.reset(); planMutation.reset();
+    setPlanPreview(undefined); setPlanToggles({}); setShowRun(true);
+  };
+  const planRequestBody = (): PlanRequest | undefined => {
+    const id = episodeId.trim();
+    if (!/^[A-Za-z0-9_-]{1,32}$/.test(id) || !script.trim()) {
+      setFormError("请填写由字母、数字、下划线或连字符组成的集号和剧本。"); return;
+    }
+    if (!online) { setFormError("连接后端后才能预览计划。"); return; }
+    setFormError("");
+    const episodeRoles = new Set(catalogRoles.map(role => role.id));
+    const crewAdd = placements.map(item => item.roleId).filter(role => episodeRoles.has(role));
+    return { script, episodeId: id, ...planToggles, ...(crewAdd.length ? { crewAdd } : {}),
+      ...(Object.keys(projectParams).length ? { params: projectParams } : {}) };
+  };
+  const previewPlan = () => {
+    const request = planRequestBody();
+    if (request) planMutation.mutate(request);
+  };
+  // Switching a planned node patches the preview in place; re-previewing sends
+  // these switches back to /v1/plan so the backend re-plans against them.
+  const togglePlanSwitch = (toggle: string) => {
+    if (!planPreview) return;
+    const enabled = !planPreview.plan.nodes.some(node => node.toggle === toggle && node.status !== "skipped");
+    setPlanPreview({ ...planPreview, plan: togglePlanOption(planPreview.plan, toggle, enabled) });
+    setPlanToggles(previous => ({ ...previous, [toggle]: enabled }));
+  };
+  const submitRun = (plan?: Plan) => {
     const id = episodeId.trim();
     if (!/^[A-Za-z0-9_-]{1,32}$/.test(id) || !script.trim()) {
       setFormError("请填写由字母、数字、下划线或连字符组成的集号和剧本。"); return;
@@ -768,7 +933,7 @@ export function Workspace() {
     setFormError("");
     if (activeProject && id !== board.code) { setFormError("此单集的集号为 " + board.code); return; }
     if (online) {
-      const episodeRoles = new Set(catalogRoles.filter(role => !role.executionChannel).map(role => role.id));
+      const episodeRoles = new Set(catalogRoles.map(role => role.id));
       const crewLlm = Object.fromEntries(rawBoard.items.flatMap(item => {
         const llm = draft.configs[item.id]?.llm;
         if (item.kind !== "crew" || !item.roleId || !episodeRoles.has(item.roleId) || !llm?.enabled) return [];
@@ -778,7 +943,8 @@ export function Workspace() {
       mutation.mutate({ projectEpisodeId: episode?.id, request: { episodeId: id,
         out: activeProject ? `outputs/frontend/${activeProject.id}/${episode?.outputKey ?? id}` : `outputs/frontend/${id}`,
         script, video: true, seriesKey: activeProject?.id,
-        crewAdd: placements.map(item => item.roleId).filter(role => episodeRoles.has(role)), crewLlm } });
+        crewAdd: placements.map(item => item.roleId).filter(role => episodeRoles.has(role)), crewLlm, ...(plan ? { plan } : {}),
+        ...(Object.keys(projectParams).length ? { params: projectParams } : {}) } });
     } else if (activeProject) {
       const next = projects.map(project => project.id === activeProject.id ? {
         ...project, episodes: project.episodes.map(episode => episode.id === board.id ? { ...episode, script } : episode),
@@ -791,6 +957,10 @@ export function Workspace() {
       ], edges: [] };
       chooseDemo(draft); setSelected("crew:screenwriter"); setShowRun(false);
     }
+  };
+  const runForm = (event: FormEvent) => {
+    event.preventDefault();
+    submitRun(planPreview?.plan);
   };
 
   const confirmation = deleteTarget && {
@@ -827,8 +997,20 @@ export function Workspace() {
       <Button type="button" variant="ghost" className="workspace-project-toggle glass glass-capsule" popoverTarget="workspace-projects" aria-label="项目" title={board.title}>
         <FolderClosed size={15} /><span>{board.title}</span>{board.code && <small className="current-episode">{board.code}</small>}<ChevronDown size={13} />
       </Button>
+      {runId && <span className="view-badge">职位视角</span>}
     </div>
     <div className="workspace-actions">
+      {runId && pending && <>
+        <Button type="button" variant="secondary" className="run-button" onClick={() => pauseMutation.mutate()}
+          disabled={paused || pauseRequested || pauseMutation.isPending}>暂停</Button>
+        <Button type="button" variant="secondary" className="run-button" onClick={() => resumeMutation.mutate()}
+          disabled={!paused || resumeMutation.isPending}>继续</Button>
+        {chosen && <Button type="button" variant="secondary" className="run-button" onClick={requestReworkNode}
+          disabled={reworkMutation.isPending} aria-disabled={!paused}
+          title={!paused ? "请先暂停任务" : reworkNode ? "打回该节点：" + reworkNode.title : "打回该节点"}>
+          打回该节点
+        </Button>}
+      </>}
       {budget?.enabled && <div className="budget-indicator">
         {budget.remainingCny != null ? `余额 ¥${budget.remainingCny.toFixed(2)}` : `已用 ¥${(budget.spentCny || 0).toFixed(2)}`}
         {budget.tier3SeriesMax != null && ` · Tier3 ${budget.tier3Used || 0}/${budget.tier3SeriesMax}`}
@@ -840,6 +1022,10 @@ export function Workspace() {
         : <Button variant="primary" className="run-button" onClick={openForm}><Play fill="currentColor" size={14} />{online ? "运行本集" : "导入剧本"}</Button>}
     </div>
   </header>;
+
+  if (compareId) {
+    return <ComparePage key={compareId} groupId={compareId} onBack={leaveCompare} onOpenRun={openCompareRun} />;
+  }
 
   if (isPrevisPage) {
     const node = rawBoard.items.find(item => item.id === previsNodeId && item.roleId === "previs");
@@ -863,7 +1049,9 @@ export function Workspace() {
   return <>
     <WorkspaceShell header={header} shellRef={shell}>
       {projectMenu}
-      <ProductionCanvas board={board} display={grouped} selected={selectedMember} onSelect={id => { setOpenedArtifact(null); setSelected(id); }}
+      <ProductionCanvas board={board} display={grouped} selected={selectedMember} onSelect={id => {
+        setOpenedArtifact(null); setSelected(id); setReworkHint("");
+      }}
         onOpenArtifact={source.nodeWorkflow ? id => {
           setOpenedArtifact(previous => ({ id, revision: (previous?.revision ?? 0) + 1 }));
           setSelected(id);
@@ -886,8 +1074,19 @@ export function Workspace() {
         {source.nodeWorkflow && workflowMutation.isError && workflowMutation.variables?.boardId === source.id &&
           <p className="board-notice" role="alert">{workflowMutation.error.message}</p>}
         {storageError && <p className="board-notice" role="alert">{storageError}</p>}
+        {paused && pending && <p className="board-notice" role="status">已暂停</p>}
+        {pauseRequested && !paused && pending &&
+          <p className="board-notice" role="status">暂停请求已提交，等待当前阶段跑到边界…</p>}
+        {reworkHint && <p className="board-notice" role="alert">{reworkHint}</p>}
+        {reworkNotice && reworkNotice.runId === runId && <p className="board-notice" role="status">{reworkNotice.text}</p>}
+        {pending && liveGraph.data?.graph?.summary && <p className="board-notice plan-summary" role="status">
+          职位 {liveGraph.data.graph.summary.positions} · 已完成 {liveGraph.data.graph.summary.done} · 待执行 {liveGraph.data.graph.summary.pending} · 已跳过 {liveGraph.data.graph.summary.skipped}
+        </p>}
         {(pending || run.isError || run.data?.state === "failed") && <p className="board-notice" role="status">
           {run.isError ? run.error.message : pending ? run.stage || "等待任务开始" : run.data?.error || run.data?.result?.reason || "任务失败"}
+        </p>}
+        {(pauseMutation.isError || resumeMutation.isError) && <p className="board-notice" role="alert">
+          {(pauseMutation.error || resumeMutation.error)?.message}
         </p>}
       </div>
       {removed?.boardId === source.id && <div className="canvas-undo" role="status">
@@ -930,7 +1129,8 @@ export function Workspace() {
         <div className="form-actions"><Button type="submit" variant="primary">创建</Button></div>
       </form>
     </Modal>
-    <Modal open={showRun} onOpenChange={setShowRun} title={online ? "运行本集" : "导入剧本"}
+    <Modal open={showRun} onOpenChange={open => { setShowRun(open); if (!open) setPlanPreview(undefined); }}
+      className={planPreview ? "dialog-content--wide" : ""} title={online ? "运行本集" : "导入剧本"}
       description={online ? "按后端单集流程运行剧本，画布产物可在各自的卡片上单独生成。" : "将剧本载入画布草稿。连接后端后可提交运行。"}>
       <form className="run-form" onSubmit={runForm}>
         <label>集号<input value={episodeId} onChange={event => setEpisodeId(event.target.value)} placeholder="例如 E03" readOnly={!!activeProject} required /></label>
@@ -939,10 +1139,137 @@ export function Workspace() {
           const file = event.target.files?.[0];
           if (file) void file.text().then(setScript).catch(() => setFormError("读取剧本失败。"));
         }} /></label>
-        {(formError || mutation.error) && <p className="form-error" role="alert">{formError || mutation.error?.message}</p>}
-        <div className="form-actions"><Button type="button" onClick={() => setShowRun(false)}>取消</Button>
-          <Button variant="primary" type="submit" disabled={mutation.isPending}>{mutation.isPending ? "正在提交…" : online ? "提交运行" : "载入画布"}</Button></div>
+        {paramsSchema.data && (() => {
+          const fields = Object.entries(paramsSchema.data.groups.project?.fields ?? {});
+          const control = (key: string, field: ParamField) => {
+            const value = projectParams[key];
+            if (field.control === "switch") return (
+              <input type="checkbox" checked={Boolean(value)}
+                onChange={event => setProjectParams(previous => ({ ...previous, [key]: event.target.checked }))} />
+            );
+            if (field.control === "number") return (
+              <input type="number" min={field.min} max={field.max} step={field.step}
+                value={value === undefined || value === null ? "" : String(value)}
+                onChange={event => setProjectParams(previous => ({ ...previous, [key]: event.target.value === "" ? field.default : event.target.valueAsNumber }))} />
+            );
+            return <input type="text" value={value === undefined || value === null ? "" : String(value)}
+              placeholder={field.help || ""}
+              onChange={event => setProjectParams(previous => ({ ...previous, [key]: event.target.value }))} />;
+          };
+          const cell = ([key, field]: [string, ParamField]) => (
+            <label key={key} title={field.help || ""}>{field.label}{control(key, field)}
+              {field.help && <span className="param-help">{field.help}</span>}
+            </label>
+          );
+          const simple = fields.filter(([, field]) => !field.advanced);
+          const advanced = fields.filter(([, field]) => field.advanced);
+          return (
+            <section className="param-section" aria-label="项目参数">
+              <div className="param-section-head"><strong>项目参数</strong><span>一次运行内共享，留空用默认</span></div>
+              {!!paramsSchema.data.presets && Object.keys(paramsSchema.data.presets).length > 0 && (
+                <div className="param-presets" aria-label="参数预设">
+                  <span>预设：</span>
+                  {Object.entries(paramsSchema.data.presets).map(([key, preset]) => (
+                    <Button key={key} type="button" variant="ghost"
+                      onClick={() => setProjectParams(previous => ({ ...previous, ...preset.params }))}>
+                      {preset.title}
+                    </Button>
+                  ))}
+                  <Button type="button" variant="ghost"
+                    onClick={() => setProjectParams(Object.fromEntries(fields.map(([key, field]) => [key, field.default])))}>
+                    重置默认
+                  </Button>
+                </div>
+              )}
+              <div className="param-grid">{simple.map(cell)}</div>
+              {advanced.length > 0 && <details className="param-advanced"><summary>高级参数</summary>
+                <div className="param-grid">{advanced.map(cell)}</div>
+              </details>}
+            </section>
+          );
+        })()}
+        {(formError || mutation.error || planMutation.error) && <p className="form-error" role="alert">
+          {formError || mutation.error?.message || planMutation.error?.message}
+        </p>}
+        <div className="form-actions">
+          <Button type="button" onClick={openCompareForm} disabled={!online || mutation.isPending || planMutation.isPending}>
+            A/B 对比
+          </Button>
+          <Button type="button" onClick={previewPlan} disabled={!online || planMutation.isPending}>
+            {planMutation.isPending ? "预览中…" : planPreview ? "重新预览" : "预览计划"}
+          </Button>
+          <Button type="button" onClick={() => setShowRun(false)}>取消</Button>
+          <Button variant="primary" type="submit" disabled={mutation.isPending}>{mutation.isPending ? "正在提交…" : online ? "提交运行" : "载入画布"}</Button>
+        </div>
+      </form>
+      {planPreview && <section className="plan-preview" aria-label="计划预览">
+        <div className="plan-preview-toolbar"><strong>计划预览</strong>
+          <span className="view-badge">产物视角</span>
+          <span>{planPreview.plan.nodes.length} 个节点 · {planPreview.plan.edges.length} 条连线</span>
+          {!!planPreview.plan.params && <span>参数 {Object.keys(planPreview.plan.params).length} 项</span>}
+          {planPreview.plan.ok === false && <span className="form-error">计划不可执行</span>}
+        </div>
+        <PlanPreview plan={planPreview.plan} onToggle={togglePlanSwitch} />
+        <div className="plan-preview-notes">
+          {!!planPreview.plan.errors?.length && <ul className="plan-warnings">
+            {planPreview.plan.errors.map(error => <li key={error} className="form-error">{error}</li>)}
+          </ul>}
+          {planPreview.warnings.length > 0 && <ul className="plan-warnings">
+            {planPreview.warnings.map(warning => <li key={warning} className="plan-warning">{warning}</li>)}
+          </ul>}
+          <p className="plan-skips">
+            跳过阶段：{planPreview.plan.skips.stages.map(name => planPreview.plan.toggles?.[name] || planOptionTitles[name] || name).join("、") || "无"}
+            {" · "}跳过职位：{planPreview.plan.skips.roles.map(id => catalogRoles.find(role => role.id === id)?.title || id).join("、") || "无"}
+          </p>
+        </div>
+        <div className="form-actions">
+          <Button type="button" onClick={() => setPlanPreview(undefined)}>关闭预览</Button>
+          <Button variant="primary" type="button" onClick={() => submitRun(planPreview.plan)}
+            disabled={mutation.isPending || planPreview.plan.ok === false}>
+            {mutation.isPending ? "正在提交…" : "按计划运行"}
+          </Button>
+        </div>
+      </section>}
+    </Modal>
+    <Modal open={!!reworkTarget} onOpenChange={open => { if (!open) setReworkTarget(undefined); }}
+      title="打回该节点"
+      description={reworkTarget ? `打回「${reworkTarget.title}」：${[...reworkTarget.artifacts, ...reworkTarget.roles].join("、") || "未指定产物"}。后端会停下当前运行，并在同一工作目录按原始请求重开一个新运行。` : undefined}>
+      <form className="run-form" onSubmit={event => {
+        event.preventDefault();
+        if (!reworkTarget || reworkMutation.isPending) return;
+        reworkMutation.mutate({ artifacts: reworkTarget.artifacts, roles: reworkTarget.roles,
+          ...(showReworkShots && reworkShotIds.length ? { shots: reworkShotIds } : {}),
+          note: reworkNote.trim() || undefined });
+      }}>
+        {showReworkShots && <fieldset className="rework-shots">
+          <legend>镜头（不选 = 全部镜头）</legend>
+          <div className="rework-shots-head">
+            <Button type="button" variant="ghost" className="rework-shots-action"
+              onClick={() => setReworkShotIds(reworkShots.map(shot => shot.id))}>全选</Button>
+            <Button type="button" variant="ghost" className="rework-shots-action"
+              onClick={() => setReworkShotIds([])}>清空</Button>
+            <small>已选 {reworkShotIds.length} / {reworkShots.length}</small>
+          </div>
+          <div className="rework-shots-list">
+            {reworkShots.map(shot => <label key={shot.id} className="rework-shot">
+              <input type="checkbox" checked={reworkShotIds.includes(shot.id)} onChange={() => toggleReworkShot(shot.id)} />
+              <span>{shot.title || shot.id}</span>
+            </label>)}
+          </div>
+        </fieldset>}
+        <label>备注（可选）<textarea value={reworkNote} onChange={event => setReworkNote(event.target.value)}
+          rows={3} maxLength={500} placeholder="例如：首帧人物不像，重画这一镜。" /></label>
+        {reworkMutation.isError && <p className="form-error" role="alert">{reworkMutation.error.message}</p>}
+        <div className="form-actions">
+          <Button type="button" onClick={() => setReworkTarget(undefined)}>取消</Button>
+          <Button variant="primary" type="submit" disabled={reworkMutation.isPending}>
+            {reworkMutation.isPending ? "正在打回…" : "确认打回"}
+          </Button>
+        </div>
       </form>
     </Modal>
+    <CompareDialog open={compareOpen} onClose={() => setCompareOpen(false)}
+      script={script} episodeId={episodeId.trim()} schema={paramsSchema.data} baseParams={projectParams}
+      roles={catalogRoles} onStarted={enterCompare} />
   </>;
 }

@@ -26,7 +26,7 @@ def _Draft(scenes, eid="E1"):
 
 
 def _env(draft):
-    return CallEnvelope.root("dialogue_editor", "shot.voice",
+    return CallEnvelope.root("audio_engineer", "shot.voice",
                             {"script.final": draft}, Budget.unlimited(),
                             callee_kind="agent")
 
@@ -72,7 +72,7 @@ def main() -> int:
     plan2 = res2.output.get("shot.voice") or {}
     check("C1 ★★★ 没有台词也产出（lines=[]，不返回 None）",
           bool(getattr(res2, "ok", False)) and plan2.get("lines") == [], str(plan2)[:60])
-    res3 = ag2(envelope=CallEnvelope.root("dialogue_editor", "shot.voice", {},
+    res3 = ag2(envelope=CallEnvelope.root("audio_engineer", "shot.voice", {},
                                          Budget.unlimited()), runtime=None)
     check("C2 ★★★ 没收到剧本 -> 明确失败", getattr(res3, "ok", True) is False, "")
     check("C3 ★★ 说明「没做什么」",

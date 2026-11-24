@@ -346,7 +346,7 @@ def build(lines, shots, *, synth, cast_map, max_lines: int = 0,
     from pathlib import Path
 
     from little_crew.governance.voice_cast import align
-    from little_crew.review.voice_check import check
+    from little_crew.review.voice_metrics import check
 
     rows: list[dict] = []
     dropped: list[dict] = []

@@ -48,7 +48,7 @@ def _write() -> None:
         wd = Path(d)
         p = write_partial(wd, episode_id="E200", title="测试集",
                           stage="storyboard", reason="测试",
-                          trace={"script": {"t": 0}, "director": {"t": 5},
+                          trace={"script": {"t": 0}, "producer": {"t": 5},
                                  "storyboard": {"t": 60}})
         check("A1 文件在 delivery/ 下", p.parent.name == "delivery", str(p.parent))
         check("A2 文件名固定", p.name == PARTIAL_NAME, p.name)
@@ -75,23 +75,23 @@ def _trace_based() -> None:
     print("B. 已完成/还差 按 trace 算")
     with tempfile.TemporaryDirectory() as d:
         p = write_partial(Path(d), stage="storyboard",
-                          trace={"script": {}, "director": {},
+                          trace={"script": {}, "producer": {},
                                  "art": {}, "lighting": {}, "storyboard": {}})
         d2 = _read(p)
         done = " ".join(d2["finishedStages"])
         pending = " ".join(d2["pendingStages"])
         check("B1 ★★ 跑过的「导演」在已完成的里",
-              "director" in done, done[:80])
+              "producer" in done, done[:80])
         check("B2 ★★ 跑过的「美术」「灯光」也在已完成里",
               "art" in done and "lighting" in done, done[:80])
         check("B3 ★★ 「导演」**不在**还差里（第一次实测就是错在这）",
-              "director" not in pending, pending[:80])
+              "producer" not in pending, pending[:80])
         check("B4 还差里只有真没跑的（白模/出图/合成）",
               ("previs" in pending and "render" in pending
                and "assemble" in pending), pending[:80])
         names = [k for k, _ in STAGES]
         check("B5 阶段表顺序符合真实执行（导演在分镜之前）",
-              names.index("director") < names.index("storyboard"), str(names))
+              names.index("producer") < names.index("storyboard"), str(names))
 
 
 def _disk() -> None:

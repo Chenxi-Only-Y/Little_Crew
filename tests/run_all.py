@@ -69,7 +69,7 @@ SUITES: list[tuple[str, list[str], int | None]] = [
     ("工作室编辑", [sys.executable, "-m", "little_crew.runtime.studio_check"], 31),
     # 半成品报告：中途停下时把「到哪了」落成文件。纯文件读写。
     ("半成品报告", [sys.executable, "-m", "little_crew.runtime.partial_report_check"], 29),
-    ("报告页（新产物+静态图）", [sys.executable, "-m", "little_crew.runtime.report_html_check"], 17),
+    ("报告页（新产物+静态图）", [sys.executable, "-m", "little_crew.runtime.report_html_check"], 21),
     # 资产库：角色定妆表落盘 + 读回复用。纯文件。
     ("资产库", [sys.executable, "-m", "little_crew.runtime.assets_check"], 26),
     # 后端选择：把"用哪个后端"从入口脚本搬出来。含源码守卫（不再写死 HTTP）。
@@ -80,7 +80,7 @@ SUITES: list[tuple[str, list[str], int | None]] = [
     ("接口缺陷清单", [sys.executable, "-m", "little_crew.review.interface_defects_check"], 20),
     ("渲染审片", [sys.executable, "-m", "little_crew.review.image_review_check"], 11),
     ("视觉闸", [sys.executable, "-m", "little_crew.review.vision_review_check"], 15),
-    ("对白编辑职位", [sys.executable, "-m", "little_crew.runtime.dialogue_editor_agent_check"], 12),
+    ("音频师·配音", [sys.executable, "-m", "little_crew.runtime.dialogue_editor_agent_check"], 12),
     ("配乐摄影职位", [sys.executable, "-m", "little_crew.runtime.music_camera_agents_check"], 12),
     ("音乐床决策", [sys.executable, "-m", "little_crew.runtime.music_stage_check"], 14),
     ("逐场分镜", [sys.executable, "-m", "little_crew.runtime.storyboard_stage_check"], 18),
@@ -130,9 +130,10 @@ SUITES: list[tuple[str, list[str], int | None]] = [
     # A 类审查职位的**通用批评家**：一次覆盖 5 个（story_editor /
     # continuity_supervisor / compliance_officer / pacing_editor /
     # review_board）。假客户端，不吃 API。
-    ("通用批评家", [sys.executable, "-m", "little_crew.agent.critic_llm_check"], 37),
+    # 38 = 37 + D10a（2026-11-23：旧审读职位不在名册，契约只剩 SCRIPT_REVIEWERS）
+    ("通用批评家", [sys.executable, "-m", "little_crew.agent.critic_llm_check"], 38),
     # B 类第一个：导演产出 episode.plan（每场镜头预算 + 基调 + 动机）
-    ("导演职位", [sys.executable, "-m", "little_crew.agent.director_llm_check"], 41),
+    ("制片主任·拍摄方案", [sys.executable, "-m", "little_crew.agent.director_llm_check"], 41),
     # 导演**接线**（不是职位本身）：plan 有没有真的注入到分镜师，
     # 以及**调用顺序**对不对（晚于分镜则预算毫无意义）。
     # 单开文件是为了避开 episode_check 里既有的 G/H 段标签。
@@ -195,8 +196,24 @@ SUITES: list[tuple[str, list[str], int | None]] = [
     ("20 集批量回归（语料/汇总）", [sys.executable, "-m", "little_crew.cli.regression_check"], 14),
     ("文档图/演示素材", [sys.executable, "-m", "little_crew.cli.docs_check"], 10),
     ("密钥与同步边界", [sys.executable, "-m", "little_crew.cli.secrets_check"], 13),
+    # 2026-11-23：`config/project.toml` 运行期没有读取者，它的数字是"设计记录"。
+    # 这条锁住"记录 = 代码"，否则它会变成会误导人的文档（实测已漂移过：80 vs 65）。
+    ("配置记录一致性", [sys.executable, "-m", "little_crew.cli.project_toml_check"], 8),
     ("LLM 温度配置", [sys.executable, "-m", "little_crew.agent.temperature_check"], 18),
-    ("对外接口面", [sys.executable, "-m", "little_crew.api.surface_check"], 19),
+    # 27 = 19 + H1–H8（2026-11-23：静态前端托管 `--web` 的边界）
+    ("对外接口面", [sys.executable, "-m", "little_crew.api.surface_check"], 54),
+    # 计划画布（2026-11-24）：先建画布再跑 —— 预览/开关/跑前打回/序列化
+    ("计划画布", [sys.executable, "-m", "little_crew.runtime.plan_check"], 25),
+    # 暂停 / 打回（2026-11-24）：跑中的两个人工时点 —— 等待、继续、打回、取消
+    ("暂停与打回", [sys.executable, "-m", "little_crew.runtime.human_control_check"], 35),
+    # 职业参数 schema（P0，2026-11-24）：参数必须真的被运行时消费（防假控件）
+    ("职业参数 schema", [sys.executable, "-m", "little_crew.runtime.role_params_check"], 20),
+    # 尾帧导出（P2，2026-11-24）：每个镜头导出一张尾帧，供镜头衔接/剪辑取用
+    ("尾帧导出", [sys.executable, "-m", "little_crew.runtime.tail_frames_check"], 8),
+    # A/B（P3，2026-11-24）：双计划对比（纯函数）
+    ("双计划对比", [sys.executable, "-m", "little_crew.runtime.compare_check"], 12),
+    # 人工控制端到端（2026-11-24）：真实 _mark + checkpoint + 续跑/打回镜头
+    ("人工控制端到端", [sys.executable, "-m", "pytest", "tests/test_human_control_e2e.py", "-q"], None),
     ("架构依赖守卫", [sys.executable, str(PLATFORM / "tests" / "test_architecture.py")], None),
 ]
 

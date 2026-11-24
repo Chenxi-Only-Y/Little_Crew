@@ -47,7 +47,7 @@ PRESETS: dict[str, tuple[str, ...]] = {
         "screenwriter", "script_planner",
         "production_designer", "scene_designer", "character_designer",
         "storyboard_artist", "gaffer",
-        "composer", "post_production",
+        "audio_engineer", "post_production",
         "review_board", "continuity_supervisor",
     ),
     "full": (),  # 空 = 全部（运行时展开）
@@ -71,8 +71,8 @@ EXTERNAL_INPUTS: frozenset[str] = frozenset({
 FEATURE_OF: dict[str, str] = {
     "character_designer": "--char-sheets",
     "cover_designer": "--cover",
-    "dialogue_editor": "--voice",
-    "composer": "配乐",
+    "audio_engineer": "--voice",
+    "audio_engineer": "配乐",
     "camera_operator": "--video-mode",
     "previs": "--llm-previs",
 }

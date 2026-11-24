@@ -49,6 +49,14 @@ little-crew = "little_crew.cli.__main__:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/little_crew"]
 
+# 前后端共享契约（根目录 `contracts/`）**不在包目录里**，但运行期必须能从包内读到。
+# 由 force-include 投进 `little_crew/runtime/`：`node_workflow.load_role_contracts()`
+# 先找包内副本，找不到再回退仓库根的 `contracts/`。
+# ⚠️ 不加这条，wheel 安装后 `import little_crew.runtime.node_workflow` 会找不到契约
+# （editable 安装靠"回退到源码树"侥幸能跑，所以这个坑只在打包后才显形）。
+[tool.hatch.build.targets.wheel.force-include]
+"contracts/workflow_contracts.json" = "little_crew/runtime/workflow_contracts.json"
+
 [tool.pytest.ini_options]
 testpaths = ["src/little_crew", "tests"]
 pythonpath = ["src"]

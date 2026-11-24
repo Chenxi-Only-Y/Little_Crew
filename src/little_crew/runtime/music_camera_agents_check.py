@@ -51,7 +51,7 @@ def main() -> int:
         print(); print("A. 配乐（shot.list -> shot.music）")
         ag = ComposerAgent(ffmpeg=ff)
         shots = [_Shot("S1", 5.0), _Shot("S2", 7.0)]
-        r = ag(envelope=_env("composer", {"shot.list": shots, "outDir": str(d)}))
+        r = ag(envelope=_env("audio_engineer", {"shot.list": shots, "outDir": str(d)}))
         plan = r.output["shot.music"]
         check("A1 ★★★ 产出 shot.music", plan["kind"] == "shot.music", plan["kind"])
         check("A2 ★★★ 时长够（>= 总时长）", plan["seconds"] >= 12.0 - 0.5,
@@ -60,8 +60,8 @@ def main() -> int:
         check("A4 ★★★ source 如实标注（垫音不能冒充配乐）",
               plan["source"].startswith(("asset:", "generated:")), plan["source"])
         check("A5 ★★ 写明没做什么",
-              any("作曲" in x for x in plan["notDone"]), str(plan["notDone"]))
-        r2 = ag(envelope=_env("composer", {"shot.list": []}))
+              any("音频师" in x for x in plan["notDone"]), str(plan["notDone"]))
+        r2 = ag(envelope=_env("audio_engineer", {"shot.list": []}))
         check("A6 ★★★ 没有时长 -> 明确失败", r2.ok is False, "")
 
         print(); print("B. 摄影（shot.image -> shot.video）")

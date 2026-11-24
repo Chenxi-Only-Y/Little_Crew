@@ -23,7 +23,7 @@ def main() -> int:
 
     print(); print("A. 基本写入")
     with tempfile.TemporaryDirectory() as td:
-        spans = [{"kind": "agent", "caller": "director",
+        spans = [{"kind": "agent", "caller": "producer",
                   "callee": "storyboard_artist", "capability": "shot.list"}
                  for _ in range(5)]
         p = dump(td, episode_id="EF99", ok=True,

@@ -1,5 +1,5 @@
 import type { Board, BoardEdge, BoardItem } from "../../shared/workspace";
-import { directorAssistantTitle } from "../crew/roles";
+import { producerTitle } from "../crew/roles";
 
 const internalArtifactTypes = new Set([
   "camera.parameters", "outfits.selection", "shot.ir", "render.gate.report", "vision.gate.report", "delivery.meta",
@@ -10,8 +10,8 @@ export function isInternalWorkflowArtifact(type?: string) {
 }
 
 export function presentWorkflow(board: Board): Board {
-  const items = board.items.filter(item => !item.executionChannel &&
-    (!isInternalWorkflowArtifact(item.artifactType) || item.upload || item.media));
+  const items = board.items.filter(item =>
+    !isInternalWorkflowArtifact(item.artifactType) || item.upload || item.media);
   if (items.length === board.items.length) return board;
 
   const visible = new Map(items.map(item => [item.id, item]));
@@ -56,7 +56,7 @@ export type GroupCard = { title: string; members: GroupMember[] };
 type DisplayEdge = BoardEdge & { producedMembers?: string[] };
 
 const groups: Group[] = [
-  { title: directorAssistantTitle, slots: [{ type: "director", label: directorAssistantTitle }, { type: "episode.brief", label: "系列交接" }] },
+  { title: producerTitle, slots: [{ type: "producer", label: producerTitle }, { type: "episode.brief", label: "系列交接" }] },
   { title: "角色资产", slots: [{ type: "character.anchor_set", label: "参考图" }, { type: "character.sheet", label: "角色设定" }] },
   { title: "场记质检", slots: [{ type: "qc.report", label: "单镜问题" }, { type: "continuity.report", label: "跨镜问题" }] },
   { title: "场景资产", slots: [{ type: "scene.image", label: "参考图" }, { type: "scene.library", label: "场景设定" }] },
@@ -82,8 +82,8 @@ export function assetProductOptions(types: string[]) {
 }
 
 export function groupSlot(item: BoardItem) {
-  if (item.roleId === "director" && item.kind === "crew") return "director";
-  if (item.artifactType === "scene.image" && (item.artifactStage === "final" || item.ownerId === "crew:workflow_concepts")) return;
+  if (item.roleId === "producer" && item.kind === "crew") return "producer";
+  if (item.artifactType === "scene.image" && item.artifactStage === "final") return;
   return item.artifactType;
 }
 

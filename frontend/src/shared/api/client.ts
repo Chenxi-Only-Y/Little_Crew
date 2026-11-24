@@ -8,6 +8,8 @@ export interface Run {
   state: RunState;
   stage?: string;
   error?: string;
+  paused?: boolean;
+  pauseRequested?: boolean;
   result?: { title?: string; episodeId?: string; rendered?: number; reason?: string };
 }
 
@@ -30,6 +32,175 @@ export interface BudgetReport {
   tier3SeriesMax?: number | null;
 }
 
+export type PlanToggle = "cover" | "visionReview" | "voice" | "lipsync" | "charSheets" | "sceneConcepts";
+
+export type PlanNode = {
+  id: string;
+  kind: "crew" | "channel" | "source" | "artifact";
+  roleId?: string;
+  artifactType?: string;
+  title: string;
+  label: string;
+  stage: string;
+  status: "planned" | "skipped";
+  requiredInputs?: string[];
+  optionalInputs?: string[];
+  position: { x: number; y: number };
+  toggle?: string | null;
+};
+
+export type PlanEdge = { from: string; to: string; label?: string; editable?: boolean; optional?: boolean };
+
+export type PlanRun = {
+  profile?: string;
+  crewAdd?: string[];
+  crewRemove?: string[];
+  commercial?: boolean;
+  options?: Record<string, boolean>;
+  active?: string[];
+};
+
+export type Plan = {
+  kind: "canvas.plan";
+  episodeId: string;
+  hash: string;
+  nodes: PlanNode[];
+  edges: PlanEdge[];
+  sections: Array<{ title: string; itemIds: string[] }>;
+  skips: { stages: string[]; roles: string[] };
+  options?: Record<string, unknown>;
+  params?: ParamValues;
+  paramsApplied?: ParamValues;
+  ok?: boolean;
+  errors?: string[];
+  warnings?: string[];
+  toggles?: Record<string, string>;
+  run?: PlanRun;
+};
+
+export type ParamFieldControl = "text" | "number" | "switch" | "select";
+
+export type ParamField = {
+  label: string;
+  control: ParamFieldControl;
+  default?: unknown;
+  min?: number;
+  max?: number;
+  step?: number;
+  advanced?: boolean;
+  help?: string;
+  runtime?: { kind: string; key: string };
+};
+
+export type ParamsGroup = {
+  title: string;
+  scope: "project" | "role";
+  subtitle?: string;
+  fields: Record<string, ParamField>;
+};
+
+export type ParamsSchema = {
+  kind: "role.params";
+  version: number;
+  groups: Record<string, ParamsGroup>;
+  roles: Record<string, { group: string }>;
+  presets?: Record<string, { title: string; params: ParamValues }>;
+};
+
+export type ParamValues = Record<string, unknown>;
+
+// ---- A/B 对比（2026-11-24）：先比计划，再并排跑两版 ----------------------
+
+export type CompareSideKey = "a" | "b";
+
+export type CompareRequest = {
+  script: string;
+  episodeId: string;
+  planOnly?: boolean;
+  paramsA?: ParamValues;
+  paramsB?: ParamValues;
+  out?: string;
+};
+
+export type PlanDiffSide = {
+  episodeId?: string;
+  hash?: string;
+  nodes: number;
+  edges: number;
+  roles: number;
+  skippedStages: string[];
+  skippedRoles: string[];
+};
+
+export type PlanDiff = {
+  identical: boolean;
+  a: PlanDiffSide;
+  b: PlanDiffSide;
+  nodes: { a: number; b: number; delta: number };
+  edges: { a: number; b: number; delta: number };
+  artifacts: { onlyA: string[]; onlyB: string[] };
+  roles: { onlyA: string[]; onlyB: string[] };
+  skipped: { onlyA: string[]; onlyB: string[] };
+  params: Record<string, { a: unknown; b: unknown }>;
+};
+
+export type ComparePlanResponse = {
+  kind: "compare.plan";
+  groupId: string;
+  plans: { a: Plan; b: Plan };
+  params: { a: ParamValues; b: ParamValues };
+  planDiff: PlanDiff;
+};
+
+export type CompareStartResponse = {
+  kind: "compare.group";
+  groupId: string;
+  runs: { a: string; b: string };
+  params: { a: ParamValues; b: ParamValues };
+  planDiff: PlanDiff;
+};
+
+export type CompareSide = {
+  runId: string;
+  state: string;
+  stage?: string;
+  error?: string;
+  result?: {
+    ok?: boolean;
+    coverage?: number;
+    totalSeconds?: number;
+    wallSeconds?: number;
+    rendered?: number;
+    plannedShots?: number;
+    cacheHits?: number;
+  };
+  artifacts: string[];
+};
+
+export type CompareGroup = {
+  kind: "compare.group";
+  groupId: string;
+  createdAt: number;
+  episodeId: string;
+  params: { a: ParamValues; b: ParamValues };
+  planDiff: PlanDiff;
+  baseDir: string;
+  runs: { a: string; b: string };
+  chosen: "" | CompareSideKey;
+  sides: { a?: CompareSide; b?: CompareSide };
+};
+
+export type PlanRequest = Partial<Record<PlanToggle, boolean>> & {
+  script?: string;
+  episodeId?: string;
+  crewProfile?: string;
+  crewAdd?: string[];
+  crewRemove?: string[];
+  params?: ParamValues;
+};
+
+export type PlanResponse = { plan: Plan; warnings: string[] };
+
 export type NewEpisode = {
   episodeId: string;
   script: string;
@@ -38,6 +209,65 @@ export type NewEpisode = {
   crewAdd: string[];
   crewLlm?: Record<string, RoleLlmSettings>;
   seriesKey?: string;
+  plan?: Plan;
+  params?: ParamValues;
+};
+
+export type RunGraphNode = {
+  id: string;
+  type: "position" | "channel";
+  title: string;
+  agent?: string;
+  department?: string;
+  stage?: string;
+  execution?: string;
+  active?: boolean;
+  status: "done" | "pending" | "skipped";
+  capabilities?: string[];
+  produces?: string[];
+  requires?: string[];
+  evidence?: string[];
+};
+
+export type RunGraph = {
+  kind?: string;
+  episodeId?: string;
+  crew?: { preset?: string; hash?: string; commercial?: boolean; active?: string[]; skipped?: string[]; autoAdded?: string[] };
+  nodes: RunGraphNode[];
+  edges: Array<{ from: string; to: string; artifact: string }>;
+  sources?: Array<{ id: string; title: string; artifact: string }>;
+  summary: { positions: number; active: number; done: number; pending: number; skipped: number; edges: number; plugins?: number | string[] };
+  costs?: unknown;
+};
+
+// The backend also reports pause/state alongside the graph; both are optional
+// so a graph response that only carries `graph` still works.
+export type RunGraphResponse = {
+  graph: RunGraph;
+  view?: string;
+  shots?: Array<{ id: string; title: string }>;
+  paused?: boolean;
+  pauseRequested?: boolean;
+  state?: string;
+  stage?: string;
+};
+
+export type ReworkRequest = { artifacts?: string[]; roles?: string[]; shots?: string[]; note?: string };
+
+export type ReworkResult = {
+  ok: true;
+  runId: string;
+  previousRunId: string;
+  from: string;
+  artifacts: string[];
+  roles: string[];
+  shots?: string[];
+  note: string;
+  /** 2026-11-24：有检查点时按阶段续跑（只重跑受影响段） */
+  resumed?: boolean;
+  checkpointStage?: string;
+  reusedStages?: string[];
+  recomputeStages?: string[];
 };
 
 export type WorkflowParams = Record<string, string | number | undefined>;
@@ -103,6 +333,73 @@ export function artifactUrl(runId: string, name: string) {
 export async function submitEpisode(form: NewEpisode) {
   return readJson<{ runId: string }>("/v1/episode", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(form),
+  });
+}
+
+// 项目参数 schema（P0）：前端按 schema 生成表单，后端按同一份 schema 校验并翻译请求。
+export function getParamsSchema() {
+  return readJson<ParamsSchema>("/v1/params/schema");
+}
+
+// A/B 对比：只比计划（200，不建运行）。
+export function startComparePlan(body: CompareRequest) {
+  return readJson<ComparePlanResponse>("/v1/compare", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ...body, planOnly: true }),
+  });
+}
+
+// A/B 对比：真跑两版（202，返回 groupId + 两个 runId）。
+export function startCompare(body: CompareRequest) {
+  return readJson<CompareStartResponse>("/v1/compare", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+}
+
+// 对比组是内存态：服务重启后 GET 会 404。错误沿用 readJson（error 字段原样抛出）。
+export function getCompare(groupId: string) {
+  return readJson<CompareGroup>(`/v1/compare/${encodeURIComponent(groupId)}`);
+}
+
+export function cancelCompare(groupId: string, side: CompareSideKey) {
+  return readJson<{ ok: boolean; cancelled?: boolean; runId?: string }>(`/v1/compare/${encodeURIComponent(groupId)}/cancel`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ side }),
+  });
+}
+
+export function promoteCompare(groupId: string, side: CompareSideKey) {
+  return readJson<{ ok: boolean; chosen: CompareSideKey; runId: string }>(`/v1/compare/${encodeURIComponent(groupId)}/promote`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ side }),
+  });
+}
+
+// `/v1/plan` returns either `{plan, warnings}` or the plan itself (with its
+// warnings inside); accept both so the preview never depends on one wrapper.
+export async function buildPlan(body: PlanRequest): Promise<PlanResponse> {
+  const response = await readJson<PlanResponse | Plan>("/v1/plan", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const wrapped = response as PlanResponse;
+  const plan = (wrapped.plan || response) as Plan;
+  return { plan, warnings: wrapped.warnings || plan.warnings || [] };
+}
+
+export function runGraph(runId: string) {
+  return readJson<RunGraphResponse>(`/v1/runs/${encodeURIComponent(runId)}/graph`);
+}
+
+export function pauseRun(runId: string) {
+  return readJson<{ ok: boolean; paused: boolean; pauseRequested?: boolean }>(`/v1/runs/${encodeURIComponent(runId)}/pause`, { method: "POST" });
+}
+
+export function resumeRun(runId: string) {
+  return readJson<{ ok: boolean; paused: boolean; pauseRequested?: boolean }>(`/v1/runs/${encodeURIComponent(runId)}/resume`, { method: "POST" });
+}
+
+// 人工打回：仅在 run 已暂停时可用；成功返回同一工作目录里重开的新 runId。
+export function reworkRun(runId: string, body: ReworkRequest) {
+  return readJson<ReworkResult>(`/v1/runs/${encodeURIComponent(runId)}/rework`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
 }
 

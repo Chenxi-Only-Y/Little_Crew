@@ -28,7 +28,6 @@ from typing import Any, Mapping, Sequence
 
 from little_crew.agent.llm import LLMError, LlmClient
 from little_crew.agent.protocol import Budget, CallEnvelope, CallResult
-from little_crew.agent.crew_spec import AgentSpec, Department, ExecutionKind, Stage
 
 __all__ = [
     "DEFAULT_SECONDS_PER_SHOT",
@@ -51,7 +50,7 @@ _SYSTEM = (
 class LineProducerLlm:
     """把 `line_producer` 实现为真实 LLM 职位。"""
 
-    agent_id = "line_producer"
+    agent_id = "producer"
     capability = "production.schedule"
     produces_key = "production.schedule"
     #: 它消费**镜头表**，不是剧本
@@ -115,7 +114,7 @@ class LineProducerLlm:
         art = payload.get(self.consumes_key)
         if art is None:
             return CallResult.fail(
-                "F-INPUT", f"line_producer 需要 payload[{self.consumes_key!r}]")
+                "F-INPUT", f"制片主任需要 payload[{self.consumes_key!r}]")
         rows = self._shots(art)
         if not rows:
             return CallResult.fail("F-INPUT", "镜头表为空 —— 无法排期")
@@ -128,10 +127,10 @@ class LineProducerLlm:
                                          what="排期")
         except LLMError as e:
             return CallResult.fail(f"F-LLM-{e.kind}",
-                                   f"line_producer 调用失败: {e}",
+                                   f"制片主任调用失败: {e}",
                                    escalate=not e.retryable)
         except Exception as e:                                # noqa: BLE001
-            return CallResult.fail("F-LLM", f"line_producer 解析失败: {e}")
+            return CallResult.fail("F-LLM", f"制片主任解析失败: {e}")
         sched = normalize_schedule(
             data, shots=rows, seconds_per_shot=self.seconds_per_shot,
             seconds_per_still=self.seconds_per_still,
@@ -177,23 +176,4 @@ def normalize_schedule(data: Mapping[str, Any], *, shots: Sequence[Mapping[str, 
     }
 
 
-SPEC = AgentSpec(
-    agent_id="line_producer",
-    crew_title="制片主任",
-    crew_title_en="Line Producer",
-    department=Department.PRODUCTION,
-    stage=Stage.STORYBOARD,
-    execution=ExecutionKind.TEXT_LLM,
-    capabilities=("production.schedule",),
-    produces=("production.schedule",),
-    requires=("shot.list",),
-    task_profile="script.structured",
-    prompt_template="crew.line_producer.v1",
-    max_reasoning_steps=3,
-    real_world_duty="排期、预算、资源调配",
-    notes=("**本机约束的落点**：8 GB 显存同时只能加载一个模型，"
-           "故必须**按模型分批调度**（把所有用同一底模的镜头排在一起），"
-           "而非按镜头顺序逐个跑。"),
-)
 
-IMPLEMENTATIONS = {"llm": LineProducerLlm}

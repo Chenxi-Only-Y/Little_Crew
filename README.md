@@ -24,6 +24,15 @@ npm run dev
 
 打开 [Little Crew](http://127.0.0.1:5173/)。进入「设置 → 外置服务」，填程序路径后保存。ComfyUI、出图和配音服务点击「启动连接」，由后端识别实际端口。Blender 在白模预演时按需启动。云服务凭据在「API 服务」配置，存放于仓库外。
 
+单进程部署（后端同时托管前端构建产物）：
+
+```powershell
+npm --prefix frontend run build
+.\.venv\Scripts\little-crew.exe serve --web frontend/dist
+```
+
+然后打开 [http://127.0.0.1:8787/](http://127.0.0.1:8787/)。细节与纯静态反代见 [部署与外部服务](docs/21-部署与外部服务.md)。
+
 ## 两种制作入口
 
 | 入口 | 操作与结果 |
@@ -37,13 +46,13 @@ npm run dev
 .\.venv\Scripts\little-crew.exe episode --script 剧本.txt --render-path local --out outputs/episode
 ```
 
-整集流水线支持显式开启逐场终稿概念图。系列脚本支持全剧、分集、分类预算和 Tier3 场景上限。画布的项目列表、布局和草稿目前保存在当前浏览器。更多信息见 [职业与画布工作流](docs/24-职业与画布工作流.md)。
+整集流水线支持显式开启逐场终稿概念图。系列脚本支持全剧、分集、分类预算和 Tier3 场景上限。画布的项目列表、布局和草稿目前保存在当前浏览器。更多信息见 [职业与画布工作流](docs/23-职业与画布工作流.md)。
 
 ## 文档
 
 - [文档索引](docs/README.md)用于查找运行、开发和研究资料。
 - [部署与外部服务](docs/21-部署与外部服务.md)说明路径启动、已有服务连接、密钥和容器部署。
-- [架构总纲](ARCHITECTURE.md)和[前端规范](docs/23-前端架构与交互规范.md)说明模块边界。
+- [架构总纲](ARCHITECTURE.md)和[前端规范](docs/22-前端架构与交互规范.md)说明模块边界。
 - [当前状态、验证与待办](docs/20-待办清单.md)统一记录功能状态、证据和验证缺口。
 - [变更记录](CHANGELOG.md)保留版本历史。
 

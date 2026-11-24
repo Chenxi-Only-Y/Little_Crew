@@ -235,6 +235,9 @@ def build_parser() -> argparse.ArgumentParser:
     sv = sub.add_parser("serve", help="启动 HTTP API（对外接口）")
     sv.add_argument("--host", default="127.0.0.1")
     sv.add_argument("--port", type=int, default=8787)
+    sv.add_argument("--web", default="",
+                    help="可选：前端构建产物目录（如 frontend/dist）。"
+                         "设了它则由本服务托管工作台，单进程即可打开")
 
     sb = sub.add_parser("submit", help="提交一集（异步，返回 runId）")
     sb.add_argument("--script", default="", help="剧本文件路径")

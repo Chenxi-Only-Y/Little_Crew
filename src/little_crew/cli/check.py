@@ -123,7 +123,7 @@ def _episode_media_entry() -> None:
 
         def run(runner, *args, **kwargs):
             observed.append((runner.voice_enabled, runner.lipsync_enabled, runner.vision_review_enabled,
-                             runner.vision_max_shots, "dialogue_editor" in runner.orch._impls))
+                             runner.vision_max_shots, "audio_engineer" in runner.orch._impls))
             return EpisodeResult(runner.episode_id, ok=True)
 
         with (patch.object(HttpChannel, "available", return_value=(True, "")),

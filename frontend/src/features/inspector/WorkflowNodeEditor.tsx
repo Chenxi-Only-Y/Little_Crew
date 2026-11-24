@@ -4,9 +4,10 @@ import { uploadWorkflowFrame, type ImageServiceChoice, type NodeWorkflowResult }
 import { Button, Modal } from "../../shared/ui/primitives";
 import { statusLabel, type BoardItem } from "../../shared/workspace";
 import { workflowContracts, workflowRoleOutputs, workflowRoles } from "../canvas/nodeWorkflow";
-import { firstFrameDesigner, hasWorkflowConsumer, workflowPorts } from "../canvas/workflowContracts";
+import { roleParamDefaults, roleParamFields, type RoleParamField } from "../canvas/nodeWorkflow";
+import { firstFrameDesigner, workflowConsumers, workflowPorts } from "../canvas/workflowContracts";
 import type { CardConfig } from "../canvas/graphDraft";
-import { dependencyLabel, type InputDependency } from "../crew/dependencies";
+import { artifactHint, dependencyLabel, type InputDependency } from "../crew/dependencies";
 import type { TextModel } from "../crew/roles";
 import { WorkflowProductPreview } from "./WorkflowProductPreview";
 
@@ -34,8 +35,10 @@ export function WorkflowNodeEditor({ item, config, result, hasLinks, initialArti
 }) {
   const role = workflowRoles.find(role => role.id === item.roleId);
   const spec = item.roleId ? workflowContracts[item.roleId] : undefined;
-  const outputs = item.artifactType && spec?.legacyOutputs?.includes(item.artifactType)
-    ? [item.artifactType] : item.roleId ? workflowRoleOutputs[item.roleId] : undefined;
+  // 旧项目的 `legacyOutputs` 兼容已随旧画布一起删除（2026-11-23）：
+  // 职位节点只列契约里声明的产物，产物卡只列它自己的类型。
+  const outputs = item.roleId ? workflowRoleOutputs[item.roleId]
+    : item.artifactType ? [item.artifactType] : undefined;
   const camera = item.roleId === "camera_operator";
   const previs = item.roleId === "previs";
   const frame = !item.roleId && item.artifactType === "shot.image";
@@ -53,6 +56,49 @@ export function WorkflowNodeEditor({ item, config, result, hasLinks, initialArti
     else { setPendingOutput(undefined); onOutput(type); }
   };
   const alternatives = workflowPorts(item.roleId, item.artifactType)?.any ?? [];
+  // "这个节点到底产出什么、谁会用" —— 之前只有产物名（如「音频师方案」），
+  // 看不出内容，也看不出有没有下游。这里把说明与消费者一起算出来展示。
+  const currentOutput = pendingOutput ?? item.artifactType;
+  const outputHint = artifactHint(currentOutput || "");
+  const consumers = workflowConsumers(currentOutput);
+  const requiredConsumers = consumers.filter(consumer => consumer.required);
+  const optionalConsumers = consumers.filter(consumer => !consumer.required);
+  // 职业参数（P0）：schema 里除了"已有专门控件"之外的字段在这里渲染；
+  // 继承来的默认值显式标出来，避免"看着是空的、其实运行时用了默认"。
+  const roleParamMap = roleParamFields(item.roleId);
+  const inheritedParams = roleParamDefaults(item.roleId);
+  const handledParamKeys = new Set(["model", "prompt", "shotBudget", "shotNumber", "title", "voice"]);
+  const extraParamFields = Object.entries(roleParamMap).filter(([key]) => !handledParamKeys.has(key));
+  const renderParamField = (key: string, field: RoleParamField) => {
+    const value = params[key];
+    const label = <span>{field.label}</span>;
+    if (field.control === "switch") return (
+      <label key={key}>{label}<input type="checkbox" checked={Boolean(value)}
+        onChange={event => setParam(key, event.target.checked ? 1 : 0)} /></label>
+    );
+    if (field.control === "number") return (
+      <label key={key} title={field.help || ""}>{label}
+        <input type="number" min={field.min} max={field.max} step={field.step}
+          value={value === undefined || value === null ? "" : String(value)}
+          placeholder={field.default === null || field.default === undefined ? "" : `默认 ${String(field.default)}`}
+          onChange={event => setParam(key, event.target.value === "" ? undefined : event.target.valueAsNumber)} />
+      </label>
+    );
+    if (field.control === "select") return (
+      <label key={key} title={field.help || ""}>{label}
+        <select value={String(value ?? "")} onChange={event => setParam(key, event.target.value || undefined)}>
+          {(field.options || [""]).map(option => <option key={option} value={option}>{option || "默认"}</option>)}
+        </select>
+      </label>
+    );
+    return (
+      <label key={key} title={field.help || ""}>{label}
+        <input type="text" value={value === undefined || value === null ? "" : String(value)}
+          placeholder={field.help || ""}
+          onChange={event => setParam(key, event.target.value || undefined)} />
+      </label>
+    );
+  };
   const params = config.workflowParams ?? {};
   const shotNumber = Number(params.shotNumber ?? item.workflowShotNumber ?? 1);
   const setParam = (key: string, value: string | number | undefined) =>
@@ -125,6 +171,16 @@ export function WorkflowNodeEditor({ item, config, result, hasLinks, initialArti
               {outputs.map(type => <option key={type} value={type}>{dependencyLabel(type)}</option>)}
             </select>
           </label>}
+          {outputs.length > 1 && <p className="workflow-role-description">
+            这个职位可产出 {outputs.length} 种产物（{outputs.map(dependencyLabel).join(" / ")}）——选哪种，这个节点就产哪种。
+          </p>}
+          {outputHint && <p className="workflow-role-description">{outputHint}</p>}
+          <p className="workflow-role-description">
+            下游：{consumers.length
+              ? consumers.map(consumer => `${consumer.title}${consumer.required ? "" : "（可选）"}`).join("、")
+              : "无（终端 / 留档产物）"}
+            {consumers.length > 0 && requiredConsumers.length === 0 ? " —— 不连也能跑" : ""}
+          </p>
           {spec?.model && <label>文本模型
             <select value={params.model || ""} onChange={event => setParam("model", event.target.value || undefined)}>
               <option value="">本地规则</option>
@@ -160,18 +216,18 @@ export function WorkflowNodeEditor({ item, config, result, hasLinks, initialArti
             <input maxLength={200} placeholder="剧本中的第一个角色" value={params.title ?? ""}
               onChange={event => setParam("title", event.target.value)} />
           </label>}
-          {item.roleId === "director" && <label>镜头预算
+          {item.roleId === "producer" && <label>镜头预算
             <input type="number" min={2} max={80} placeholder="20" value={params.shotBudget ?? ""}
               onChange={event => setParam("shotBudget", event.target.value ? event.target.valueAsNumber : undefined)} />
           </label>}
-          {item.roleId === "dialogue_editor" && item.artifactType === "shot.voice" && <label>Breeze 音色
+          {item.roleId === "audio_engineer" && item.artifactType === "shot.voice" && <label>Breeze 音色
             <input maxLength={100} placeholder="服务默认音色" value={params.voice ?? ""}
               onChange={event => setParam("voice", event.target.value)} />
           </label>}
           {(item.roleId === "screenwriter" || item.roleId === "cover_designer") && <label>标题
             <input maxLength={200} value={params.title ?? ""} onChange={event => setParam("title", event.target.value)} />
           </label>}
-          {item.roleId === "composer" && <label>情绪关键词
+          {item.roleId === "audio_engineer" && <label>情绪关键词
             <input maxLength={100} value={params.text ?? ""} onChange={event => setParam("text", event.target.value)} />
           </label>}
           {image && <label>出图模型
@@ -206,6 +262,22 @@ export function WorkflowNodeEditor({ item, config, result, hasLinks, initialArti
         {(params.model || image) && <label className="workflow-script-field">{image ? "追加画面提示词" : "追加提示词"}
           <textarea rows={3} maxLength={5000} value={params.prompt ?? ""} onChange={event => setParam("prompt", event.target.value)} />
         </label>}
+        {extraParamFields.length > 0 && <>
+          <p className="workflow-role-description">
+            职业参数{Object.keys(inheritedParams).length
+              ? `（继承默认：${Object.entries(inheritedParams).map(([key, value]) => `${key}=${String(value)}`).join("、")}）`
+              : ""}——留空时用默认，填了只影响这个节点。
+          </p>
+          {extraParamFields.filter(([, field]) => !field.advanced).map(([key, field]) => renderParamField(key, field))}
+          {extraParamFields.some(([, field]) => field.advanced) && (
+            <details className="param-advanced">
+              <summary>高级参数</summary>
+              <div className="param-grid">
+                {extraParamFields.filter(([, field]) => field.advanced).map(([key, field]) => renderParamField(key, field))}
+              </div>
+            </details>
+          )}
+        </>}
         {!!dependencies?.length && <details className="workflow-input-details">
           <summary>输入与连线</summary>
           {!!alternatives.length && <p>任选一个输入：{alternatives.map(dependencyLabel).join("、")}</p>}
@@ -237,8 +309,11 @@ export function WorkflowNodeEditor({ item, config, result, hasLinks, initialArti
         if (file) void saveFrame(file);
       }} />}
     {outputs && <footer className="workflow-node-footer">
-      <span>{pendingOutput ? "请确认产物切换" : hasWorkflowConsumer(item.artifactType)
-        ? `${item.label}${hasLinks ? " · 有下游" : ""}` : "交付产物"}</span>
+      <span>{pendingOutput ? "请确认产物切换"
+        : hasLinks ? `${item.label} · 有下游`
+        : requiredConsumers.length ? `${item.label} · 待连下游：${requiredConsumers.map(consumer => consumer.title).join("、")}`
+        : optionalConsumers.length ? `${item.label} · 可选下游：${optionalConsumers.map(consumer => consumer.title).join("、")}`
+        : "终端 / 留档产物（无下游）"}</span>
       {hasLinks && <Button variant="ghost" disabled={running || !!pendingOutput} onClick={() => runNode(true)}>
         运行到下游 <ArrowRight size={14} />
       </Button>}

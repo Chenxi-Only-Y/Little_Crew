@@ -3,7 +3,7 @@ import { firstFrameDesigner, scriptPlanner } from "../../features/canvas/workflo
 import type { Board } from "../../shared/workspace";
 
 // Place branches in rows so the screenplay and video chains are readable at a glance.
-export function episodeNodeTemplate(ownedFrames = true, combinedPlanning = true): Pick<Board, "nodeWorkflow" | "items" | "edges" | "sections"> {
+export function episodeNodeTemplate(ownedFrames = true): Pick<Board, "nodeWorkflow" | "items" | "edges" | "sections"> {
   const job = (id: string, role: string, x: number, y: number, output?: string, title?: string) =>
     workflowRoleCard(role, id, { x, y }, title, output);
   const firstFrame = (id: string, y: number, sample: string, shotNumber: number) => {
@@ -12,24 +12,25 @@ export function episodeNodeTemplate(ownedFrames = true, combinedPlanning = true)
       title: `首帧设计师 · 镜头 ${number}`, workflowFrame: sample, workflowShotNumber: shotNumber }
       : workflowFrameCard(id, { x: 2440, y }, `首帧 ${number}`, sample);
   };
-  const reviews = combinedPlanning ? [job("planning", scriptPlanner, 555, 105)]
-    : [job("critique", "dramaturge", 555, 100), job("style", "story_editor", 555, 390)];
+  // 双维审读（剧情结构 + 文风）已合并成一个「剧本策划」节点；
+  // 旧的两节点画法随旧项目一起删除（2026-11-23）。
+  const reviews = [job("planning", scriptPlanner, 555, 105)];
   const items = [
     workflowStoryCard("story", { x: 30, y: 265 },
       "[场1] 末班站台\n列车驶进站台。林夏把信递给周远。\n林夏：「你终于到了。」\n周远：「我们上车再说。」\n两人走进车厢。"),
     job("draft", "screenwriter", 295, 265, "script.draft", "编剧 · 草稿"),
     ...reviews,
     job("script", "screenwriter", 820, 265, "script.final", "编剧 · 定稿"),
-    job("direction", "director", 1090, 100),
+    job("direction", "producer", 1090, 100, "episode.plan", "制片主任 · 拍摄方案"),
     job("art", "production_designer", 1360, 100),
     job("scenes", "scene_designer", 1620, 100),
     job("characters", "character_designer", 1620, 265),
     job("lights", "gaffer", 1890, 100),
     job("shots", "storyboard_artist", 2160, 265),
     job("previs", "previs", 2440, 100),
-    job("schedule", "line_producer", 2440, 225),
-    job("dialogue", "dialogue_editor", 1360, 540, "dialogue.plan"),
-    job("music", "composer", 2440, 395),
+    job("schedule", "producer", 2440, 225, "production.schedule", "制片主任 · 排期"),
+    job("dialogue", "audio_engineer", 1360, 540, "shot.voice", "音频师 · 配音"),
+    job("music", "audio_engineer", 2440, 395, "shot.music", "音频师 · 配乐"),
     firstFrame("frame:a", 570, "demo:a", 1),
     firstFrame("frame:b", 815, "demo:b", 2),
     job("camera:a", "camera_operator", 2730, 570, "shot.video", "摄影师 · 镜头 01"),

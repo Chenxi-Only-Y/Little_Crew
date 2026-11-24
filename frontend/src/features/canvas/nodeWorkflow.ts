@@ -1,20 +1,55 @@
-import type { NodeWorkflowRequest, NodeWorkflowResult, PrevisEdit, PrevisLayout } from "../../shared/api/client";
+import type { NodeWorkflowRequest, NodeWorkflowResult, PrevisEdit, PrevisLayout, WorkflowParams } from "../../shared/api/client";
 import type { Board, BoardItem, Position } from "../../shared/workspace";
+import roleParams from "../../../../contracts/role_params.json";
 import { dependencyLabel } from "../crew/dependencies";
-import { legacyReviewRoles, roleItem, roles } from "../crew/roles";
+import { roleItem, roles } from "../crew/roles";
 import { artifactCard, type CardConfig, type PrevisSession } from "./graphDraft";
 import { firstFrameDesigner, workflowContracts, workflowPorts } from "./workflowContracts";
+
+export type RoleParamField = {
+  label: string;
+  control: "text" | "number" | "switch" | "select";
+  default?: unknown;
+  min?: number;
+  max?: number;
+  step?: number;
+  advanced?: boolean;
+  help?: string;
+  options?: string[];
+  runtime?: { kind: string; key: string };
+};
+
+//: 职业级参数 schema（与后端 `contracts/role_params.json` 是同一份文件）。
+export function roleParamFields(roleId?: string): Record<string, RoleParamField> {
+  const group = roleId ? (roleParams.roles as Record<string, { group: string }>)[roleId]?.group : undefined;
+  const fields = group ? (roleParams.groups as Record<string, { fields: Record<string, RoleParamField> }>)[group]?.fields : undefined;
+  return fields ?? {};
+}
+
+//: 职业级默认值：只取 `workflow.params` 落点且默认值有意义的字段。
+//: 节点运行时会把它们合并进 `params`，节点面板里显式设置的值优先。
+export function roleParamDefaults(roleId?: string): WorkflowParams {
+  const out: WorkflowParams = {};
+  for (const field of Object.values(roleParamFields(roleId))) {
+    const runtime = field.runtime;
+    if (!runtime || runtime.kind !== "workflow.params") continue;
+    if (field.default === null || field.default === undefined || field.default === "") continue;
+    if (typeof field.default !== "string" && typeof field.default !== "number") continue;
+    out[runtime.key] = field.default;
+  }
+  return out;
+}
 
 export { workflowContracts } from "./workflowContracts";
 export const workflowRoleOutputs = Object.fromEntries(Object.entries(workflowContracts).map(([id, value]) => [id, value.outputs]));
 
-export const workflowRoles = [...roles, ...legacyReviewRoles].filter(role => workflowContracts[role.id]).map(role => {
+export const workflowRoles = roles.filter(role => workflowContracts[role.id]).map(role => {
   const spec = workflowContracts[role.id];
   return { ...role, requires: spec.required, optionalInputs: spec.optional, produces: spec.outputs, manyInputs: spec.many,
     llmConfigurable: spec.model };
 });
 
-export const placeableWorkflowRoles = workflowRoles.filter(role => !workflowContracts[role.id].legacyRole);
+export const placeableWorkflowRoles = workflowRoles;
 
 export function workflowRoleCard(roleId: string, id: string, position: Position, title?: string, output?: string): BoardItem {
   const role = workflowRoles.find(entry => entry.id === roleId)!;
@@ -114,10 +149,13 @@ export function workflowExample(): Pick<Board, "items" | "edges" | "nodeWorkflow
 function workflowNodeParams(item: BoardItem, config?: CardConfig) {
   if (!item.roleId) return;
   const params = config?.workflowParams;
+  const defaults = roleParamDefaults(item.roleId);
   const edited = params && item.roleId === firstFrameDesigner
     ? Object.fromEntries(Object.entries(params).filter(([key]) => key !== "model" && key !== "temperature")) : params;
-  return item.workflowShotNumber === undefined ? edited
-    : { ...edited, shotNumber: edited?.shotNumber ?? item.workflowShotNumber };
+  const merged = { ...defaults, ...(edited || {}) };
+  if (!Object.keys(merged).length) return undefined;
+  return item.workflowShotNumber === undefined ? merged
+    : { ...merged, shotNumber: merged.shotNumber ?? item.workflowShotNumber };
 }
 
 export function nodeWorkflowRequest(board: Board, configs: Record<string, CardConfig>): NodeWorkflowRequest {

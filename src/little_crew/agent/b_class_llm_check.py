@@ -196,8 +196,8 @@ def _integration() -> None:
 
     o2 = CrewOrchestrator(model_families={})
     o2.bind_many(default_crew_stubs())
-    o2.bind("line_producer", LineProducerLlm(client=_FakeClient({"advice": []})))
-    out2 = o2.run_stage("line_producer", "production.schedule",
+    o2.bind("producer", LineProducerLlm(client=_FakeClient({"advice": []})))
+    out2 = o2.run_stage("producer", "production.schedule",
                         {"shot.list": [{"shot_id": "S1", "scene_id": "01",
                                         "shot_size": "full",
                                         "duration_sec": 6.0}]})

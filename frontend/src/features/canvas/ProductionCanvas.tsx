@@ -23,6 +23,7 @@ type GraphNode = Node<{
   selectMember?: (id: string) => void;
   openOutput?: (id: string, port: HTMLElement) => void;
   openArtifact?: (id: string) => void;
+  togglePlan?: (toggle: string) => void;
   downstreamLinked?: boolean;
 }, "production">;
 type CanvasProps = {
@@ -45,10 +46,12 @@ type CanvasProps = {
   connectionError: (from: string, to: string) => string;
   onConnectCards: (from: string, to: string) => void;
   onRemoveLinks: (links: Array<{ from: string; to: string }>) => void;
+  readOnly?: boolean;
+  onTogglePlan?: (toggle: string) => void;
 };
 
 function ProductionNode({ id, data, selected }: NodeProps<GraphNode>) {
-  const { group, activeMember, selectMember, issue, shakeId, dependency, openOutput, openArtifact, downstreamLinked } = data;
+  const { group, activeMember, selectMember, issue, shakeId, dependency, openOutput, openArtifact, togglePlan, downstreamLinked } = data;
   const item = activeGroupMember(group, activeMember) ?? data.item;
   const title = group?.title || item.title;
   const portLabel = group?.members.find(member => member.item.id === item.id)?.label ?? title;
@@ -82,6 +85,13 @@ function ProductionNode({ id, data, selected }: NodeProps<GraphNode>) {
   const ports = openArtifact && workflowPorts(item.roleId, item.artifactType);
   const showInput = !openArtifact || !!(ports && ports.required.length + ports.optional.length);
   const summary = item.workflowCard;
+  const planToggle = item.toggle && <button type="button" role="switch" aria-checked={!item.skipped}
+    className={"plan-toggle nodrag nopan" + (item.skipped ? " plan-toggle--off" : "")}
+    title={item.toggle + (item.skipped ? " · 已跳过，点击启用" : " · 运行开关，点击关闭")}
+    aria-label={(item.skipped ? "启用" : "关闭") + item.toggle}
+    onClick={event => { event.stopPropagation(); if (item.toggle) togglePlan?.(item.toggle); }}>
+    {item.skipped ? "已跳过" : "开"}
+  </button>;
   const openMedia = openArtifact && (item.media || item.workflowAudio) && <button type="button"
     className="workflow-media-open nodrag nopan" aria-label={`完整查看${title}`} title="完整查看产物"
     onClick={event => { event.stopPropagation(); openArtifact(item.id); }}><Maximize2 size={13} /></button>;
@@ -91,7 +101,7 @@ function ProductionNode({ id, data, selected }: NodeProps<GraphNode>) {
       mediaCard && "graph-card--workflow-camera", documentCard && "graph-card--workflow-document",
       item.artifactType === "episode.master" && !!openArtifact && "graph-card--workflow-master",
       selected && (crewCard ? "graph-card--selected" : "graph-product--selected"), issue && "graph-card--invalid",
-      dependency && "graph-dependency-" + dependency].filter(Boolean).join(" ")} aria-label={title}>
+      dependency && "graph-dependency-" + dependency, item.skipped && "graph-card--plan-skipped"].filter(Boolean).join(" ")} aria-label={title}>
       {crewCard ? <div className={group ? "graph-group-crew" : "graph-crew-content"}>
         {groupPorts}
         <span className="crew-mark"><Boxes size={16} /></span>
@@ -99,11 +109,12 @@ function ProductionNode({ id, data, selected }: NodeProps<GraphNode>) {
           <div title={title}>{title}</div><small>{data.item.label}{terminal ? " · 交付件" : ""}</small>
           {item.workflowPreview && <small className="workflow-node-preview" title={item.workflowPreview}>{item.workflowPreview}</small>}
         </div>
+        {planToggle}
         <span className={"state-dot state-dot--" + data.item.status} title={statusLabel[data.item.status]} />
       </div> : <>
         <div className="graph-card-title" title={title + " · 双击聚焦预览"}>
           <Icon size={14} />
-          <span>{title}</span><span className={"state-dot state-dot--" + item.status} title={statusLabel[item.status]} />
+          <span>{title}</span>{planToggle}<span className={"state-dot state-dot--" + item.status} title={statusLabel[item.status]} />
         </div>
         <div className="graph-frame-wrap">
           {groupPorts}
@@ -155,7 +166,8 @@ const edgeId = (edge: BoardEdge) => `${edge.from}>${edge.to}`;
 const fitOptions = { padding: { x: "16px", top: "140px", bottom: "82px" } as const, maxZoom: 0.95 };
 
 function Canvas({ board, display, selected, onSelect, onOpenArtifact, onAddRole, roles, highlights, onImport, getFitPadding,
-  composer, onCreateProduct, onUploadProduct, onAddFrame, onInsertRole, onDeleteCards, connectionError, onConnectCards, onRemoveLinks }: CanvasProps) {
+  composer, onCreateProduct, onUploadProduct, onAddFrame, onInsertRole, onDeleteCards, connectionError, onConnectCards, onRemoveLinks,
+  readOnly, onTogglePlan }: CanvasProps) {
   const selectedNode = selected ? display.nodeId(selected) : null;
   const [activeMembers, setActiveMembers] = useState<Record<string, string>>({});
   useEffect(() => {
@@ -172,7 +184,7 @@ function Canvas({ board, display, selected, onSelect, onOpenArtifact, onAddRole,
   const composerSlot = useRef<HTMLDivElement>(null);
   const { fitView, screenToFlowPosition, getViewport, getNode, getNodes, setViewport, zoomIn, zoomOut } = useReactFlow<GraphNode>();
   const nodesInitialized = useNodesInitialized();
-  const fitOnOpen = useRef(!!board.nodeWorkflow && !layout.viewport && board.items.length > 0);
+  const fitOnOpen = useRef(!!(board.nodeWorkflow || readOnly) && !layout.viewport && board.items.length > 0);
   useEffect(() => {
     if (!fitOnOpen.current || !nodesInitialized) return;
     fitOnOpen.current = false;
@@ -262,6 +274,7 @@ function Canvas({ board, display, selected, onSelect, onOpenArtifact, onAddRole,
   }, [board.items, board.nodeWorkflow, createAt, openRolePicker, roles, screenToFlowPosition]);
 
   const openOutput = useCallback((id: string, port: HTMLElement) => {
+    if (readOnly) return;
     const bounds = port.getBoundingClientRect();
     const node = getNode(display.nodeId(id));
     const position = node ? {
@@ -269,7 +282,7 @@ function Canvas({ board, display, selected, onSelect, onOpenArtifact, onAddRole,
       y: node.position.y + Math.max(0, ((node.measured?.height || 0) - 56) / 2),
     } : undefined;
     chooseOutput(id, bounds.right + 10, bounds.top, position);
-  }, [chooseOutput, display, getNode]);
+  }, [chooseOutput, display, getNode, readOnly]);
 
   const [showMap, setShowMap] = useState(largeBoard);
   const [issue, setIssue] = useState<{ id: string; reason: string; nonce: number }>();
@@ -281,7 +294,7 @@ function Canvas({ board, display, selected, onSelect, onOpenArtifact, onAddRole,
   const [zoom, setZoom] = useState(layout.viewport?.zoom || 1);
   const [nodes, setNodes, onNodesChange] = useNodesState<GraphNode>(display.items.map(item => ({
     id: item.id, type: "production",
-    data: { item, openOutput, openArtifact: onOpenArtifact, downstreamLinked: board.edges.some(edge => edge.from === item.id),
+    data: { item, openOutput, openArtifact: onOpenArtifact, togglePlan: onTogglePlan, downstreamLinked: board.edges.some(edge => edge.from === item.id),
       group: display.cards.get(item.id), activeMember: portItemId(item.id), selectMember: onSelect },
     ariaLabel: display.cards.get(item.id)?.title || item.title,
     position: layout.positions[item.id] || item.position, selected: item.id === selectedNode,
@@ -319,7 +332,7 @@ function Canvas({ board, display, selected, onSelect, onOpenArtifact, onAddRole,
         return {
           ...byId.get(item.id),
           id: item.id, type: "production", ariaLabel: group?.title || item.title,
-          data: { item, openOutput, openArtifact: onOpenArtifact, downstreamLinked: board.edges.some(edge => edge.from === item.id),
+          data: { item, openOutput, openArtifact: onOpenArtifact, togglePlan: onTogglePlan, downstreamLinked: board.edges.some(edge => edge.from === item.id),
             group, activeMember: portItemId(item.id), selectMember: onSelect,
             dependency: upstream && downstream ? "both" : upstream ? "input" : downstream ? "output" : undefined,
             issue: issue?.id === item.id ? issue.reason : undefined, shakeId: issue?.id === item.id ? issue.nonce : undefined },
@@ -328,7 +341,7 @@ function Canvas({ board, display, selected, onSelect, onOpenArtifact, onAddRole,
         };
       });
     });
-  }, [display, portItemId, selectedNode, setNodes, issue, highlights, onSelect, onOpenArtifact, openOutput, board.edges]);
+  }, [display, portItemId, selectedNode, setNodes, issue, highlights, onSelect, onOpenArtifact, onTogglePlan, openOutput, board.edges]);
 
   const openInsertion = useCallback((edge: BoardEdge, x: number, y: number) => {
     const root = container.current?.getBoundingClientRect();
@@ -356,7 +369,7 @@ function Canvas({ board, display, selected, onSelect, onOpenArtifact, onAddRole,
       const output = items.get(edge.to);
       const unsuitable = board.nodeWorkflow && !!input?.artifactType && !acceptsWorkflowInput(output?.roleId, output?.artifactType, input.artifactType);
       const color = unsuitable ? "#e28a77"
-        : edge.mode ? (active ? "#e9c791" : "#ae936a") : active ? "#85d6cc" : edge.derived ? "#425762" : "#657f8c";
+        : edge.mode ? (active ? "#e9c791" : "#ae936a") : active ? "#85d6cc" : edge.derived ? "#425762" : edge.optional ? "#57707d" : "#657f8c";
       const producedLabels = produced && display.cards.get(target)?.members
         .filter(member => produced.includes(member.item.id)).map(member => member.label).join("、");
       return { id, source, target,
@@ -365,8 +378,8 @@ function Canvas({ board, display, selected, onSelect, onOpenArtifact, onAddRole,
         markerEnd: active && !produced ? { type: MarkerType.Arrow, color, width: 8, height: 8 } : undefined,
         ariaLabel: producedLabels ? "职业产出 · " + producedLabels
           : board.nodeWorkflow && input?.artifactType && output ? `${dependencyLabel(input.artifactType)} → ${output.title}${unsuitable ? " · 不兼容" : ""}`
-            : edge.derived ? "后台处理后的产物交接" : edge.mode ? "审核结果连线" : "产物连线",
-        style: { stroke: color, strokeWidth: active ? 2 : 1.4, strokeLinecap: "round", strokeDasharray: edge.mode || edge.derived || unsuitable ? "5 4" : undefined },
+            : edge.derived ? "后台处理后的产物交接" : edge.mode ? "审核结果连线" : edge.optional ? "可选输入连线（不连也能跑）" : "产物连线",
+        style: { stroke: color, strokeWidth: active ? 2 : 1.4, strokeLinecap: "round", strokeDasharray: edge.mode || edge.derived || edge.optional || unsuitable ? "5 4" : undefined },
         data: { link: edge, spread: (index - (route.length - 1) / 2) * 28,
           insert: edge.editable && !edge.mode && !unsuitable ? (x, y) => openInsertion(edge, x, y) : undefined,
           remove: edge.editable ? () => { setFocusedEdge(undefined); onRemoveLinks([edge]); } : undefined },
@@ -456,24 +469,28 @@ function Canvas({ board, display, selected, onSelect, onOpenArtifact, onAddRole,
   };
 
   return <div className="canvas-surface" ref={container} tabIndex={0} aria-label="工作画布，按 Enter 新建职业" onKeyDown={event => {
+    if (readOnly) return;
     if (event.target === event.currentTarget && event.key === "Enter" && !picker) {
       event.preventDefault();
       openRolePicker();
     }
   }} onDoubleClick={event => {
+    if (readOnly) return;
     if (event.target instanceof Element && event.target.closest(".react-flow__pane")) openRolePicker(event.clientX, event.clientY);
   }}>
     <ReactFlow<GraphNode, WorkflowEdge> nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} onNodesChange={onNodesChange}
       connectionLineComponent={ConnectionPreview} connectOnClick={false}
       fitView={!layout.viewport && !board.nodeWorkflow} fitViewOptions={fitOptions} defaultViewport={layout.viewport}
       minZoom={largeBoard ? 0.06 : 0.22} maxZoom={2} colorMode="dark" zoomOnDoubleClick={false} edgesReconnectable={false} connectionRadius={24}
-      isValidConnection={link => !!link.source && !!link.target && !connectionError(portItemId(link.source), portItemId(link.target))}
-      onConnect={({ source, target }) => onConnectCards(portItemId(source), portItemId(target))} onConnectEnd={finishConnection}
+      nodesConnectable={!readOnly}
+      isValidConnection={link => !readOnly && !!link.source && !!link.target && !connectionError(portItemId(link.source), portItemId(link.target))}
+      onConnect={({ source, target }) => { if (!readOnly) onConnectCards(portItemId(source), portItemId(target)); }} onConnectEnd={readOnly ? undefined : finishConnection}
       onEdgesDelete={links => onRemoveLinks(links.flatMap(edge => edge.data ? [edge.data.link] : []))}
       onEdgeClick={(_, edge) => { setFocusedEdge(edge.id); setPicker(undefined); onSelect(null); }}
       onEdgeMouseEnter={(_, edge) => setHoveredEdge(edge.id)}
       onEdgeMouseLeave={() => setHoveredEdge(undefined)}
       onEdgeContextMenu={(event, edge) => {
+        if (readOnly) return;
         const link = edge.data?.link;
         if (!link?.editable || link.mode) return;
         event.preventDefault();
@@ -483,10 +500,11 @@ function Canvas({ board, display, selected, onSelect, onOpenArtifact, onAddRole,
       }}
       onBeforeDelete={async ({ nodes: deleting }) => {
         if (!deleting.length) return true;
+        if (readOnly) return false;
         onDeleteCards(deleting.flatMap(node => node.data.group?.members.map(member => member.item.id) ?? [node.id]));
         return false;
       }}
-      deleteKeyCode={["Backspace", "Delete"]}
+      deleteKeyCode={readOnly ? null : ["Backspace", "Delete"]}
       onNodeClick={(_, node) => {
         setFocusedEdge(undefined);
         setPicker(undefined);
@@ -502,13 +520,13 @@ function Canvas({ board, display, selected, onSelect, onOpenArtifact, onAddRole,
       <Background variant={BackgroundVariant.Dots} gap={23} size={1.05} color="var(--lc-workspace-grid)" />
       {showMap && <MiniMap pannable zoomable className="canvas-minimap" nodeColor="#536875" maskColor="rgba(10,14,19,.55)" />}
     </ReactFlow>
-    <div className="canvas-tool-rail glass" role="group" aria-label="画布工具">
+    {!readOnly && <div className="canvas-tool-rail glass" role="group" aria-label="画布工具">
       {tools.map(({ label, icon: Icon, action }) => <Button key={label} type="button" variant="ghost" className="canvas-tool" aria-label={label}
         onClick={() => { setPicker(undefined); action(); }}>
         <span className="canvas-tool-icon" aria-hidden="true"><Icon size={17} strokeWidth={1.8} /></span>
         <span className="canvas-tool-label" aria-hidden="true">{label}</span>
       </Button>)}
-    </div>
+    </div>}
     {picker && <RolePicker key={picker.from || (insertion ? edgeId(insertion) : "roles")}
       roles={outputsPicker ? [] : downstream ? roles.filter(role => board.nodeWorkflow
         ? role.id !== storyboardArtist || !workflowShotList(board.items)
@@ -573,8 +591,9 @@ function Canvas({ board, display, selected, onSelect, onOpenArtifact, onAddRole,
       </details>}
     </div>
     {board.items.length === 0 && !picker && <p className="canvas-empty">双击画布添加职业</p>}
-    <div className="canvas-stats"><Crosshair size={13} />{board.nodeWorkflow ? `${board.items.length} 个节点` : board.sections?.length
-      ? `${board.items.filter(item => item.kind === "crew" && roles.some(role => role.id === item.roleId && !role.executionChannel)).length} 职业`
+    <div className="canvas-stats"><Crosshair size={13} />{readOnly ? `${board.items.length} 个节点 · ${board.edges.length} 条连线`
+      : board.nodeWorkflow ? `${board.items.length} 个节点` : board.sections?.length
+      ? `${board.items.filter(item => item.kind === "crew" && roles.some(role => role.id === item.roleId)).length} 职业`
       : `${display.items.filter(item => item.kind === "scene" || display.cards.get(item.id)?.members.some(member => member.item.kind === "scene")).length} 场 · ${display.items.filter(item => item.kind === "shot").length} 镜`}</div>
   </div>;
 }

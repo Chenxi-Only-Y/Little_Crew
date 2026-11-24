@@ -38,7 +38,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 
 @dataclass
@@ -160,3 +160,137 @@ def request_cancel(workdir: Any, reason: str = "") -> str:
         return str(p)
     except Exception:                                         # noqa: BLE001
         return ""
+
+
+# ---------------------------------------------------------------------------
+# 暂停/继续信号（2026-11-24）：先建画布再跑 —— 跑到阶段边界停住等人工看产物
+# ---------------------------------------------------------------------------
+# 与 CANCEL 同一套"用文件当信号"的理由：一集跑几十分钟，进程可能在另一个终端、
+# 甚至另一台机器；信号发不过去，文件系统是共享的。
+# 语义：**阶段边界**检查（不打断正在跑的模型调用），等 PAUSE 移除后继续。
+
+PAUSE_FILE = "PAUSE"
+
+
+def pause_requested(workdir: Any) -> bool:
+    """工作目录里有没有 PAUSE 文件（= 请求在下一个阶段边界停住）。"""
+    try:
+        return (Path(str(workdir)) / PAUSE_FILE).is_file()
+    except Exception:                                         # noqa: BLE001
+        return False
+
+
+def request_pause(workdir: Any, reason: str = "") -> str:
+    """建暂停标记（幂等）。返回标记路径；失败返回空串。"""
+    try:
+        p = Path(str(workdir)) / PAUSE_FILE
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(reason or "manual", encoding="utf-8")
+        return str(p)
+    except Exception:                                         # noqa: BLE001
+        return ""
+
+
+def request_resume(workdir: Any) -> bool:
+    """移除暂停标记（= 继续）。返回是否真的移除了一个标记。"""
+    try:
+        p = Path(str(workdir)) / PAUSE_FILE
+        if p.is_file():
+            p.unlink()
+            return True
+        return False
+    except Exception:                                         # noqa: BLE001
+        return False
+
+
+# ---------------------------------------------------------------------------
+# 打回信号（2026-11-24）：暂停之后，人工指定"某个产物重做"
+# ---------------------------------------------------------------------------
+# 语义：在**暂停等待期间**写 REWORK.json -> 运行在当前阶段边界停下
+# （StopRequested），随后由 API 以同一份请求 + 新随机数重开一个运行。
+# 为什么不原地回退：自动流水线是顺序执行的，回退要重排阶段、绕过检查点语义；
+# "停下 + 按同一请求重开（受影响产物换随机数）" 是同等效果里最不容易出错的做法。
+
+REWORK_FILE = "REWORK.json"
+
+
+def rework_requested(workdir: Any) -> bool:
+    """工作目录里有没有 REWORK.json（= 人工要求打回重做）。"""
+    try:
+        return (Path(str(workdir)) / REWORK_FILE).is_file()
+    except Exception:                                         # noqa: BLE001
+        return False
+
+
+def read_rework(workdir: Any) -> dict:
+    """读打回请求；没有或坏了返回空 dict（不抛）。"""
+    try:
+        p = Path(str(workdir)) / REWORK_FILE
+        if not p.is_file():
+            return {}
+        return json.loads(p.read_text(encoding="utf-8")) or {}
+    except Exception:                                         # noqa: BLE001
+        return {}
+
+
+def write_rework(workdir: Any, payload: Mapping[str, Any]) -> str:
+    """写打回请求（原子写）。返回路径；失败返回空串。"""
+    try:
+        p = Path(str(workdir)) / REWORK_FILE
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(dict(payload), ensure_ascii=False, indent=2),
+                       encoding="utf-8")
+        os.replace(tmp, p)
+        return str(p)
+    except Exception:                                         # noqa: BLE001
+        return ""
+
+
+def clear_rework(workdir: Any) -> bool:
+    """删掉打回标记（重开运行前清掉，避免它一启动就被自己的标记停住）。"""
+    try:
+        p = Path(str(workdir)) / REWORK_FILE
+        if p.is_file():
+            p.unlink()
+            return True
+        return False
+    except Exception:                                         # noqa: BLE001
+        return False
+
+
+#: 暂停**已生效**标记：runner 真正停在阶段边界时写，继续时删。
+#: PAUSE 是"请求"，PAUSED 是"已经停住了" —— 两者必须分开：
+#: 渲染阶段可能还要跑几分钟，UI 不能在只是"请求了"的时候就报"已暂停"。
+PAUSED_FILE = "PAUSED"
+
+
+def pause_effective(workdir: Any) -> bool:
+    """暂停是否**已经生效**（runner 真停在边界上等）。"""
+    try:
+        return (Path(str(workdir)) / PAUSED_FILE).is_file()
+    except Exception:                                         # noqa: BLE001
+        return False
+
+
+def mark_pause_effective(workdir: Any) -> str:
+    """runner 进入等待时调用：写 PAUSED 确认（幂等）。"""
+    try:
+        p = Path(str(workdir)) / PAUSED_FILE
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("paused", encoding="utf-8")
+        return str(p)
+    except Exception:                                         # noqa: BLE001
+        return ""
+
+
+def clear_pause_effective(workdir: Any) -> bool:
+    """runner 离开等待时调用：删 PAUSED（幂等）。"""
+    try:
+        p = Path(str(workdir)) / PAUSED_FILE
+        if p.is_file():
+            p.unlink()
+            return True
+        return False
+    except Exception:                                         # noqa: BLE001
+        return False

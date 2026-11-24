@@ -3,7 +3,7 @@
 from typing import Any
 
 from little_crew.agent.roles import script_rules as _rules
-from little_crew.agent.roles.core_crew import LEGACY_REVIEWERS
+from little_crew.agent.roles.core_crew import SCRIPT_REVIEWERS
 from little_crew.agent.roles.script_planner import ScriptPlanner
 from little_crew.agent.roles.script_rules import (
     DramaturgeRules,
@@ -23,14 +23,14 @@ __all__ = [
 
 ensure_default_plugins()
 CORE_CREW_STUBS = get_registry().default_role_factories()
-CORE_CREW_STUBS.update({agent: role.IMPLEMENTATIONS["default"] for agent, role in LEGACY_REVIEWERS.items()})
+CORE_CREW_STUBS.update({agent: role.IMPLEMENTATIONS["default"] for agent, role in SCRIPT_REVIEWERS.items()})
 
 
 def default_crew_stubs() -> dict[str, Any]:
     """构造默认剧组的规则实现，每次重新从注册表读取。"""
     ensure_default_plugins()
     factories = {**get_registry().default_role_factories(),
-                 **{agent: role.IMPLEMENTATIONS["default"] for agent, role in LEGACY_REVIEWERS.items()},
+                 **{agent: role.IMPLEMENTATIONS["default"] for agent, role in SCRIPT_REVIEWERS.items()},
                  "script_planner": ScriptPlanner}
     return {agent_id: factory() for agent_id, factory in factories.items()}
 

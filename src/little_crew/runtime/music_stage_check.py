@@ -30,7 +30,7 @@ class _BB:
 
 class _Orch:
     def __init__(self, plan=None, bound=True, ok=True, err="", raises=False):
-        self._impls = {"composer": object()} if bound else {}
+        self._impls = {"audio_engineer": object()} if bound else {}
         self.blackboard = _BB(plan)
         self._ok, self._err, self._raises = ok, err, raises
         self.calls = 0
@@ -71,7 +71,7 @@ def main() -> int:
         o = _Orch(plan={"path": str(fake), "source": "asset:bed.mp3",
                         "seconds": 9.0})
         r = MS.resolve_bed(orch=o, shots=shots, out_dir=d, ffmpeg=ff)
-        check("A1 ★★★ via=composer", r["via"] == "composer", r["via"])
+        check("A1 ★★★ via=composer", r["via"] == "audio_engineer", r["via"])
         check("A2 ★★★ source 如实来自职位", r["source"] == "asset:bed.mp3", r["source"])
         check("A3 ★★ 调了职位一次", o.calls == 1, str(o.calls))
         check("A4 ★★ 请求时长=镜头总时长", r["requestedSeconds"] == 8.0,

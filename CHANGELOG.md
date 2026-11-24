@@ -71,6 +71,128 @@ git config http.sslBackend openssl
 - 外置服务设置统一使用程序路径。ComfyUI、出图和配音按启动进程发现端口，Blender 从白模节点按需调用。非交互部署保留后端端点配置。
 - 文档统一到当前工作流，状态和待办归为一份，旧版流程图与实测记录作为历史资料保存。同步 Python 与前端应用版本。
 
+### 新增（P3：A/B 双计划对比 + 双运行编排，2026-11-24）
+
+- **
+untime/compare.py（纯函数）**：diff_plans(a,b) 比较两份计划——只比较**会执行（planned）**的节点/产物/职位，输出节点/边 delta、参数差异、跳过阶段差异、onlyA/onlyB 产物；plan_summary 给对比视图用。
+- **API**：POST /v1/compare（planOnly 只对比计划、零成本；否则两版各建一个运行、分 A/、B/ 目录、同时开跑）、GET /v1/compare/{id}（双侧状态/指标/产物）、POST .../cancel、POST .../promote（写 chosen.json）、GET /v1/compare 列表。
+- **自检**：compare_check 12 项（相同计划 identical、参数/开关/编制差异、planned-only 语义、数量 delta、空计划边界）；对外接口面新增 I21–I25（计划对比、非法参数 400、双运行两 runId、组详情、取消、提升）。
+- 说明：对比组是内存态（重启后组丢失，但两个运行仍在 
+uns.json）；两端目录分开，避免 delivery/ 互相覆盖。
+
+### 新增（P2：尾帧导出，2026-11-24）
+
+- **每个镜头导出尾帧**（项目参数 	ailFrames，默认开）：视频镜头用 FFmpeg 抽最后一帧存 delivery/tail_<shotId>.jpg；只出图的镜头**直接引用原图**，不复制；记录写 delivery/tails.json（count/frames/skipped）。
+- **失败可见**：没 FFmpeg、视频找不到、截图失败都进 skipped 并带原因；参数关掉时也记录"已关闭"，不静默少图。
+- **报告与运行页**：报告新增「尾帧导出」章节（镜头号/来源/跳过原因）；运行交付画布把尾帧作为卡片列出，可直接下载。
+- **范围调整（按你的决定）**：成本上限不做；首尾帧改为"尾帧可导出"，暂不接视频尾帧插值（部分镜头衔接够用）。
+- **仍未做**：A/B 两版（需要双计划对比 UI + 双运行编排）。
+
+### 新增（P1：后期开关 + 转场 + 参数预设，2026-11-24）
+
+- **字幕开关**（项目参数 subtitles，默认开）：关掉后不写 delivery/subtitles.srt，成片也不烧字幕；后端跑一集的字幕生成/烧录链路默认行为不变。
+- **响度归一开关**（项目参数 loudnorm，默认开）：走 
+unner.loudnorm_enabled，关掉按原始峰值混音；默认仍 -16 LUFS（EBU R128）。
+- **成片转场**（后期统筹节点的 	ransition）：cut（默认拼接）/ ade（用 ffmpeg xfade 交叉淡入淡出）。实现是真链路：结果里记 	ransition/fadeSeconds，成片时长按 fade×(段数-1) 缩短；本机 FFmpeg 实测 3 段 3.5s → 2.7s。
+- **参数预设**：schema 新增 presets（漫剧·国漫厚涂 / 写实电影感 / 快速草稿），前端「项目参数」区一键套用 + 「重置默认」；预设只引用项目级字段，由自检守护。
+- 未做（如实）：**首尾帧**（视频通道还没有尾帧消费）、**成本上限**（还没有运行时预算闸）、**A/B 两版**（需要双计划对比 UI + 双运行编排）——列为后续。
+
+### 新增（P0 第二批：节点级参数 + 文本温度 + 报告参数，2026-11-24）
+
+- **补上真正会被消费的节点级参数**（先补运行时、再加控件，避免假控件）：
+  - 图像：width/height/steps/seed/negativePrompt —— 节点执行器本来就接受（RoleRun.image 白名单），现在 schema/前端可调；
+  - 视频：motion（静止/推近）—— 摄影节点按它覆盖缩放；
+  - 音频：instruction（情绪/语气）+ seed（换种子=重新合成）—— 对白节点已传给 synth_with_pauses；
+  - 文本：	emperature —— 节点文本模型调用本来就接收（workflow_role_client），现在 schema/前端可调。
+- **项目级文本温度**：	extTemperature（0–2）翻译成所有文本岗位的 crewLlm.temperature 默认值，单岗位显式设置优先。
+- **节点面板**：除已有专门控件外的职业参数自动渲染；高级参数 折叠（宽高/步数/种子/负面词/温度/合成种子/单句字数），并标出"继承职业默认"。
+- **画布请求带职业默认**：
+odeWorkflowRequest 会把职业级默认值合并进节点 params（显式值优先），默认值真的生效。
+- **参数进报告**：交付写入 delivery/params.json（项目参数 + 各岗位 crewLlm），报告页新增「参数」章节；没有参数记录时说明"全部走默认"。
+
+### 新增（P0 第一批：参数 schema + 项目参数端到端，2026-11-24）
+
+- **contracts/role_params.json**：职业参数 schema（P0）。项目组 8 个字段（全局画风、主渲染模型、目标镜头数/时长、剧本阈值、封面/视觉抽检/配音开关）+ 文本/图像/视频/音频/后期 5 个职业组 + 17 个职位的组映射。每个字段声明 
+untime.kind/key，**只声明后端确实读取的参数**——假控件从数据层就不允许出现。
+- **
+untime/role_params.py + 
+ole_params_check.py（15 项自检，已进全量套件）**：加载/校验/翻译；守门员是 B1——schema 里每个 pisode.body/workflow.params/
+ode.field 键必须在 server.py/节点执行器里真的被读取，否则套件红。
+- **API**：GET /v1/params/schema 返回 schema；POST /v1/plan 接受 params 并在计划里回显 params/paramsApplied；POST /v1/episode 校验 params（未知键/越界/类型错 → 400），再翻译成请求字段；显式请求体同名字段优先，默认值不覆盖用户选择。
+- **前端**：运行本集弹窗新增「项目参数」区（按 schema 生成：常用 + 「高级参数」折叠，字段带说明），预览计划与提交运行都会带上参数；计划预览显示"参数 N 项"。
+- **进度说明**：三层继承里"项目 → 单集"已通；"职业默认 → 节点覆盖"与节点级 P0 控件（温度、seed/负面词、运镜/首尾帧、语速/情绪、转场/字幕/响度等）需先补运行时消费，不做假控件。
+
+### 变更（对白计划并入对白音轨，画布产物 3 → 2，2026-11-24）
+
+- udio_engineer 不再把 dialogue.plan 作为画布产物：它是「对白音轨」的内部中间产物（逐句时间/情绪方案），单独成节点既不能交付、又让界面变成"3 选 1"看不懂。合并后音频师仍是两个节点：配音（shot.voice，内部先算计划再 TTS）+ 配乐（shot.music）。
+- 契约：udio_engineer.outputs = [shot.voice, shot.music]；shot.voice variant 的必选输入改为 script.final（对白音轨离不开剧本），去掉 dialogue.plan 可选输入。名册 produces、CODE_CONSUMED、画布执行器、计划画布、前端名册面板同步。
+- 效果：产物图 26 → **25 节点**（全编制），产物选项中文化说明保留；"为什么 3 个"不再存在。
+
+**参数映射审计结论**（脚本 附加脚本/scripts/20261124_参数映射审计.py）：节点面板 15 个控件**全部**被运行时消费（无假控件）；真正的问题是**缺 UI** —— 后端已有 22 项参数/选项（渲染模型、画风、角色锚点、剧本阈值、目标镜头数/时长、设定板风格/质检、场景卡/概念图/空间视图、视觉抽检模型/上限、口型风格、封面标题/样式、相机焦距/光圈/机身、造型版本表等）还没有节点入口，这是 P0 要补的清单。
+
+### 修复（节点面板把"产出什么/谁在用"说清楚，2026-11-24）
+
+- **产物名不再含糊**：dialogue.plan 的显示名从「音频师方案」改成「对白计划」；新增产物说明表（rtifactHint），节点面板选中产物后显示"它会产出什么"。
+- **多产物职位解释清楚**：音频师在契约里有 3 个产物（对白计划 / 对白音轨 / 配乐），下拉框标注"这个职位可产出 N 种产物——选哪种就产哪种"，避免"为什么有 3 个"。
+- **"没有下游"的误解**：节点底部与面板新增下游说明。按契约区分**必选下游**（不连跑不了）与**可选下游**（不连也能跑，如对白音轨/配乐 → 后期统筹 · 成片）；没连接时不再显示空白，而是「可选下游：后期统筹 —— 不连也能跑」或「待连下游：…」或「终端 / 留档产物（无下游）」。
+
+### 修复（前端连通性审计，2026-11-24）
+
+- **前端兜底名册与契约漂移 4 处**（`frontend/src/features/crew/roles.ts` 的 `groups`）：`scene_designer` 漏 `scene.image`、`post_production` 漏 `episode.master`（空白画布上加不出这两个产物）；`continuity_supervisor` 多 `continuity.sheet`/`qc.report`、`storyboard_artist` 多 `shot.breakdown`（契约已删的旧产物仍出现在面板里）。已按 `contracts/workflow_contracts.json` 对齐，并修正"必须与后端 19 职位一致"的过期注释。
+- **计划画布的可选依赖线以前和必选线长得一样**：`BoardEdge`/`PlanEdge` 增加 `optional`，计划映射带上它；画布把可选输入画成**虚线**并注明"可选输入连线（不连也能跑）"，避免误以为必选。
+- **前端连通审计可复跑**：`附加脚本/scripts/前端连通审计_entry.ts`（esbuild 打包后在 Node 里直接跑真实的 TS 映射函数，数据取自 `/v1/plan`）：模板图 23 节点/42 边无孤立、计划 26 卡片/52 边端点全落卡、17 职位端口自洽、运行图前缀/打回目标正确、名册面板 = 契约 —— **58 项全过**。
+
+### 修复（工作流上下游连通性审计，2026-11-24）
+
+- **计划画布把可选输入也连上**：`canvas_plan` 的边原来只画 `required`，导致 `source.novel`、审片、对白计划、音频轨这些"可选输入"节点在计划画布上**悬空**（用户看到的"没连通"）。现在 optional 输入也画边并标 `optional:true`；产物图从 21 条边 → 65 条，26 个节点里除终端证据链外全部可从 `source.novel` 走到。
+- **清掉契约里的幽灵引用**：`screenwriter.optional` 里早已没人产出的 `script.critique` / `style.guard`（剧本顾问/文学策划已并入剧本策划）；`storyboard_artist` 下旧画布的 `shot.image` variant；`review_board.optional` 里的旧产物 `shot.breakdown`。这些引用会让"可选输入"永远连不上。
+- **连通性回归守护**：`plan_check` 增加 G1–G3（除交付证据链外每个节点可从来源走到且非孤岛、来源节点有出边、契约无幽灵引用），条数 22 → 25；审计脚本 `附加脚本/scripts/20261124_工作流连通性审计.py` 可复跑。
+- 审计结论：**职位图**按代码通道（成片/证据链）分成 3 组属设计（不是断连）；**产物图**只有 `channel:delivery.evidence`（终端证据汇总）单独成组，其余全部连通；模板 22 节点 40 连线均有连接。
+
+### 修复（复盘第二轮：把"还没修的"补齐，2026-11-24）
+
+- **按镜打回打通**：`GET /v1/runs/{id}/graph` 返回本集镜头清单 `shots:[{id,title}]`（来自 `delivery/episode.master.json`）；`rework` 支持 `shots`，只给被打回镜头的 IR 加 `attempt`，其余镜头命中缓存；前端打回弹窗可多选镜头（不选 = 全部）。
+- **音频打回真的会变**：`rework` 打回 `shot.voice`/`dialogue.plan`/`shot.music` 时给 TTS 换种子（`seed_cast_map` → `voice_track` 的 `synth(seed=...)`），不再"同文本原样重合成"。
+- **报告页显示人工干预**：交付写入 `delivery/human_control.json`（打回对象/备注/复用阶段/重算阶段/缓存命中/省下秒数），报告页新增「人工干预与续跑」章节；没干预时写明"无人为介入"，不静默留白。
+- **端到端集成测试**：新增 `tests/test_human_control_e2e.py`（真实 `EpisodeRunner._mark` 暂停等待/打回停止 + 真实 `stage_checkpoint` → `stage_resume.payload` → `mark_rework_shots` → 音频换种子），补上"路由级 stub 测不到热路径"的缺口；注册进全量套件。
+- **视角徽标**：计划页标「产物视角」、运行页标「职位视角」，对应接口返回的 `view` 字段。
+
+### 修复（人工干预控制面复盘，2026-11-24）
+
+- **暂停语义拆开**：`PAUSE`（请求）与 `PAUSED`（runner 真正停在边界上等）两个文件；`GET /v1/runs/{id}` 与 pause/resume 响应分别给 `pauseRequested` / `paused`。UI 不再在渲染中途谎报"已暂停"，改为"暂停请求已提交，等待当前阶段跑到边界…"。
+- **打回超时撤销标记**：等不到阶段边界时清掉 `REWORK.json` 再 409，消除"标记在、运行已结束、重试被拒"的死状态。
+- **原始请求按 runId 存**：`runs/<runId>.request.json`（兼容旧路径）；同目录重跑/重开不再覆盖旧 run 的请求，打回旧 run 不会重放新请求。
+- **版本留痕**：打回前把上一版 `delivery/` 以**硬链接**归档到 `revisions/<时间>/`（不可用时退化为文件清单，不复制大文件），`meta.json` 记录这次打回的产物/备注/续跑信息。
+- **按镜打回**：`rework` 支持 `shots`——只给被打回镜头的 IR 加 `seedDerivation.attempt`，IR 变 → 缓存 miss → 只重渲这几镜，其余镜头命中缓存；不再用"整集换种子"的粗粒度做法。
+- **人工介入进事件与结果**：pause/resume 发 run 事件；打回事件带目标与"只重跑受影响段/完整重跑"；运行结果里带 `rework`（applied/shots/mode）与 `resume`（from/reusedStages/recomputeStages），报告可回答"这版是打回来的第几版、重跑了哪些段"。
+- **两套画布粒度标清楚**：计划 `view:"artifact"`（产物视角），运行图 `view:"position"`（职位视角）。
+
+### 新增（先建画布再跑，2026-11-24）
+
+- `POST /v1/plan` 返回**计划画布**（`canvas.plan`）：一个职位的一个产物一个节点，含依赖边、阶段分组、会被跳过的阶段/职位、计划 hash；不跑任何模型。合并后的制片主任/音频师仍按「一个职业一个产物」展开成多个节点。
+- **计划可编辑**：带开关的节点（封面/配音/角色设定板/逐场概念图）可在画布上打开或关闭；`POST /v1/episode` 可带 `plan`，服务端校验**依赖闭合**（关掉了别人还需要的产物 → 400，不等到跑到一半）后转成运行选项，并把 `plan.json` 落到工作目录供对账。
+- **实时进度**：`GET /v1/runs/{id}/graph` 按工作目录证据现算图（done/pending/skipped），运行中轮询即可看到跑到哪、产了什么。
+- **人工暂停**：`POST /v1/runs/{id}/pause`、`/resume` 用 `PAUSE` 标记在**阶段边界**停住等人工看产物（等待期间仍可取消），任务详情带 `paused` 字段。
+- **暂停后打回重做**：`POST /v1/runs/{id}/rework`（`{artifacts/roles, note}`）——写 `REWORK.json`，暂停中的运行在阶段边界停下；随后用落盘的 `run.request.json` 在同一工作目录重开一个运行（`rework.json` 留痕，返回新 `runId` 与"从哪个阶段重做"）。前端可在运行图上对单个节点点「打回」。不做原地回退：原地回退要重排阶段、绕开门禁与检查点语义，这条路径等价且不容易出错。
+- **按阶段续跑（打回只重跑受影响段）**：`POST /v1/episode` 支持 `from`（`script/storyboard/previs/render/voice/mix/final`），读 `checkpoint/stages.json` 把已有阶段产物作为 `resume_data` 复用（剧本/分镜/白模不再重算）；输入指纹（集号+剧本哈希+选项）或前置阶段不满足时 **400**，不静默整跑。`rework` 会自动选可续跑的最晚阶段并在响应里给 `resumed / checkpointStage / reusedStages / recomputeStages`；"从音频/合成阶段重做"不再改动图像（图命中缓存）。
+- 前端：新建单集可「预览计划 / 按计划运行」，计划画布可点开关、显示 warnings 与跳过项；运行页按实时图刷新状态并显示暂停/继续。
+- 边界：计划只决定跑哪些阶段/职位与开关，**不重排阶段顺序**（重排会绕开门禁、预算预占与检查点，属另一件大改）。
+
+### 修复（文件层次与前后端边界，2026-11-23）
+
+- **职位合并（名册 19 → 17）**：**导演助理 + 制片主任 → 制片主任**（`producer`，部门改到制片组；L1 决策层改由 `AgentSpec.decision` 显式声明，不再由「导演组」推导）；**对白剪辑 + 作曲 → 音频师**（`audio_engineer`，配音与配乐按 variant 分派）。两者都保持「一个职业多个产物」，**画布按一个职业一个产物出多个节点**（拍摄方案 / 排期、配音 / 配乐）；契约用 `variants` 分别声明各自的必需输入。`director` / `line_producer` / `dialogue_editor` / `composer` 四个旧 ID 一并删除，旧画布数据不迁移。
+- 前后端共享契约移到根 `contracts/workflow_contracts.json`：后端运行期与前端构建期读**同一份**，不再由前端 `import` 后端包内文件。`pyproject.toml` 用 `force-include` 打进 wheel，镜像里 `COPY contracts/`。
+- 后端不再读 `frontend/`：画布演示帧改从 `assets/demo/` 取，前后端各留用途不同的样例副本，互不引用。
+- `.gitignore` 的兜底规则锚到根（`/ComfyUI*/`、`/comfyui*/`、`/loras/`）。原来裸的 `comfyui*/` 会匹配任意深度，把 `research/comfyui-internals/` 整目录吞掉 —— docs/01 与 `capability/comfy_interfaces.py` 引用的 ComfyUI 源码快照因此在仓库里"引用在、证据不在"。该目录改为显式忽略源码、入库 README。
+- `review/voice_check.py` 改名 `review/voice_metrics.py`：它是库模块，不是自检脚本，`_check` 后缀会让人误判成"漏登记的套件"。
+- 架构守卫新增三条：`.gitignore` 裸规则作用范围、前后端边界（后端不读 `frontend/`、前端 import 不越界、契约只此一份）、`*_check.py` 命名契约（有 `main()`、打印结果、登记在 `run_all.py`）。规则与判定依据见新增的 [文件层次与前后端边界规范](docs/24-文件层次与前后端边界规范.md)。
+- 文档编号重排为**分组连续**：`0x` 立项与既有设计、`1x` 答辩与论文、`2x` 现行工程、`附录 A/B`。`12-答辩一页纸`→`10`、`22-论文实验章`→`11`、`23-前端架构与交互规范`→`22`、`24-职业与画布工作流`→`23`、`附录B-实验与审计`→`附录A`、`附录C-成本测算`→`附录B`，同步 61 处引用。`docs/README.md` 重写为索引 + 编号规则，架构守卫新增 `_check_docs_numbering()`（组内不留空号、附录从 A 连续、每份文档必须进索引、文件名不带年份）。`CHANGELOG` 与 `research/` 里的旧编号作为历史保留。
+- 补上 `frontend/dist/` 的部署路径：`little-crew serve --web <dir>` 由后端托管前端构建产物（`python -m little_crew.api --web` 同义）。只兜底非 `/v1` 的 GET，深链回退 `index.html`、带后缀的缺失文件仍 404、越界拒绝、`index.html` 不缓存而 `/assets/*` 长缓存。`api/surface_check` 新增 H1–H8 守这些边界；`frontend/dist` 依旧不入库。
+- `config/project.toml` 的 `[gates.scoring]` 与代码对齐（权重 0.40/0.25/0.25/0.05/0.05、阈值 65、维度名 `feasibility`），新增 `cli/project_toml_check.py`（8 项）锁住"记录值 = 代码常量"，防止它继续作为会误导人的文档存在。是否把 TOML 真正接入运行期仍未决定（见 docs/24 §7 第 6 项）。
+- 修两条陈旧用例与两处依赖机器状态的自检：`tests/test_agent_collab.py` 的职位名与协作关系按 0.9.0 名册更正（导演助理 / 剧本策划 / 首帧设计师，旧审读并入剧本策划且只剩 `LEGACY_REVIEWERS`）；`agent/critic_llm_check` 的产出键判据补上 `LEGACY_REVIEWERS` 并新增 D10a 断言旧职位不在名册；`runtime/studio_check` E7 改为**自己制造**"没配 Blender"的条件（原来靠本机配置，配了 Blender 的机器必红）；`tests/test_e2e_comfy.py` 真机没跑完时输出 `结果：SKIP` 而不是"13/13 通过"。全量套件在 `D:\Python` 解释器上由 11 红降为 0 红（1 项跳过）。
+- 删除全部旧项目兼容层（旧画布一代）：`frontend/src/app/workspace/episodeWorkflow.ts`（含 10 个从未被后端实现的 `workflow_*` "执行通道"节点，提交必 400）、前端 fallback 里的旧职位与 `currentRoleTitle` 旧标题改写、契约里的 `legacyRole`/`legacyOutputs`、`workflow_*` 通道节点定义。浏览器里的旧项目/草稿/布局不迁移（存储键版本 1→2），旧数据自然失效。`storyboard_artist → shot.image` 这一历史产物也不再接受，首帧只由 `first_frame_designer` 产出。
+- 澄清并改名：`dramaturge`（剧本顾问）/ `story_editor`（文学策划）**不是旧职位残渣**，而是**剧本审读者**（`orchestrator` 的 `script.draft` 审查者就是它们，`script_planner` 合并两份意见）。`LEGACY_REVIEWERS` → `SCRIPT_REVIEWERS`，注释写明"别当兼容删掉"。
+
 ## [0.8.6] — 2026-11-18（**文档整理：删过期附录、合并重复、统一"20 职业"口径**）
 
 ### 为什么做

@@ -61,7 +61,7 @@ class _FakeClient:
 
 
 def _env(payload: dict[str, Any]) -> CallEnvelope:
-    return CallEnvelope.root("director", "episode.direct", payload,
+    return CallEnvelope.root("producer", "episode.direct", payload,
                              Budget.unlimited(), callee_kind="agent")
 
 
@@ -72,7 +72,7 @@ def _contract() -> None:
     print()
     print("A. 契约")
     d = DirectorLlm(client=_FakeClient({}))
-    check("A1 agent_id 与名册一致", d.agent_id == "director", d.agent_id)
+    check("A1 agent_id 与名册一致", d.agent_id == "producer", d.agent_id)
     check("A2 capability 是 episode.direct",
           d.capability == "episode.direct", d.capability)
     check("A3 消费的是剧本（不是自己的产物）",
@@ -204,15 +204,15 @@ def _integration() -> None:
                                     "focus": "犹豫"}], "motifs": []})
     o = CrewOrchestrator(model_families={})
     o.bind_many(stubs)
-    o.bind("director", DirectorLlm(client=fake))
-    out = o.run_stage("director", "episode.direct",
+    o.bind("producer", DirectorLlm(client=fake))
+    out = o.run_stage("producer", "episode.direct",
                       {"script.draft": TEXT})
     check("E1 ★ 导演能被编排器驱动（契约接错会在这里暴露）",
           out.ok, str(getattr(out, "error", ""))[:100])
     plan = o.blackboard.value("episode.plan")
     check("E2 产物落到 episode.plan 键", plan is not None,
           str(type(plan).__name__))
-    check("E3 归属记在 director 名下", o.owner_of("episode.plan") == "director",
+    check("E3 归属记在 director 名下", o.owner_of("episode.plan") == "producer",
           str(o.owner_of("episode.plan")))
 
 

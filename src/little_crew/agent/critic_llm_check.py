@@ -79,7 +79,7 @@ def _coverage() -> None:
     crew = build_critic_crew()
     check("A2 build_critic_crew() 全量构造", len(crew) == 4, str(len(crew)))
     try:
-        CriticLlm("director")
+        CriticLlm("producer")
         check("A3 ★ 非审查职位被拒绝（B 类产物是结构化计划，不该混进来）", False)
     except ValueError:
         check("A3 ★ 非审查职位被拒绝（B 类产物是结构化计划，不该混进来）", True)
@@ -222,9 +222,20 @@ def _call_path() -> None:
     # -> 整轮审查作废为 ESCALATE。
     #
     # ⚠️ D2 抓不到它（story_editor 的能力名与产物名相同）—— 所以必须逐职位查。
+    from little_crew.agent.roles.core_crew import SCRIPT_REVIEWERS
     from little_crew.agent.roster import DEFAULT_ROSTER
 
+    # 2026-11-23 更正：`story_editor` / `dramaturge` 自 B1 起不在名册（并入剧本策划），
+    # 但**它们仍是真实执行路径** —— SPEC 在 `SCRIPT_REVIEWERS` 里，编排器按它取契约。
+    # 判据不变（产出键必须落在**声明**的 produces 里），只是契约的来源多了一处；
+    # 同时断言这两者确实不在名册里，免得"漏登记"被这条宽松判据掩盖。
     produces_of = {a.agent_id: tuple(a.produces) for a in DEFAULT_ROSTER}
+    reviewer_ids = set(SCRIPT_REVIEWERS)
+    produces_of.update({aid: tuple(r.SPEC.produces)
+                        for aid, r in SCRIPT_REVIEWERS.items()})
+    check("D10a 剧本审读者不在名册（执行路径仍用它们）",
+          not (reviewer_ids & {a.agent_id for a in DEFAULT_ROSTER}),
+          str(sorted(reviewer_ids)))
     stray: list[str] = []
     for aid in CRITIC_CHECKS:
         cc = CriticLlm(aid, client=_FakeClient({"issues": []}))

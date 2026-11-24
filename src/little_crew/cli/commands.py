@@ -358,7 +358,7 @@ def cmd_episode(args: Any) -> int:
     try:
         media_options(voice=voice, vision_review=vision, vision_max=vision_max,
                       lipsync=bool(getattr(args, "lipsync", False)))
-        llm_roles = ("director", "previs", "art", "scene", "schedule", "gaffer", "compliance", "critics", "qc")
+        llm_roles = ("producer", "previs", "art", "scene", "schedule", "gaffer", "compliance", "critics", "qc")
         selected_llm = [f"--llm-{name}" for name in llm_roles if getattr(args, f"llm_{name}", False)]
         if selected_llm and not getattr(args, "llm", False):
             raise ValueError(f"{'、'.join(selected_llm)} 需要 --llm")
@@ -478,7 +478,7 @@ def cmd_episode(args: Any) -> int:
     from little_crew.runtime import crew_profile as _cp
 
     requested_roles = [role for enabled, role in (
-        (voice, "dialogue_editor"), (qc, "continuity_supervisor"),
+        (voice, "audio_engineer"), (qc, "continuity_supervisor"),
         (getattr(args, "llm_previs", False), "previs")) if enabled]
     _crew = _cp.resolve(
         feature_roles=requested_roles,
@@ -528,7 +528,7 @@ def cmd_episode(args: Any) -> int:
     if voice:
         from little_crew.agent.roles import role_implementation
 
-        _stubs["dialogue_editor"] = role_implementation("dialogue_editor", "rules")()
+        _stubs["audio_engineer"] = role_implementation("audio_engineer", "rules")()
     _cp.apply_to_stubs(_stubs, _crew)
     orch.bind_many(_stubs)
 
@@ -701,14 +701,20 @@ def _http_json(url: str, *, method: str = "GET",
 
 
 def cmd_serve(args: Any) -> int:
-    from little_crew.api.server import serve
+    from little_crew.api.server import ApiServer, serve
 
     import threading as _th
 
-    httpd = serve(host=args.host, port=args.port)
+    web = str(getattr(args, "web", "") or "")
+    httpd = serve(host=args.host, port=args.port, api=ApiServer(
+        host=args.host, port=args.port, web_root=web or None))
     print(f"  启动 API：http://{args.host}:{args.port}")
     print("  端点：POST /v1/episode · GET /v1/runs/{id} · "
           "GET /v1/runs/{id}/artifacts · GET /v1/capabilities")
+    if web:
+        print(f"  工作台：http://{args.host}:{args.port}/   （静态目录 {web}）")
+    else:
+        print("  工作台：未托管（前端请 `npm run dev`，或用 --web frontend/dist）")
     print("  Ctrl-C 退出")
     # ⚠️ `serve()` 是给测试用的（后台线程起完就返回）；CLI 必须**阻塞住**，
     # 否则进程打印两行就退出，客户端连不上（2026-11-11 实测）。

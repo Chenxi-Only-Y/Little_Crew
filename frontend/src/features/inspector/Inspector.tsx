@@ -16,8 +16,8 @@ export function NodeDetails({ item, linked, onSelect, inputs, showDescription = 
       {children}
       {showDescription && item.description && <p>{item.description}</p>}
       <dl className="facts">
-        <div><dt>{item.kind === "crew" && !item.executionChannel ? "部门" : "类型"}</dt><dd>{item.label}</dd></div>
-        {item.roleId && !item.executionChannel && <div><dt>职位 ID</dt><dd>{item.roleId}</dd></div>}
+        <div><dt>{item.kind === "crew" ? "部门" : "类型"}</dt><dd>{item.label}</dd></div>
+        {item.roleId && <div><dt>职位 ID</dt><dd>{item.roleId}</dd></div>}
         <div><dt>状态</dt><dd>{statusLabel[item.status]}</dd></div>
         {item.facts?.map(fact => <div key={fact.name}><dt>{fact.name}</dt><dd>{fact.value}</dd></div>)}
         <div><dt>节点 ID</dt><dd>{item.id}</dd></div>

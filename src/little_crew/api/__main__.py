@@ -38,9 +38,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--host", default="127.0.0.1",
                    help="监听地址（默认 127.0.0.1；服务无鉴权，勿轻易改）")
     p.add_argument("--port", type=int, default=8787, help="监听端口")
+    p.add_argument("--web", default="",
+                   help="可选：前端构建产物目录（如 frontend/dist）。"
+                        "设了它 / 与静态资源由本服务托管，单进程即可打开工作台")
     args = p.parse_args(argv)
 
-    api = ApiServer(host=args.host, port=args.port)
+    api = ApiServer(host=args.host, port=args.port, web_root=args.web or None)
     httpd = serve(host=args.host, port=args.port, api=api)
     base = f"http://{args.host}:{args.port}"
 

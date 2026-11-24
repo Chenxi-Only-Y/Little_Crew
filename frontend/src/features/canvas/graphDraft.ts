@@ -65,11 +65,12 @@ export type CanvasDraft = {
   workflowRun?: { request: string; result: NodeWorkflowResult; nodeRequests?: Record<string, string> };
 };
 
-const storageKey = "lc-workspace-drafts:1";
+// 同上：旧草稿（可能含已删除的职位 id）不再读取。
+const storageKey = "lc-workspace-drafts:2";
 const empty: CanvasDraft = { items: [], links: [], configs: {} };
 
 type CanvasLayout = { positions: Record<string, Position>; viewport?: Viewport };
-export const canvasLayoutKey = (boardId: string) => `little-crew:canvas:1:${boardId}`;
+export const canvasLayoutKey = (boardId: string) => `little-crew:canvas:2:${boardId}`;
 
 export function readCanvasLayout(boardId: string): CanvasLayout {
   try {
@@ -124,7 +125,7 @@ export function resolveImageSettings(config: CardConfig, owner: CardConfig) {
 
 export function productKind(roleId?: string): "scene" | "shot" | undefined {
   if (roleId === "scene_designer") return "scene";
-  if (roleId && ["character_designer", "cover_designer", "workflow_render"].includes(roleId)) return "shot";
+  if (roleId && ["character_designer", "cover_designer", "first_frame_designer"].includes(roleId)) return "shot";
 }
 
 export function roleArtifactTypes(role?: CrewRole): string[] {

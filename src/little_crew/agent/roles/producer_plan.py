@@ -18,7 +18,7 @@
 
 **`shotBudget` 是最关键的一项**：分镜师现在自己决定每场几个镜头，
 而"一场只给一个镜头"或"一场给八个镜头"都是失控。导演先定预算，
-分镜在预算内分配 —— 这是导演助理在工作流里提供的拍摄规划。
+分镜在预算内分配 —— 这是制片主任在工作流里提供的拍摄规划。
 
 ## 边界
 
@@ -31,7 +31,6 @@ from typing import Any, Mapping
 
 from little_crew.agent.llm import LLMError, LlmClient
 from little_crew.agent.protocol import Budget, CallEnvelope, CallResult
-from little_crew.agent.crew_spec import AgentSpec, Department, ExecutionKind, Stage
 
 __all__ = [
     "DEFAULT_TOTAL_SHOTS",
@@ -43,7 +42,7 @@ __all__ = [
 DEFAULT_TOTAL_SHOTS: int = 20
 
 _SYSTEM = (
-    "你是导演助理，依据剧本和导演给定的创作要求拟定单集拍摄方案。"
+    "你是制片主任，依据剧本和导演给定的创作要求拟定单集拍摄方案。"
     "你不做剧本改写和具体分镜。"
     "按现有场次提出基调、节奏、每场镜头预算和必须保留的拍摄重点。"
 )
@@ -55,7 +54,7 @@ class DirectorLlm:
     `impl(*, envelope, runtime) -> CallResult` —— 与其他职位同一契约。
     """
 
-    agent_id = "director"
+    agent_id = "producer"
     capability = "episode.direct"
     #: **产物要落在名册声明的 `produces` 键下**（`episode.plan`），
     #: 不是 capability 名（`episode.direct`）。
@@ -128,7 +127,7 @@ class DirectorLlm:
         payload = dict(envelope.payload or {})
         if not payload.get(self.consumes_key):
             return CallResult.fail(
-                "F-INPUT", f"director 需要 payload[{self.consumes_key!r}]")
+                "F-INPUT", f"制片主任需要 payload[{self.consumes_key!r}]")
         text = (payload[self.consumes_key]
                 if isinstance(payload[self.consumes_key], str)
                 else _as_text(payload[self.consumes_key]))
@@ -144,10 +143,10 @@ class DirectorLlm:
                                          what="导演阐述")
         except LLMError as e:
             return CallResult.fail(f"F-LLM-{e.kind}",
-                                   f"director 调用失败: {e}",
+                                   f"制片主任调用失败: {e}",
                                    escalate=not e.retryable)
         except Exception as e:                                # noqa: BLE001
-            return CallResult.fail("F-LLM", f"director 解析失败: {e}")
+            return CallResult.fail("F-LLM", f"制片主任解析失败: {e}")
 
         try:
             plan = normalize_plan(data, total_shots=self.total_shots)
@@ -321,24 +320,4 @@ def _as_text(art: Any) -> str:
     return str(art or "")
 
 
-SPEC = AgentSpec(
-    agent_id="director",
-    crew_title="导演助理",
-    crew_title_en="Assistant Director",
-    department=Department.DIRECTOR,
-    stage=Stage.SCRIPT,
-    execution=ExecutionKind.TEXT_LLM,
-    capabilities=("episode.direct",),
-    produces=("episode.plan",),
-    # 单集规划发生在资产、分镜和出图之前。
-    requires=("script.final",),
-    consumes=("script.draft", "script.revise", "script.planning", "character.design", "scene.design", "continuity.check", "shot.list", "shot.first_frame", "production.schedule", "shot.video", "shot.voice", "shot.music", "review.board", "compliance.check", "lighting.plan"),
-    task_profile="script.structured",
-    prompt_template="crew.director.v1",
-    max_reasoning_steps=8,
-    real_world_duty="根据终稿剧本拟定每场的镜头预算、节奏和拍摄重点",
-    notes=("单集规划可提供默认机位和光学参数。"
-           "工作流编排由 CrewOrchestrator 执行，景别与运镜由分镜师安排。"),
-)
 
-IMPLEMENTATIONS = {"llm": DirectorLlm}

@@ -79,7 +79,7 @@ def main() -> int:
     # ==================================================================
     # A. 剧组名册
     # ==================================================================
-    check("A1 名册为 19 个剧组职位", len(DEFAULT_ROSTER) == 19,
+    check("A1 名册为 17 个剧组职位", len(DEFAULT_ROSTER) == 17,
           f"{len(DEFAULT_ROSTER)} 个")
 
     check("A2 名册静态校验零问题", validate_roster() == [],
@@ -88,22 +88,23 @@ def main() -> int:
     ids = [s.agent_id for s in DEFAULT_ROSTER]
     check("A3 agent_id 唯一", len(set(ids)) == len(ids))
 
-    directors = [s for s in DEFAULT_ROSTER if s.department is Department.DIRECTOR]
-    check("A4 有且仅有一个「导演」，且是唯一的 L1",
-          len(directors) == 1
-          and directors[0].layer is Layer.DECISION
-          and sum(1 for s in DEFAULT_ROSTER
-                  if s.layer is Layer.DECISION) == 1,
-          f"{[d.crew_title for d in directors]}")
+    decisions = [s for s in DEFAULT_ROSTER if s.layer is Layer.DECISION]
+    check("A4 有且仅有一个 L1 决策职位（制片主任）",
+          len(decisions) == 1
+          and decisions[0].crew_title == "制片主任"
+          and decisions[0].decision is True,
+          f"{[d.crew_title for d in decisions]}")
 
-    # 职位名必须是真实剧组职务 —— 这是"按剧组职业组织"要求的落地检查
+    # 职位名必须是真实剧组职务 —— 这是"按剧组职业组织"要求的落地检查。
+    # 2026-11-23 更正到 0.9.0 名册：导演改称**制片主任**；剧本顾问 + 文学策划
+    # 合并为**剧本策划**；镜头首帧交给独立的**首帧设计师**。
     crew_titles = {s.crew_title for s in DEFAULT_ROSTER}
     expected_crew = {
-        "导演", "编剧", "剧本顾问", "文学策划",
+        "制片主任", "编剧", "剧本策划",
         "美术指导", "角色设计师", "场景设计师", "场记",
-        "分镜师", "白模预演师", "灯光师", "摄影师",
-        "对白剪辑", "作曲",
-        "制片主任", "版权与合规", "审片", "封面设计师", "后期统筹",
+        "分镜师", "首帧设计师", "白模预演师", "灯光师", "摄影师",
+        "音频师",
+        "版权与合规", "审片", "封面设计师", "后期统筹",
     }
     check("A5 职位名与真实剧组职务一致", crew_titles == expected_crew,
           f"缺 {sorted(expected_crew - crew_titles)}；多 {sorted(crew_titles - expected_crew)}")
@@ -111,7 +112,8 @@ def main() -> int:
     # 每个部门都有人
     by_dept = roster_by_department()
     empty = [d for d, v in by_dept.items() if not v]
-    check("A6 八个部门均有职位", empty == [], f"空部门: {empty}")
+    # 2026-11-23：导演组并入制片组，默认名册不再有导演组职位（该部门保留给系列层总导演）
+    check("A6 除导演组外每个部门都有职位", empty == [Department.DIRECTOR.value], f"空部门: {empty}")
 
     # 依赖闭合：每个 requires 都有产出者（外部输入 + **代码产出**除外）
     #
@@ -170,7 +172,7 @@ def main() -> int:
     # 执行方式分布合理：确定性职责不该混进来
     kinds = execution_kind_counts()
     check("A12 执行方式分布：无纯确定性职位残留（它们应是工具）",
-          kinds.get("assembly", 0) >= 1 and sum(kinds.values()) == 19,
+          kinds.get("assembly", 0) >= 1 and sum(kinds.values()) == 17,
           json.dumps(kinds, ensure_ascii=False))
 
     tools = {t for t in reg._tools}  # noqa: SLF001
@@ -359,21 +361,32 @@ def main() -> int:
     # ==================================================================
     # G. 名册与协议连通（协作的最小闭环要件）
     # ==================================================================
-    # 编剧产出 script.draft；剧本顾问审查它；两者不同 Agent —— 这是协作的前提
+    # 2026-11-23 更正：B1 把 17 个职位迁进 `core_crew` 插件时，
+    # `dramaturge`（剧本顾问）/ `story_editor`（文学策划）**不再是名册职位** ——
+    # 它们现在是**剧本审读者**（`SCRIPT_REVIEWERS`），仍参与剧本闭环的双维审查，
+    # 由 `script_planner`（剧本策划）把两份意见合并成一份。
+    # 本节原来按旧口径在 DEFAULT_ROSTER 里找 `dramaturge`，于是永远 StopIteration。
+    from little_crew.agent.roles.core_crew import SCRIPT_REVIEWERS
+    from little_crew.agent.roles.script_planner import REVIEW_CAPABILITIES
+
     writer = next(s for s in DEFAULT_ROSTER if s.agent_id == "screenwriter")
-    dramaturge = next(s for s in DEFAULT_ROSTER if s.agent_id == "dramaturge")
+    planner = next(s for s in DEFAULT_ROSTER if s.agent_id == "script_planner")
     check("G1 交稿方与审查方是不同职位（协作而非自审）",
-          writer.agent_id != dramaturge.agent_id
+          writer.agent_id != planner.agent_id
           and "script.draft" in writer.produces
-          and "script.draft" in dramaturge.requires)
+          and "script.draft" in planner.requires)
     check("G2 编剧可发起审查（consumes 含 script.critique）",
           "script.critique" in writer.consumes)
     check("G3 审查方按部门归属编剧组（同组内互审，符合剧组惯例）",
-          dramaturge.department is Department.SCREENPLAY)
-    check("G4 并行双维审查：剧本顾问与文学策划互不依赖",
-          "script.critique" not in dramaturge.requires
-          and "style.guard" not in dramaturge.requires,
-          "两者可并行，由导演合并意见")
+          planner.department is Department.SCREENPLAY)
+    # G4 的口径：两项审读（剧情结构 / 文风）由剧本策划合并；审读者不是名册职位，
+    # 但**必须在** `SCRIPT_REVIEWERS` 里（剧本闭环的执行路径指着它们）。
+    roster_ids = {s.agent_id for s in DEFAULT_ROSTER}
+    check("G4 双维审读由剧本策划合并，审读者不在名册但在执行路径上",
+          set(REVIEW_CAPABILITIES) == set(SCRIPT_REVIEWERS)
+          and not (set(SCRIPT_REVIEWERS) & roster_ids)
+          and set(REVIEW_CAPABILITIES.values()) <= set(writer.consumes),
+          f"reviewers={sorted(SCRIPT_REVIEWERS)}")
 
     # ==================================================================
     # 汇总

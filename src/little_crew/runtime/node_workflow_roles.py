@@ -10,10 +10,10 @@ from typing import Any, Callable
 
 from little_crew.agent.orchestrator import CrewOrchestrator
 from little_crew.agent.roles import role_implementation
-from little_crew.agent.roles.director import normalize_plan
+from little_crew.agent.roles.producer_plan import normalize_plan
 from little_crew.agent.roles.first_frame_designer import CAPABILITY as FIRST_FRAME_CAPABILITY
 from little_crew.agent.roles.gaffer import normalize_lighting
-from little_crew.agent.roles.line_producer import normalize_schedule
+from little_crew.agent.roles.producer_schedule import normalize_schedule
 from little_crew.agent.roles.previs import normalize_layout
 from little_crew.agent.roles.production_designer import normalize_art
 from little_crew.agent.roles.script_planner import REVIEW_CAPABILITIES, merge_feedback
@@ -301,7 +301,14 @@ def _camera(run: RoleRun) -> dict:
     if shot_list and frame.get("shot") and shot_list.shots[shot_index].shot_id != shot["shotId"]:
         raise ValueError("镜头表选中的镜头与接入的首帧不一致")
     seconds = run.node.get("seconds", min(6, shot.get("durationSec") or 2))
-    zoom = 1.0 if shot.get("cameraMovement") == "static" else 1.12
+    # 运镜参数（P0）：留空跟随镜头表；static 固定机位，zoom 缓慢推近。
+    motion = str(run.params.get("motion") or "")
+    if motion == "static":
+        zoom = 1.0
+    elif motion == "zoom":
+        zoom = 1.12
+    else:
+        zoom = 1.0 if shot.get("cameraMovement") == "static" else 1.12
     run.payload, name = camera_payload(root, image, seconds)
     fps = run.node.get("fps", 24)
     try:
@@ -333,8 +340,6 @@ def _continuity(run: RoleRun) -> dict:
 def _dialogue(run: RoleRun) -> dict:
     plan = run.payload.get("dialogue.plan") or run.run(
         "shot.voice", "shot.voice", variant="rules", max_line=run.params.get("maxLine", 60))
-    if run.output == "dialogue.plan":
-        return {"lineCount": plan["lineCount"], "lines": plan["lines"], "totalSeconds": plan["totalSeconds"]}
     if not plan["lines"]:
         raise ValueError("剧本没有对白，请在剧本里加入「角色：对白」")
     from little_crew.runtime.tts_breeze import synth_server
@@ -345,9 +350,19 @@ def _dialogue(run: RoleRun) -> dict:
         raise ValueError("单个对白节点最多合成 20 句，请按场拆分")
     with TemporaryDirectory(dir=root) as directory:
         clips = []
+        # 音频参数（2026-11-24 P0）：情绪/语气与合成种子都传给 TTS。
+        # `synth_with_pauses` 已支持 instruction/seed，不额外发明通道。
+        _instruction = str(run.params.get("instruction") or "")
+        _seed = run.params.get("seed")
+        try:
+            _seed_int = int(_seed) if _seed not in (None, "") else None
+        except (TypeError, ValueError):
+            _seed_int = None
         for i, line in enumerate(plan["lines"]):
             clip = Path(directory) / f"{i}.wav"
-            result = synth_with_pauses(line["text"], clip, synth=synth_server, voice=run.params.get("voice", ""))
+            result = synth_with_pauses(line["text"], clip, synth=synth_server,
+                                       voice=run.params.get("voice", ""),
+                                       instruction=_instruction, seed=_seed_int)
             if not result.get("ok"):
                 raise ValueError(result.get("error") or "请检查 Breeze TTS 服务")
             clips.append(clip)
@@ -370,7 +385,12 @@ def _composer(run: RoleRun) -> dict:
         if not track.get("ok"):
             raise ValueError(track.get("error") or "生成音乐音轨失败")
         audio = Path(directory) / "music.wav"
-        ffmpeg_run(run.ffmpeg, ["-i", track["path"], "-t", "180", "-ar", "48000", "-ac", "1", str(audio)])
+        _seconds = run.params.get("seconds")
+        try:
+            _seconds = float(_seconds) if _seconds not in (None, "") else 180.0
+        except (TypeError, ValueError):
+            _seconds = 180.0
+        ffmpeg_run(run.ffmpeg, ["-i", track["path"], "-t", str(_seconds), "-ar", "48000", "-ac", "1", str(audio)])
         return {"audio": publish_media(root, audio, ".wav"), "source": track["source"], "seconds": track["seconds"]}
 
 
@@ -383,7 +403,8 @@ def _post_production(run: RoleRun) -> dict:
             raise ValueError("上游审片已退回，处理意见后再合成")
         return assemble_clips(run.directory(encode=True), run.ffmpeg, run.payload["shot.video"],
                               run.payload.get("shot.music"), run.payload.get("shot.voice"),
-                              (run.payload.get("post.plan") or {}).get("bgm"))
+                              (run.payload.get("post.plan") or {}).get("bgm"),
+                              transition=str(run.params.get("transition") or ""))
     if not run.payload.get("shot.list") or not run.payload.get("script.final"):
         raise ValueError("后期方案需要连接镜头表和终稿剧本")
     run.payload["shot.list"] = run.payload["shot.list"].shots
@@ -440,10 +461,23 @@ def _cover(run: RoleRun) -> dict:
                 "reason": report["reason"]}
 
 
+def _producer(run: RoleRun) -> Any:
+    """制片主任：一个职业两个产物，按节点选的产物分派（2026-11-23 合并）。"""
+    if run.output == "production.schedule":
+        return _line_producer(run)
+    return _director(run)
+
+
+def _audio(run: RoleRun) -> Any:
+    """音频师：一个职业两个产物，按节点选的产物分派（2026-11-23 合并）。"""
+    if run.output == "shot.music":
+        return _composer(run)
+    return _dialogue(run)
+
+
 ROLE_RUNNERS = {
     "screenwriter": _screenwriter,
     "script_planner": _script_planner,
-    "director": _director,
     "production_designer": _production_designer,
     "scene_designer": _scene_designer,
     "character_designer": _characters,
@@ -453,10 +487,9 @@ ROLE_RUNNERS = {
     "previs": _previs,
     "camera_operator": _camera,
     "continuity_supervisor": _continuity,
-    "dialogue_editor": _dialogue,
-    "composer": _composer,
+    "audio_engineer": _audio,
     "post_production": _post_production,
-    "line_producer": _line_producer,
+    "producer": _producer,
     "compliance_officer": _compliance,
     "review_board": _review,
     "cover_designer": _cover,

@@ -20,10 +20,22 @@ DEMO_FRAMES = {"demo:a": "shot-01.jpg", "demo:b": "shot-02.jpg"}
 MAX_FRAME_BYTES = 6 * 1024 * 1024
 
 
+def _demo_frames_dir() -> Path:
+    """演示帧的落点：**后端自己的样例素材**（仓库根 `assets/demo/`）。
+
+    ⚠️ 0.9.0 之前这里读的是 `frontend/public/demo/` —— 后端伸手去前端目录
+    拿文件，是"前后端分离"里最后一条反向依赖。样例素材两端各有一份用途不同的
+    副本：前端那份供浏览器展示 demo 卡片，这份供画布执行器当输入帧。
+    边界由 `tests/test_architecture.py` 的「前后端边界守卫」强制。
+    """
+    from little_crew.config import repo_root
+
+    return repo_root() / "assets" / "demo"
+
+
 def frame_path(root: Path, frame: str) -> Path | None:
     if frame in DEMO_FRAMES:
-        demo = Path(__file__).resolve().parents[3] / "frontend" / "public" / "demo"
-        candidate = demo / DEMO_FRAMES[frame]
+        candidate = _demo_frames_dir() / DEMO_FRAMES[frame]
     elif FRAME_ID.fullmatch(frame):
         candidate = (root / frame).resolve()
         if not candidate.is_relative_to(root):
@@ -106,7 +118,8 @@ def ffmpeg_run(ffmpeg: str, args: list[str]) -> None:
 
 
 def assemble_clips(root: Path, ffmpeg: str, clips: list[dict],
-                   music: dict | None, voice: dict | None, music_plan: dict | None = None) -> dict:
+                   music: dict | None, voice: dict | None, music_plan: dict | None = None,
+                   *, transition: str = "") -> dict:
     seconds = round(sum(clip["seconds"] for clip in clips), 3)
     timeline = []
     offset = 0.0
@@ -115,6 +128,10 @@ def assemble_clips(root: Path, ffmpeg: str, clips: list[dict],
         timeline.append({"shotId": clip.get("shotId"), "shotNumber": clip.get("shotNumber"),
                          "sceneId": clip.get("sceneId"), "start": offset, "end": end})
         offset = end
+    # 转场（P1，2026-11-24）：cut = 直接拼接；fade = 镜头之间交叉淡入淡出。
+    # 用 xfade 串联（每段短 fade 秒），成片时长会缩短 fade×(段数-1)。
+    kind = str(transition or "").strip().lower()
+    fade = 0.4 if kind in ("fade", "dissolve") and len(clips) >= 2 else 0.0
     with TemporaryDirectory(dir=root) as directory:
         output = Path(directory) / "episode.mp4"
         args: list[str] = []
@@ -122,8 +139,21 @@ def assemble_clips(root: Path, ffmpeg: str, clips: list[dict],
         for i, clip in enumerate(clips):
             args.extend(["-i", str(media_path(root, clip["video"]))])
             filters.append(f"[{i}:v]fps=24,setsar=1,setpts=PTS-STARTPTS[v{i}]")
-        inputs = "".join(f"[v{i}]" for i in range(len(clips)))
-        filters.append(f"{inputs}concat=n={len(clips)}:v=1:a=0[video]")
+        if fade:
+            durations = [float(clip["seconds"]) for clip in clips]
+            merged_seconds = durations[0]
+            stream = "[v0]"
+            for i in range(1, len(clips)):
+                label = "[video]" if i == len(clips) - 1 else f"[x{i}]"
+                filters.append(
+                    f"{stream}[v{i}]xfade=transition=fade:duration={fade}"
+                    f":offset={round(merged_seconds - fade, 3)}{label}")
+                merged_seconds = round(merged_seconds + durations[i] - fade, 3)
+                stream = label
+            seconds = merged_seconds
+        else:
+            inputs = "".join(f"[v{i}]" for i in range(len(clips)))
+            filters.append(f"{inputs}concat=n={len(clips)}:v=1:a=0[video]")
         audio_inputs = []
         music_gain = 10 ** (float(music_plan["gainDb"]) / 20) if music_plan else 0.25
         for audio, gain in ((music, music_gain), (voice, 1)):
@@ -142,4 +172,5 @@ def assemble_clips(root: Path, ffmpeg: str, clips: list[dict],
                             "-movflags", "+faststart", str(output)])
         return {"video": publish_media(root, output, ".mp4"), "fps": 24, "seconds": seconds,
                 "clipCount": len(clips), "timeline": timeline,
+                "transition": kind or "cut", "fadeSeconds": fade,
                 "audioTracks": [key for key, item in (("music", music), ("voice", voice)) if item]}

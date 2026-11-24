@@ -460,11 +460,11 @@ def _contract() -> None:
           not bad, str(bad))
 
     # 桩的产出键必须落在名册声明的 produces 内
-    from little_crew.agent.roles.core_crew import LEGACY_REVIEWERS
+    from little_crew.agent.roles.core_crew import SCRIPT_REVIEWERS
     from little_crew.agent.roster import DEFAULT_ROSTER
 
     spec = {**{a.agent_id: a for a in DEFAULT_ROSTER},
-            **{agent: role.SPEC for agent, role in LEGACY_REVIEWERS.items()}}
+            **{agent: role.SPEC for agent, role in SCRIPT_REVIEWERS.items()}}
     mism: list[str] = []
     for name in CORE_CREW_STUBS:
         declared = set(spec[name].produces)

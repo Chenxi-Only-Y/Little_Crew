@@ -6,7 +6,7 @@ import sys
 from little_crew.governance.voice_cast import (
     ALIGN_TOLERANCE, MAX_SPEEDUP, align, cast, describe, pick_voice,
 )
-from little_crew.review.voice_check import check
+from little_crew.review.voice_metrics import check
 
 _r = []
 

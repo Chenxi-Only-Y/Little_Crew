@@ -28,13 +28,12 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from little_crew.agent.protocol import CallResult
-from little_crew.agent.crew_spec import AgentSpec, Department, ExecutionKind, Stage
 
 
 class ComposerAgent:
     """名册里的 `composer`。"""
 
-    agent_id = "composer"
+    agent_id = "audio_engineer"
 
     def __init__(self, *, resolve_music: Callable[..., Any],
                  ffmpeg: str = "ffmpeg", mood: str = "") -> None:
@@ -69,7 +68,7 @@ class ComposerAgent:
             "ok": bool(r.get("ok")),
             "error": str(r.get("error") or ""),
             # 没做/做不到的，写清楚
-            "notDone": ["作曲/编曲（只有素材或程序垫音）",
+            "notDone": ["音频师不做作曲/编曲（只有选材或程序垫音）",
                         "情绪曲线跟随（现在是一条恒定床）"],
         }
         if not r.get("ok"):
@@ -80,21 +79,4 @@ class ComposerAgent:
                                              "source": payload["source"]}])
 
 
-SPEC = AgentSpec(
-    agent_id="composer",
-    crew_title="作曲",
-    crew_title_en="Composer",
-    department=Department.SOUND,
-    stage=Stage.RENDER,
-    execution=ExecutionKind.AUDIO_GEN,
-    capabilities=("shot.music",),
-    produces=("shot.music",),
-    requires=("shot.list",),
-    task_profile="audio.dialogue",
-    prompt_template="crew.composer.v1",
-    max_reasoning_steps=2,
-    real_world_duty="配乐与情绪铺底",
-    notes="背景音乐。需与对白做音量闪避（ducking）。",
-)
 
-IMPLEMENTATIONS = {"rules": ComposerAgent}

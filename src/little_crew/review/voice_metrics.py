@@ -10,6 +10,13 @@
 
 语音这块最容易被"听起来还行"糊过去。
 这三项不依赖人耳，**任何人拿到 `voice_used.json` 都能复算**。
+
+## 命名（2026-11-23 改名）
+
+原名 `voice_check.py` —— 与 `*_check.py`（**自检脚本**，进 `tests/run_all.py`）
+同名规则撞车，于是它看着像"没注册的套件"，实际是被 `review/voice_cast_check.py`
+与 `runtime/voice_track.py` import 的**库模块**。改名 `voice_metrics.py`：
+`_check` 后缀只留给可独立运行的套件。
 """
 from __future__ import annotations
 

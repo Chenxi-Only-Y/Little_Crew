@@ -35,13 +35,12 @@ from __future__ import annotations
 from typing import Any
 
 from little_crew.agent.protocol import CallResult
-from little_crew.agent.crew_spec import AgentSpec, Department, ExecutionKind, Stage
 
 
 class DialogueEditorAgent:
     """名册里的 `dialogue_editor`。"""
 
-    agent_id = "dialogue_editor"
+    agent_id = "audio_engineer"
 
     def __init__(self, *, max_line: int = 60) -> None:
         self.max_line = int(max_line)
@@ -101,22 +100,4 @@ class DialogueEditorAgent:
                                              "seconds": total}])
 
 
-SPEC = AgentSpec(
-    agent_id="dialogue_editor",
-    crew_title="对白剪辑",
-    crew_title_en="Dialogue Editor",
-    department=Department.SOUND,
-    stage=Stage.RENDER,
-    execution=ExecutionKind.AUDIO_GEN,
-    capabilities=("shot.voice",),
-    produces=("shot.voice",),
-    requires=("script.final",),
-    task_profile="audio.dialogue",
-    prompt_template="crew.dialogue_editor.v1",
-    max_reasoning_steps=2,
-    real_world_duty="对白录制与剪辑、口型对齐",
-    notes=("**优先用 H3 原生音轨** —— 音画同出，零额外成本，"
-           "且省一次模型加载（本机同时只能加载一个模型）。"),
-)
 
-IMPLEMENTATIONS = {"rules": DialogueEditorAgent}

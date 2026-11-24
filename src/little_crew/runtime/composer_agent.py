@@ -1,6 +1,6 @@
 """兼容旧入口，为配乐职位装配音乐素材解析能力。"""
 
-from little_crew.agent.roles.composer import ComposerAgent as _ComposerAgent
+from little_crew.agent.roles.audio_music import ComposerAgent as _ComposerAgent
 
 
 class ComposerAgent(_ComposerAgent):

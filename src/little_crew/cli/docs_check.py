@@ -28,7 +28,7 @@ def main() -> int:
     docs = root / "docs"
     demo = root / "research" / "demo" / "2026-11-16"
     readme = (docs / "README.md").read_text(encoding="utf-8")
-    sheet = (docs / "12-答辩一页纸.md").read_text(encoding="utf-8")
+    sheet = (docs / "10-答辩一页纸.md").read_text(encoding="utf-8")
 
     print(); print("A. 当前工作流指南与历史流程图")
     f13 = demo / "13-职位流程与出图链路.png"
@@ -41,7 +41,7 @@ def main() -> int:
           f14.is_file() and f14.stat().st_size > 100_000
           and f14.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n",
           str(f14.stat().st_size if f14.is_file() else 0))
-    workflow = docs / "24-职业与画布工作流.md"
+    workflow = docs / "23-职业与画布工作流.md"
     check("A3 ★★★ docs/README 链接当前工作流指南",
           workflow.name in readme and workflow.is_file(), "")
     workflow_doc = workflow.read_text(encoding="utf-8") if workflow.is_file() else ""

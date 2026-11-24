@@ -1,0 +1,303 @@
+{
+  "producer": {
+    "capability": "episode.direct",
+    "required": [
+      "script.final"
+    ],
+    "optional": [],
+    "outputs": [
+      "episode.plan",
+      "production.schedule"
+    ],
+    "model": true,
+    "title": "制片主任",
+    "department": "制片组",
+    "summary": "定本集拍摄方案（基调/节奏/每场镜头预算）与拍摄排期。",
+    "variants": {
+      "production.schedule": {
+        "required": [
+          "shot.list"
+        ],
+        "optional": []
+      }
+    }
+  },
+  "screenwriter": {
+    "capability": "script.draft",
+    "required": [],
+    "optional": [
+      "source.novel",
+      "script.draft",
+      "script.planning"
+    ],
+    "outputs": [
+      "script.draft",
+      "script.final"
+    ],
+    "model": true
+  },
+  "script_planner": {
+    "capability": "script.planning",
+    "required": [
+      "script.draft"
+    ],
+    "optional": [],
+    "outputs": [
+      "script.planning"
+    ],
+    "model": true,
+    "title": "剧本策划",
+    "department": "编剧组",
+    "summary": "检查草稿的剧情结构和文风，汇总成一份策划意见交给编剧定稿。"
+  },
+  "production_designer": {
+    "capability": "art.direction",
+    "required": [
+      "script.final"
+    ],
+    "optional": [
+      "episode.plan"
+    ],
+    "outputs": [
+      "art.bible"
+    ],
+    "model": true
+  },
+  "scene_designer": {
+    "capability": "scene.design",
+    "required": [
+      "script.final"
+    ],
+    "optional": [
+      "art.bible"
+    ],
+    "outputs": [
+      "scene.library",
+      "scene.image"
+    ],
+    "model": true,
+    "scene": true
+  },
+  "character_designer": {
+    "capability": "character.design",
+    "required": [
+      "script.final"
+    ],
+    "optional": [
+      "art.bible"
+    ],
+    "outputs": [
+      "character.sheet",
+      "character.anchor_set"
+    ]
+  },
+  "continuity_supervisor": {
+    "capability": "continuity.check",
+    "required": [
+      "shot.image"
+    ],
+    "optional": [
+      "character.sheet",
+      "character.anchor_set",
+      "shot.list"
+    ],
+    "outputs": [
+      "continuity.report"
+    ],
+    "many": [
+      "shot.image"
+    ]
+  },
+  "previs": {
+    "capability": "previs.layouts",
+    "required": [
+      "shot.list"
+    ],
+    "optional": [],
+    "outputs": [
+      "previs.layouts"
+    ],
+    "model": true
+  },
+  "storyboard_artist": {
+    "capability": "shot.list",
+    "required": [
+      "script.final"
+    ],
+    "optional": [
+      "scene.library",
+      "character.sheet",
+      "character.anchor_set",
+      "episode.plan",
+      "lighting.plan",
+      "art.bible"
+    ],
+    "outputs": [
+      "shot.list"
+    ],
+    "model": true,
+    "scene": true,
+    "variants": {}
+  },
+  "first_frame_designer": {
+    "capability": "shot.first_frame",
+    "required": [
+      "shot.list"
+    ],
+    "optional": [
+      "shot.image",
+      "previs.layouts",
+      "scene.library",
+      "scene.image",
+      "character.sheet",
+      "character.anchor_set",
+      "episode.plan",
+      "lighting.plan",
+      "art.bible",
+      "script.final"
+    ],
+    "outputs": [
+      "shot.image"
+    ],
+    "title": "首帧设计师",
+    "department": "摄影组",
+    "summary": "从本集镜头表选取一镜，生成或采用该镜的首帧。"
+  },
+  "gaffer": {
+    "capability": "lighting.plan",
+    "required": [
+      "scene.library"
+    ],
+    "optional": [
+      "script.final",
+      "episode.plan"
+    ],
+    "outputs": [
+      "lighting.plan"
+    ],
+    "model": true
+  },
+  "camera_operator": {
+    "capability": "shot.video",
+    "required": [
+      "shot.image"
+    ],
+    "optional": [
+      "shot.list"
+    ],
+    "outputs": [
+      "shot.video"
+    ]
+  },
+  "audio_engineer": {
+    "capability": "shot.voice",
+    "required": [
+      "script.final"
+    ],
+    "optional": [],
+    "outputs": [
+      "shot.voice",
+      "shot.music"
+    ],
+    "title": "音频师",
+    "department": "录音组",
+    "summary": "整理台词与配音时间，并按情绪和镜头节奏配乐。",
+    "variants": {
+      "shot.voice": {
+        "required": [
+          "script.final"
+        ],
+        "optional": [
+          "script.final"
+        ],
+        "any": [
+          "script.final",
+          "dialogue.plan"
+        ]
+      },
+      "shot.music": {
+        "required": [
+          "shot.list"
+        ],
+        "optional": []
+      }
+    }
+  },
+  "post_production": {
+    "capability": "post.plan",
+    "required": [
+      "shot.list",
+      "script.final"
+    ],
+    "optional": [
+      "review.verdict"
+    ],
+    "outputs": [
+      "episode.master",
+      "post.plan"
+    ],
+    "variants": {
+      "episode.master": {
+        "required": [
+          "shot.video"
+        ],
+        "optional": [
+          "shot.music",
+          "shot.voice",
+          "post.plan",
+          "review.verdict"
+        ],
+        "many": [
+          "shot.video"
+        ]
+      }
+    }
+  },
+  "compliance_officer": {
+    "capability": "compliance.check",
+    "required": [
+      "episode.master"
+    ],
+    "optional": [
+      "shot.image"
+    ],
+    "outputs": [
+      "compliance.report"
+    ],
+    "many": [
+      "shot.image"
+    ]
+  },
+  "review_board": {
+    "capability": "review.board",
+    "required": [],
+    "optional": [
+      "shot.list",
+      "shot.image",
+      "shot.video",
+      "episode.master",
+      "continuity.report"
+    ],
+    "outputs": [
+      "review.verdict"
+    ],
+    "many": [
+      "shot.image",
+      "shot.video"
+    ],
+    "model": true
+  },
+  "cover_designer": {
+    "capability": "cover.select",
+    "required": [
+      "shot.image"
+    ],
+    "optional": [],
+    "outputs": [
+      "cover.image"
+    ],
+    "many": [
+      "shot.image"
+    ]
+  }
+}

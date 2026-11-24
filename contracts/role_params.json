@@ -1,0 +1,335 @@
+{
+  "version": 1,
+  "title": "职业参数 schema（P0）",
+  "note": "参数必须真的被运行时消费：`runtime.kind` 只能是 episode.body / workflow.params / node.field / ir，且 key 必须在后端确实被读取（由 runtime/role_params_check.py 守护）。这里只声明已确认消费的字段，不声明“看起来该有”的字段。",
+  "groups": {
+    "project": {
+      "title": "项目 / 画布",
+      "scope": "project",
+      "subtitle": "一次运行内共享。项目级给出默认值，节点级默认继承，可覆盖。",
+      "fields": {
+        "styleHint": {
+          "label": "全局画风",
+          "control": "text",
+          "default": "",
+          "advanced": false,
+          "runtime": { "kind": "episode.body", "key": "styleHint" },
+          "help": "例如：国漫厚涂、写实电影感、赛璐璐。用于统一全片画风。"
+        },
+        "renderModel": {
+          "label": "主渲染模型",
+          "control": "text",
+          "default": "",
+          "advanced": false,
+          "runtime": { "kind": "episode.body", "key": "renderModel" },
+          "help": "留空用设置里的默认出图模型；也可填已配置的模型 id。"
+        },
+        "shotsTarget": {
+          "label": "目标镜头数",
+          "control": "number",
+          "default": 0,
+          "min": 0,
+          "max": 200,
+          "step": 1,
+          "advanced": false,
+          "runtime": { "kind": "episode.body", "key": "shotsTarget" },
+          "help": "0 = 让分镜自己决定。"
+        },
+        "targetSeconds": {
+          "label": "目标时长（秒）",
+          "control": "number",
+          "default": 0,
+          "min": 0,
+          "max": 3600,
+          "step": 5,
+          "advanced": false,
+          "runtime": { "kind": "episode.body", "key": "targetSeconds" },
+          "help": "0 = 自动。它会影响每镜时长与预算。"
+        },
+        "scriptThreshold": {
+          "label": "剧本通过阈值",
+          "control": "number",
+          "default": 0,
+          "min": 0,
+          "max": 1,
+          "step": 0.05,
+          "advanced": true,
+          "runtime": { "kind": "episode.body", "key": "scriptThreshold" },
+          "help": "0 = 用后端默认阈值。调高更严格，返工轮数可能变多。"
+        },
+        "textTemperature": {
+          "label": "文本温度（全局）",
+          "control": "number",
+          "default": null,
+          "min": 0,
+          "max": 2,
+          "step": 0.1,
+          "advanced": true,
+          "runtime": { "kind": "crew_settings", "key": "temperature" },
+          "help": "对所有可配置文本岗位生效（编剧/策划/制片/美术方案/分镜/灯光/审片…）；单个岗位的 crewLlm 设置可覆盖它。"
+        },
+        "cover": {
+          "label": "生成封面",
+          "control": "switch",
+          "default": false,
+          "advanced": false,
+          "runtime": { "kind": "episode.body", "key": "cover" }
+        },
+        "visionReview": {
+          "label": "视觉抽检",
+          "control": "switch",
+          "default": false,
+          "advanced": false,
+          "runtime": { "kind": "episode.body", "key": "visionReview" },
+          "help": "逐镜抽检画面问题，要求配置视觉模型。"
+        },
+        "voice": {
+          "label": "配音",
+          "control": "switch",
+          "default": false,
+          "advanced": false,
+          "runtime": { "kind": "episode.body", "key": "voice" },
+          "help": "需要 TTS 服务；视频模型自带原声时可不开。"
+        },
+        "subtitles": {
+          "label": "字幕",
+          "control": "switch",
+          "default": true,
+          "advanced": false,
+          "runtime": { "kind": "episode.body", "key": "subtitles" },
+          "help": "生成 subtitles.srt 并烧录进成片；关掉则成片不带字幕。"
+        },
+        "loudnorm": {
+          "label": "响度归一",
+          "control": "switch",
+          "default": true,
+          "advanced": true,
+          "runtime": { "kind": "episode.body", "key": "loudnorm" },
+          "help": "EBU R128 归一化到 -16 LUFS；关掉按原始峰值混音。"
+        },
+        "tailFrames": {
+          "label": "导出尾帧",
+          "control": "switch",
+          "default": true,
+          "advanced": false,
+          "runtime": { "kind": "episode.body", "key": "tailFrames" },
+          "help": "每个镜头导出一张尾帧图（视频抽最后一帧；只出图时引用原图），供镜头衔接/剪辑取用。"
+        }
+      }
+    },
+    "text": {
+      "title": "文本（编剧 / 策划 / 制片 / 美术方案）",
+      "scope": "role",
+      "fields": {
+        "model": {
+          "label": "文本模型",
+          "control": "text",
+          "default": "",
+          "advanced": false,
+          "runtime": { "kind": "workflow.params", "key": "model" },
+          "help": "留空用设置里的默认文本模型。"
+        },
+        "temperature": {
+          "label": "温度",
+          "control": "number",
+          "default": null,
+          "min": 0,
+          "max": 2,
+          "step": 0.1,
+          "advanced": true,
+          "runtime": { "kind": "workflow.params", "key": "temperature" },
+          "help": "越高越发散；留空用模型默认值。"
+        }
+      }
+    },
+    "image": {
+      "title": "图像（首帧 / 角色参考 / 封面 / 场记）",
+      "scope": "role",
+      "fields": {
+        "imageService": {
+          "label": "出图服务",
+          "control": "text",
+          "default": "",
+          "advanced": false,
+          "runtime": { "kind": "workflow.params", "key": "imageService" },
+          "help": "留空用设置里的默认出图服务。"
+        },
+        "width": {
+          "label": "宽（像素）",
+          "control": "number",
+          "default": null,
+          "min": 128,
+          "max": 2048,
+          "step": 64,
+          "advanced": true,
+          "runtime": { "kind": "workflow.params", "key": "width" }
+        },
+        "height": {
+          "label": "高（像素）",
+          "control": "number",
+          "default": null,
+          "min": 128,
+          "max": 2048,
+          "step": 64,
+          "advanced": true,
+          "runtime": { "kind": "workflow.params", "key": "height" }
+        },
+        "steps": {
+          "label": "采样步数",
+          "control": "number",
+          "default": null,
+          "min": 1,
+          "max": 60,
+          "step": 1,
+          "advanced": true,
+          "runtime": { "kind": "workflow.params", "key": "steps" }
+        },
+        "seed": {
+          "label": "随机种子",
+          "control": "number",
+          "default": null,
+          "min": 0,
+          "max": 2147483647,
+          "step": 1,
+          "advanced": true,
+          "runtime": { "kind": "workflow.params", "key": "seed" },
+          "help": "固定种子可复现同一张图；留空随机。"
+        },
+        "negativePrompt": {
+          "label": "负面提示词",
+          "control": "text",
+          "default": "",
+          "advanced": true,
+          "runtime": { "kind": "workflow.params", "key": "negativePrompt" }
+        }
+      }
+    },
+    "video": {
+      "title": "视频（摄影）",
+      "scope": "role",
+      "fields": {
+        "seconds": {
+          "label": "单镜时长（秒）",
+          "control": "number",
+          "default": 2,
+          "min": 1,
+          "max": 6,
+          "step": 0.1,
+          "advanced": false,
+          "runtime": { "kind": "node.field", "key": "seconds" }
+        },
+        "fps": {
+          "label": "帧率",
+          "control": "number",
+          "default": 24,
+          "min": 12,
+          "max": 30,
+          "step": 12,
+          "advanced": false,
+          "runtime": { "kind": "node.field", "key": "fps" },
+          "help": "后端只接受 12 / 24 / 30。"
+        },
+        "motion": {
+          "label": "运镜",
+          "control": "select",
+          "default": "",
+          "options": ["", "static", "zoom"],
+          "advanced": false,
+          "runtime": { "kind": "workflow.params", "key": "motion" },
+          "help": "留空跟随镜头表；static 固定机位，zoom 缓慢推近。"
+        }
+      }
+    },
+    "audio": {
+      "title": "音频（配音 / 配乐）",
+      "scope": "role",
+      "fields": {
+        "voice": {
+          "label": "音色",
+          "control": "text",
+          "default": "",
+          "advanced": false,
+          "runtime": { "kind": "workflow.params", "key": "voice" },
+          "help": "Breeze 音色名；留空用默认音色。"
+        },
+        "maxLine": {
+          "label": "单句最长字数",
+          "control": "number",
+          "default": 60,
+          "min": 10,
+          "max": 200,
+          "step": 5,
+          "advanced": true,
+          "runtime": { "kind": "workflow.params", "key": "maxLine" },
+          "help": "超过会按标点断句，再合成。"
+        },
+        "instruction": {
+          "label": "情绪 / 语气",
+          "control": "text",
+          "default": "",
+          "advanced": false,
+          "runtime": { "kind": "workflow.params", "key": "instruction" },
+          "help": "例如：克制、急促、带笑意。会传给 TTS 作为风格指令。"
+        },
+        "seed": {
+          "label": "合成种子",
+          "control": "number",
+          "default": null,
+          "min": 0,
+          "max": 2147483647,
+          "step": 1,
+          "advanced": true,
+          "runtime": { "kind": "workflow.params", "key": "seed" },
+          "help": "换种子 = 重新合成，用来做音频打回后的对比。"
+        }
+      }
+    },
+    "post": {
+      "title": "后期",
+      "scope": "role",
+      "fields": {
+        "transition": {
+          "label": "转场",
+          "control": "select",
+          "default": "",
+          "options": ["", "cut", "fade"],
+          "advanced": false,
+          "runtime": { "kind": "workflow.params", "key": "transition" },
+          "help": "留空/硬切 = 直接拼接；fade = 镜头之间交叉淡入淡出（成片时长会缩短）。"
+        }
+      }
+    }
+  },
+  "presets": {
+    "manju": {
+      "title": "漫剧（国漫厚涂）",
+      "params": { "styleHint": "国漫厚涂，人物立绘感", "shotsTarget": 8, "targetSeconds": 90, "voice": true, "subtitles": true, "cover": true }
+    },
+    "realistic": {
+      "title": "写实电影感",
+      "params": { "styleHint": "写实电影感，冷色调，浅景深", "shotsTarget": 6, "targetSeconds": 60, "voice": true, "subtitles": true }
+    },
+    "draft": {
+      "title": "快速草稿",
+      "params": { "styleHint": "简洁线稿，先看结构", "shotsTarget": 4, "targetSeconds": 30, "voice": false, "subtitles": false, "visionReview": false }
+    }
+  },
+  "roles": {
+    "screenwriter": { "group": "text" },    "script_planner": { "group": "text" },
+    "producer": { "group": "text" },
+    "production_designer": { "group": "text" },
+    "scene_designer": { "group": "text" },
+    "character_designer": { "group": "image" },
+    "continuity_supervisor": { "group": "image" },
+    "previs": { "group": "text" },
+    "storyboard_artist": { "group": "text" },
+    "first_frame_designer": { "group": "image" },
+    "gaffer": { "group": "text" },
+    "camera_operator": { "group": "video" },
+    "audio_engineer": { "group": "audio" },
+    "post_production": { "group": "post" },
+    "compliance_officer": { "group": "text" },
+    "review_board": { "group": "text" },
+    "cover_designer": { "group": "image" }
+  }
+}

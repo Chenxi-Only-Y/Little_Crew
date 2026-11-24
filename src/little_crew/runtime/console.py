@@ -34,7 +34,7 @@ ComfyUI 的图是"真身"（图就是程序），我们的图只是"影子"。
 
 | 颜色 | 含义 |
 |---|---|
-| ⚪ 虚框 | **职位未实现**（6 个：剪辑/摄影师/角色设计师/作曲/对白剪辑/合成剪辑） |
+| ⚪ 虚框 | **职位未实现**（6 个：剪辑/摄影师/角色设计师/作曲/音频师/合成剪辑） |
 | 🟡 | 已实现但**本集未参与** |
 | ✅ | 本集**有产出**（块上带计数） |
 | 🔴 | 本集**失败** |
@@ -181,7 +181,7 @@ def _episode_state(workdir: Path) -> dict[str, Any]:
         "coverage": rep.get("coverage"),
         "rendered": rep.get("rendered"),
         "cacheHits": rep.get("cacheHits"),
-        "director": bool(rep.get("director")),
+        "producer": bool(rep.get("producer")),
         "art": bool(rep.get("art")),
         "gaffer": bool(rep.get("gaffer")),
         "schedule": bool(rep.get("schedule")),
@@ -204,8 +204,8 @@ def _badge(agent: str, st: dict[str, Any]) -> tuple[str, str]:
         return ("ok", str(st["scriptVerdict"])) if st.get("scriptVerdict") else ("idle", "未参与")
     if agent == "storyboard_artist":
         return ("ok", f"{sc} 镜") if sc else ("idle", "未参与")
-    if agent == "director":
-        return ("ok", "已定调") if st.get("director") else ("idle", "未参与")
+    if agent == "producer":
+        return ("ok", "已定调") if st.get("producer") else ("idle", "未参与")
     if agent == "production_designer":
         return ("ok", "已定场景") if st.get("art") else ("idle", "未参与")
     if agent == "gaffer":
@@ -216,7 +216,7 @@ def _badge(agent: str, st: dict[str, Any]) -> tuple[str, str]:
     if agent == "first_frame_designer":
         n = st.get("artifacts") or 0
         return ("ok", f"{n}/{sc}") if n else ("idle", "未参与")
-    if agent == "line_producer":
+    if agent == "producer":
         return ("ok", "已排期") if st.get("schedule") else ("idle", "未参与")
     if agent in ("compliance_officer", "review_board"):
         return ("ok", "已核") if st.get("ok") else ("idle", "未参与")
@@ -350,8 +350,8 @@ def build_console(workdir: Path, *, editable: bool = False) -> Path:
         impl |= set(build_critic_crew())
     except Exception:                                        # noqa: BLE001
         pass
-    impl |= {"director", "gaffer", "previs", "production_designer",
-             "line_producer"}
+    impl |= {"producer", "gaffer", "previs", "production_designer",
+             "producer"}
 
     # 每个职位这一集的可见产物（缩略图用）
     from little_crew.runtime.report_html import _rel as _mkrel

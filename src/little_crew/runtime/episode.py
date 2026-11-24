@@ -363,7 +363,7 @@ class EpisodeResult:
             "advisory": [dict(a) for a in self.advisory],
             # 人工 Gate 必须进报告：否则"人没看过"和"人看过并认可"分不出来
             "humanGate": dict(self.human_gate or {}),
-            "director": dict(self.director),
+            "producer": dict(self.director),
             "gaffer": dict(self.gaffer),
             "plannedShots": self.planned_shots,
             "rendered": self.rendered,
@@ -790,6 +790,56 @@ class EpisodeRunner:
             _wd_c = getattr(self, "_workdir", None) or getattr(self, "workdir", None)
             if _wd_c and cancel_requested(_wd_c):
                 raise StopRequested("收到取消标记（CANCEL）：在当前阶段停下")
+        except StopRequested:
+            raise
+        except Exception:                                     # noqa: BLE001
+            pass
+        # 暂停信号（2026-11-24，先建画布再跑）：PAUSE 文件存在 -> 在阶段边界**等**
+        # 人工看产物；移除文件（resume）后继续。等待期间仍可取消。
+        try:
+            from little_crew.runtime.progress import cancel_requested as _cr_p
+            from little_crew.runtime.progress import pause_requested as _pr_p
+
+            _wd_p = getattr(self, "_workdir", None) or getattr(self, "workdir", None)
+            if _wd_p and _pr_p(_wd_p):
+                # 写 PAUSED 确认：从这一刻起才是"真的停住了"（PAUSE 只是"请求"）
+                try:
+                    from little_crew.runtime.progress import mark_pause_effective as _mk_p
+
+                    _mk_p(_wd_p)
+                except Exception:                             # noqa: BLE001
+                    pass
+                print(f"  ⏸ 已暂停（{stage} 之后）：等人工确认，移除 PAUSE 后继续…")
+                _waited = 0.0
+                while _pr_p(_wd_p):
+                    if _cr_p(_wd_p):
+                        raise StopRequested("暂停期间收到取消标记（CANCEL）")
+                    # 打回（2026-11-24）：暂停期间人工指定某产物重做 ->
+                    # 本次运行在当前边界停下，由 API 用同一请求 + 新随机数重开。
+                    try:
+                        from little_crew.runtime.progress import read_rework as _rr_p
+
+                        _rw = _rr_p(_wd_p)
+                        if _rw:
+                            _what = "、".join(
+                                [str(x) for x in (_rw.get("artifacts") or ())]
+                                + [str(x) for x in (_rw.get("roles") or ())]
+                                + [str(x) for x in (_rw.get("shots") or ())]) or "未指定"
+                            raise StopRequested(f"人工打回：{_what}"
+                                                f"（{_rw.get('note') or '无备注'}）")
+                    except StopRequested:
+                        raise
+                    except Exception:                         # noqa: BLE001
+                        pass
+                    time.sleep(0.5)
+                    _waited += 0.5
+                try:
+                    from little_crew.runtime.progress import clear_pause_effective as _clr_p
+
+                    _clr_p(_wd_p)
+                except Exception:                             # noqa: BLE001
+                    pass
+                print(f"  ▶ 继续（暂停 {_waited:.0f}s）")
         except StopRequested:
             raise
         except Exception:                                     # noqa: BLE001
@@ -1388,7 +1438,7 @@ class EpisodeRunner:
             pass
 
         # ---- 1.5) 导演：定预算，交给分镜 ----
-        self._mark("director")
+        self._mark("producer")
         #
         # ⚠️ **顺序是这个职位有没有意义的全部**：导演的产物是
         # "每场几个镜头"，**晚于分镜就毫无价值**。
@@ -1731,7 +1781,7 @@ class EpisodeRunner:
         # 依赖：白模消费 `shot.list`（分镜之后）、产出控制图（渲染之前要）；
         #       排期是前置预估，放在渲染之前才有意义（渲染后就是事后记账）。
         sched_info = self._run_line_producer()
-        self._mark("line_producer")
+        self._mark("producer")
         self._mark("previs")
         # ---- 预演：续跑优先复用 checkpoint（2026-11-12）----
         # 以前预演产物不进 checkpoint，续跑要把每镜白模重跑一遍（3~5 秒/镜）。
@@ -1805,6 +1855,22 @@ class EpisodeRunner:
                       f"（其余重新桥接）")
         else:
             irs: list[dict[str, Any]] = [self._bridge(s) for s in picked]
+
+        # 人工打回（2026-11-24）：**只给被打回的镜头**的 IR 加 attempt 偏移 ->
+        # 这几镜 IR 变 -> 缓存 miss -> 只重渲它们；其余镜头命中缓存。
+        # （全局 seed 偏移是"整集重渲"，粒度太粗，已不再默认使用。）
+        _rw_shots = list(getattr(self, "rework_shots", None) or ())
+        if _rw_shots:
+            try:
+                from little_crew.runtime.stage_resume import mark_rework_shots as _mk_rw
+
+                _touched = _mk_rw(irs, picked, _rw_shots,
+                                  attempt=int(getattr(self, "rework_attempt", 1) or 1))
+                if _touched:
+                    print(f"  ↻ 打回重算 {len(_touched)} 镜：{'、'.join(_touched[:6])}"
+                          f"{'…' if len(_touched) > 6 else ''}")
+            except Exception as exc:                          # noqa: BLE001
+                print(f"  ⚠️ 打回镜头标记失败（按完整重渲处理）：{type(exc).__name__}: {exc}")
 
         # ---- IR 指纹：查"续跑为什么还重渲"（2026-11-10）----
         #
@@ -2126,11 +2192,11 @@ class EpisodeRunner:
             if _wd_g:
                 _stage_ev: dict[str, list[str]] = {}
                 _stage_map = {
-                    "director": locals().get("director_info"),
+                    "producer": locals().get("director_info"),
                     "production_designer": locals().get("art_info"),
                     "scene_designer": locals().get("scene_info"),
                     "gaffer": locals().get("lighting_info"),
-                    "line_producer": locals().get("sched_info"),
+                    "producer": locals().get("sched_info"),
                     "previs": locals().get("previs_info"),
                 }
                 for _aid, _info in _stage_map.items():
@@ -2338,7 +2404,7 @@ class EpisodeRunner:
         bed = _ms.resolve_bed(orch=self.orch, shots=picked, out_dir=out_dir,
                               ffmpeg=ffmpeg or "ffmpeg")
         film_s = float(bed.get("requestedSeconds") or _ms.film_seconds(picked))
-        if bed.get("via") == "composer":
+        if bed.get("via") == "audio_engineer":
             print(f"  配乐（composer）："
                   f"{float(bed.get('seconds') or 0):.1f}s"
                   f" · {bed.get('source') or ''}")
@@ -2558,6 +2624,16 @@ class EpisodeRunner:
                     except Exception as _e_fg:                # noqa: BLE001
                         print(f"  ⚠️ 造音色未运行：{type(_e_fg).__name__}: {_e_fg}")
                 _cast_map = _cast(_chars, _sheets, _have)
+                # 音频打回（2026-11-24）：换 TTS 种子，让同一句台词真的重新合成。
+                # `voice_track.build` 会把 cast_map 里的 seed 传给合成后端；
+                # 不换种子时，同一文本的 TTS 输出是确定性的 —— 打回等于没打回。
+                _vseed = getattr(self, "voice_rework_seed", None)
+                if _vseed:
+                    from little_crew.runtime.stage_resume import seed_cast_map as _seed_cast
+
+                    _seeded = _seed_cast(_cast_map, _vseed)
+                    if _seeded:
+                        print(f"  ↻ 音频打回：{_seeded} 个角色换种子重新合成")
                 # ---- 对白编辑（`dialogue_editor`）—— 2026-11-08 首次接上 ----
                 #
                 # 名册早就声明 `script.final -> shot.voice`，但从未被调用，
@@ -2566,9 +2642,9 @@ class EpisodeRunner:
                 _voice_plan = None
                 try:
                     _impls_v = getattr(self.orch, "_impls", {}) or {}
-                    if "dialogue_editor" in _impls_v:
+                    if "audio_engineer" in _impls_v:
                         _jv_out = self.orch.run_stage(
-                            "dialogue_editor", "shot.voice",
+                            "audio_engineer", "shot.voice",
                             {"script.final": script_draft})
                         if getattr(_jv_out, "ok", False):
                             _voice_plan = self.orch.blackboard.value("shot.voice")
@@ -2603,7 +2679,7 @@ class EpisodeRunner:
                                "sceneId": str(x.get("sceneId") or ""),
                                "emotion": str(x.get("emotion") or ""),
                                "plannedSeconds": float(x.get("estimateSeconds") or 0),
-                               "source": "dialogue_editor"}
+                               "source": "audio_engineer"}
                               for x in _voice_plan["lines"]]
                 _wd = getattr(self, "_workdir", None) or getattr(self, "workdir", None)
                 _vdir = (Path(str(_wd)) / "delivery" / "voice") if _wd else None
@@ -2645,8 +2721,10 @@ class EpisodeRunner:
                     _rows = _mx.plan(_trk["utterances"], shot_offsets=_offsets)
                     if _wd and _rows:
                         _sub = Path(str(_wd)) / "delivery"
-                        (_sub / "subtitles.srt").write_text(
-                            _mx.srt(_rows), encoding="utf-8")
+                        # 字幕开关（P1）：默认开；关掉就不写 subtitles.srt，成片也不烧字幕
+                        if getattr(self, "subtitles_enabled", True):
+                            (_sub / "subtitles.srt").write_text(
+                                _mx.srt(_rows), encoding="utf-8")
                         _bed, _film_s = self._stage_music(
                             picked, _sub,
                             getattr(self, "ffmpeg", "") or "ffmpeg")
@@ -2655,7 +2733,9 @@ class EpisodeRunner:
                         # 听感一致要靠积分响度。
                         import os as _os_ln
 
-                        _ln_on = (_os_ln.environ.get("LITTLE_CREW_LOUDNORM") or "1") != "0"
+                        _ln_attr = getattr(self, "loudnorm_enabled", None)
+                        _ln_on = ((_os_ln.environ.get("LITTLE_CREW_LOUDNORM") or "1") != "0"
+                                  if _ln_attr is None else bool(_ln_attr))
                         _mix = _mx.build(
                             _rows, str(_sub / "mix.wav"),
                             ffmpeg=getattr(self, "ffmpeg", "") or "ffmpeg",
@@ -5562,13 +5642,13 @@ class EpisodeRunner:
         它是"这片要花多少"的前置预估，不是质量门禁。
         """
         impls = getattr(self.orch, "_impls", {}) or {}
-        if "line_producer" not in impls:
+        if "producer" not in impls:
             return {}
         shot_list = self.orch.blackboard.value("shot.list")
         if shot_list is None:
             return {"ok": False, "reason": "没有镜头表 —— 无法排期"}
         try:
-            out = self.orch.run_stage("line_producer", "production.schedule",
+            out = self.orch.run_stage("producer", "production.schedule",
                                      {"shot.list": shot_list})
         except Exception as e:                                # noqa: BLE001
             return {"ok": False, "reason": f"{type(e).__name__}: {e}"[:160]}
@@ -5887,7 +5967,7 @@ class EpisodeRunner:
         于是出现过"一场只给一个镜头"。
 
         三步：
-          1. `run_stage("director", "episode.direct", {"script.draft": ...})`
+          1. `run_stage("producer", "episode.direct", {"script.draft": ...})`
           2. 从黑板取 `episode.plan`
           3. **注入分镜师的 `plan` 属性**（它有就设，没有就跳过）
 
@@ -5898,14 +5978,14 @@ class EpisodeRunner:
         "没有预算"与"预算为空"就分不清了。
         """
         impls = getattr(self.orch, "_impls", {}) or {}
-        if "director" not in impls:
+        if "producer" not in impls:
             return {}
         try:
             _payload = {"script.draft": script}
             _brief = getattr(self, "episode_brief", None)
             if isinstance(_brief, Mapping):
                 _payload["episode.brief"] = dict(_brief)
-            out = self.orch.run_stage("director", "episode.direct", _payload)
+            out = self.orch.run_stage("producer", "episode.direct", _payload)
         except Exception as e:                                # noqa: BLE001
             return {"ok": False, "reason": f"{type(e).__name__}: {e}"[:160]}
         if not getattr(out, "ok", False):
@@ -5914,7 +5994,7 @@ class EpisodeRunner:
 
         plan = self.orch.blackboard.value("episode.plan")
         if not isinstance(plan, Mapping):
-            return {"ok": False, "reason": "导演助理没有产出单集拍摄规划"}
+            return {"ok": False, "reason": "制片主任没有产出单集拍摄规划"}
         # 导演默认机位（cameraDefaults）：**CLI 显式设置优先**；
         # 否则整集继承导演默认（单镜 camera_map 仍可覆盖）。
         _cd = plan.get("cameraDefaults") or {}

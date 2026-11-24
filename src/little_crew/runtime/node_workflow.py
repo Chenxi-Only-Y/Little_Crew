@@ -18,7 +18,34 @@ from little_crew.runtime.video import find_ffmpeg
 SCRIPT = "script.final"
 FRAME = "shot.image"
 SOURCE = "source.novel"
-ROLE_CONTRACTS = json.loads(Path(__file__).with_name("workflow_contracts.json").read_text(encoding="utf-8"))
+
+
+def load_role_contracts() -> dict[str, Any]:
+    """读画布"职业 → 产物"契约。**唯一真源在仓库根 `contracts/`。**
+
+    这是前后端之间**唯一**的共享面：
+      · 后端（本模块）在运行期读它；
+      · 前端 `frontend/src/features/canvas/workflowContracts.ts` 在构建期读它。
+    两边读**同一份文件**，所以不存在"两套契约漂移"。
+
+    为什么不再放在 `runtime/` 里：放在后端包里，前端就只能用
+    `../../../../src/little_crew/runtime/...` 这种相对路径伸手进来 ——
+    那是 0.9.0 之前"前后端分离"唯一没断开的地方。移到 `contracts/` 之后
+    边界是**结构性的**，并由 `tests/test_architecture.py` 的前后端边界守卫强制。
+
+    打包说明：wheel 由 `pyproject.toml` 的 `force-include` 把这份文件投进
+    `little_crew/runtime/`，安装后仍从包内读到；源码树（editable / 直接运行）
+    读仓库根的 `contracts/`。
+    """
+    packaged = Path(__file__).with_name("workflow_contracts.json")
+    if packaged.is_file():
+        return json.loads(packaged.read_text(encoding="utf-8"))
+    from little_crew.config import repo_root
+
+    return json.loads((repo_root() / "contracts" / "workflow_contracts.json").read_text(encoding="utf-8"))
+
+
+ROLE_CONTRACTS = load_role_contracts()
 PARAM_TEXT = {"text": 12000, "title": 200, "model": 100, "prompt": 5000, "voice": 100,
               "negativePrompt": 5000, "imageService": 100}
 PARAM_NUMBERS = {"shotBudget": (2, 80), "maxLine": (10, 200), "temperature": (0, 2),
@@ -47,7 +74,9 @@ def _validate_node(node: Any, by_id: dict) -> str:
             raise ValueError("文本来源须提供不超过 12000 字的原始故事或终稿剧本")
         return node_id
     spec = ROLE_CONTRACTS.get(role, {}) if isinstance(role, str) else {}
-    if not spec or output not in spec["outputs"] + spec.get("legacyOutputs", []):
+    # 2026-11-23：`legacyOutputs`（分镜师直接出首帧那一代）已随旧画布删除，
+    # 现在只认契约声明的 `outputs`。
+    if not spec or output not in spec["outputs"]:
         raise ValueError(f"节点 {node_id} 的职业或产物不受支持")
     scene = node.get("scene")
     if scene is not None and (type(scene) is not int or not 1 <= scene <= 999):

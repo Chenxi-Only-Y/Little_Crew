@@ -24,8 +24,8 @@ F_ORDER = "F-ORDER-CYCLE"
 
 #: 显式顺序约束：产物关系推不出来、但业务上必须先做的关系
 EXPLICIT_AFTER: dict[str, tuple[str, ...]] = {
-    "director": ("screenwriter",),
-    "storyboard_artist": ("director", "character_designer", "scene_designer"),
+    "producer": ("screenwriter",),
+    "storyboard_artist": ("producer", "character_designer", "scene_designer"),
     "gaffer": ("scene_designer",),
     "camera_operator": ("storyboard_artist", "gaffer"),
     "continuity_supervisor": ("camera_operator",),

@@ -4,8 +4,10 @@ export type ProjectEpisode = {
   id: string; code: string; title: string; template?: WorkflowTemplate; runId?: string; script?: string; outputKey?: string;
 };
 export type SeriesProject = { id: string; title: string; episodes: ProjectEpisode[] };
-const storageKey = "lc-workspace-projects:1";
-const hiddenDemoKey = "lc-workspace-hidden-demos:1";
+// 键带版本号：2026-11-23 删掉旧画布/旧职位后，旧数据**不迁移**，
+// 直接把版本从 1 抬到 2 —— 旧浏览器数据自然失效，不留下半新半旧的项目。
+const storageKey = "lc-workspace-projects:2";
+const hiddenDemoKey = "lc-workspace-hidden-demos:2";
 
 export function readHiddenDemoEpisodes(): string[] {
   try {

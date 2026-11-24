@@ -6,11 +6,15 @@ from little_crew.plugin import ensure_default_plugins, get_registry
 
 
 def role_implementation(agent_id: str, variant: str) -> Callable[..., Any]:
-    """取角色执行入口；仅确保默认剧组已加载。"""
-    from .core_crew import LEGACY_REVIEWERS
+    """取角色执行入口；仅确保默认剧组已加载。
 
-    legacy = LEGACY_REVIEWERS.get(agent_id)
-    if legacy and variant in legacy.IMPLEMENTATIONS:
-        return legacy.IMPLEMENTATIONS[variant]
+    先查**剧本审读者**（`SCRIPT_REVIEWERS`：它们不是名册职位，但属执行路径），
+    再查插件注册表里的职位实现。
+    """
+    from .core_crew import SCRIPT_REVIEWERS
+
+    reviewer = SCRIPT_REVIEWERS.get(agent_id)
+    if reviewer and variant in reviewer.IMPLEMENTATIONS:
+        return reviewer.IMPLEMENTATIONS[variant]
     ensure_default_plugins()
     return get_registry().role_implementation(agent_id, variant)

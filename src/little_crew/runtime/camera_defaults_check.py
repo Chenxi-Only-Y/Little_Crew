@@ -30,7 +30,7 @@ class _BB:
 class _Orch:
     def __init__(self, plan: dict, sb=None) -> None:
         self.blackboard = _BB(plan)
-        self._impls = {"director": object(),
+        self._impls = {"producer": object(),
                        "storyboard_artist": sb if sb is not None else object()}
 
     def run_stage(self, *a, **k):

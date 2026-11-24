@@ -929,10 +929,10 @@ class CrewOrchestrator:
 
     def _spec(self, agent_id: str) -> AgentSpec | None:
         from little_crew.agent.roster import DEFAULT_ROSTER
-        from little_crew.agent.roles.core_crew import LEGACY_REVIEWERS
+        from little_crew.agent.roles.core_crew import SCRIPT_REVIEWERS
 
-        if agent_id in LEGACY_REVIEWERS:
-            return LEGACY_REVIEWERS[agent_id].SPEC
+        if agent_id in SCRIPT_REVIEWERS:
+            return SCRIPT_REVIEWERS[agent_id].SPEC
         for a in DEFAULT_ROSTER:
             if a.agent_id == agent_id:
                 return a

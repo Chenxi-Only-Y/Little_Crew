@@ -32,6 +32,9 @@ WORKDIR /app
 ARG PIP_INDEX_URL=""
 COPY pyproject.toml README.md LICENSE /app/
 COPY src/ /app/src/
+# 前后端共享契约（职业→产物）。后端运行期读它，前端构建期读它。
+# 不 COPY 会让镜像里的画布执行器在 import 时失败。
+COPY contracts/ /app/contracts/
 COPY config/providers.custom.json /app/config/providers.custom.json
 RUN if [ -n "$PIP_INDEX_URL" ]; then \
         pip install --no-cache-dir --index-url "$PIP_INDEX_URL" -e ".[media]" ; \

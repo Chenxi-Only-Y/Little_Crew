@@ -178,6 +178,70 @@ def main() -> int:
         check("D2 ★★ 自动交付页展示抽检场次、重画复审和缺失编制",
               all(text in html for text in ("没有记录剧组编制", "覆盖 2/3 场", "OLD-1", "仍有问题")), "")
 
+    # 人工干预与续跑（2026-11-24）：有记录要展示，没记录要写明"无人为介入"
+    with tempfile.TemporaryDirectory() as td:
+        wd = Path(td)
+        (wd / "delivery").mkdir()
+        from little_crew.runtime.episode import write_delivery
+
+        _w(wd / "delivery" / "human_control.json", {
+            "kind": "human.control",
+            "rework": {"applied": {"artifacts": ["shot.image"], "shots": ["SH-9"],
+                                   "note": "人物不像", "checkpointStage": "render"},
+                       "shots": ["SH-9"], "mode": "shots"},
+            "resume": {"from": "render", "reusedStages": ["script", "storyboard"],
+                       "recomputeStages": ["render"]},
+            "cache": {"hits": 7, "rendered": 2, "secondsSaved": 12.5},
+        })
+        write_delivery(wd, result={"episodeId": "HC", "ok": True})
+        html2 = (wd / "report" / "index.html").read_text(encoding="utf-8")
+        check("D3 ★★★ 打回/续跑记录进报告（对象/备注/复用阶段/省下的秒数）",
+              all(text in html2 for text in ("人工干预与续跑", "打回对象", "人物不像",
+                                             "剧本", "12.5")), "")
+
+    with tempfile.TemporaryDirectory() as td:
+        wd = Path(td)
+        (wd / "delivery").mkdir()
+        from little_crew.runtime.episode import write_delivery
+
+        write_delivery(wd, result={"episodeId": "HC2", "ok": True})
+        html3 = (wd / "report" / "index.html").read_text(encoding="utf-8")
+        check("D4 ★★ 没干预时报告要写明（不静默留白）",
+              "没有人为介入" in html3 or "无人为介入" in html3, "")
+
+    # 参数证据（P0，2026-11-24）
+    with tempfile.TemporaryDirectory() as td:
+        wd = Path(td)
+        (wd / "delivery").mkdir()
+        from little_crew.runtime.episode import write_delivery
+
+        _w(wd / "delivery" / "params.json", {
+            "kind": "episode.params",
+            "project": {"styleHint": "国漫厚涂", "shotsTarget": 9, "cover": True},
+            "crewLlm": {"screenwriter": {"model": "deepseek-flash", "temperature": 0.4}},
+        })
+        write_delivery(wd, result={"episodeId": "P0", "ok": True})
+        page = (wd / "report" / "index.html").read_text(encoding="utf-8")
+        check("D5 ★★★ 参数记录进报告（项目参数 + 职业模型设置）",
+              "国漫厚涂" in page and "deepseek-flash" in page and "参数" in page, "")
+
+    # 尾帧导出（P2，2026-11-24）
+    with tempfile.TemporaryDirectory() as td:
+        wd = Path(td)
+        (wd / "delivery").mkdir()
+        from little_crew.runtime.episode import write_delivery
+
+        _w(wd / "delivery" / "tail_SH-1.jpg", {"kind": "stub"})
+        _w(wd / "delivery" / "tails.json", {
+            "kind": "episode.tails", "enabled": True, "count": 1,
+            "frames": [{"shotId": "SH-1", "file": "tail_SH-1.jpg", "source": "video"}],
+            "skipped": [{"shotId": "SH-2", "reason": "没有视频/图片产物"}],
+        })
+        write_delivery(wd, result={"episodeId": "TAIL", "ok": True})
+        page = (wd / "report" / "index.html").read_text(encoding="utf-8")
+        check("D6 ★★★ 尾帧导出进报告（镜头号/来源/跳过原因）",
+              "尾帧导出" in page and "SH-1" in page and "没有视频/图片产物" in page, "")
+
     n = sum(1 for _, ok, _ in _r if ok)
     print()
     for name, ok, detail in _r:

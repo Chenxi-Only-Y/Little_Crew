@@ -225,10 +225,10 @@ def build_registry(roster: Sequence[AgentSpec] = DEFAULT_ROSTER,
     for spec in roster:
         reg.register_agent(spec.manifest())
     if any(spec.agent_id == "script_planner" for spec in roster):
-        from little_crew.agent.roles.core_crew import LEGACY_REVIEWERS
+        from little_crew.agent.roles.core_crew import SCRIPT_REVIEWERS
 
         declared = {spec.agent_id for spec in roster}
-        for agent_id, module in LEGACY_REVIEWERS.items():
+        for agent_id, module in SCRIPT_REVIEWERS.items():
             if agent_id not in declared:
                 reg.register_agent(module.SPEC.manifest())
     if register_tools:
@@ -289,11 +289,12 @@ def validate_roster(roster: Sequence[AgentSpec] = DEFAULT_ROSTER) -> list[str]:
         if n > 1:
             problems.append(f"agent_id 重复 {aid!r}（出现 {n} 次）")
 
-    # 2) 唯一导演
-    directors = [s for s in roster if s.department is Department.DIRECTOR]
-    if len(directors) != 1:
+    # 2) 唯一的 L1 决策职位（2026-11-23：不再由「导演组」推导 —— 导演组已并入制片组）
+    decision = [s for s in roster if s.decision]
+    if len(decision) != 1:
         problems.append(
-            f"应有且仅有一个「导演助理」（Department.DIRECTOR），实得 {len(directors)} 个"
+            f"应有且仅有一个 L1 决策职位（decision=True），实得 {len(decision)} 个："
+            + str([s.agent_id for s in decision])
         )
 
     # 3) 依赖闭合
@@ -339,7 +340,7 @@ def validate_roster(roster: Sequence[AgentSpec] = DEFAULT_ROSTER) -> list[str]:
     }
     # 导演消费审查意见（据此决定返工）—— 显式补入，避免误报孤儿
     for s in roster:
-        if s.department is Department.DIRECTOR:
+        if s.decision:
             required.update(s.consumes)
 
     for p in sorted(produced):

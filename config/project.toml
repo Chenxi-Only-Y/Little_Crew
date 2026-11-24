@@ -1,13 +1,28 @@
 # ============================================================================
 #  项目可调参数 —— 小剧组 · Little Crew
 #
-#  规则（STRUCTURE.md §2）：
+#  ⚠️ **运行期不读本文件**（2026-11-23 核实）：`src/` 里没有任何 `tomllib`
+#  读取者，仓库里唯一读它的是 `tests/bump_version.py`（只取 `[project].version`）。
+#  下面 `[production]` / `[budget]` / `[execution]` / `[cache]` / `[checkpoint]` /
+#  `[gates]` / `[consistency]` / `[license]` / `[logging]` 的值是**设计目标与
+#  实测结论的记录**，改了**不会影响运行行为**。改之前想清楚这一点，
+#  否则会掉进"明明把阈值调了却没生效"的坑。
+#
+#  运行期实际生效的位置：
+#    · 验收阈值/权重：`agent/messages.py`（QC-5 权重）、`agent/orchestrator.py`（65 分线，
+#      可被环境变量覆盖）
+#    · 单镜时长/分辨率/帧率：`models/registry.py`、`runtime/video.py`
+#    · 预算：`runtime/series_budget.py`、`agent/budget.py`
+#    · 授权判定：`governance/license.py`（`LICENSE_CATALOG`）+ `config/.env` 的 DEPLOY_*
+#
+#  以下是本文件自身的历史约定（保留）：
 #    · 这里只放"会因换机器 / 换部署而变"的参数
 #    · 真实密钥放仓库外的凭据文件
 #    · 核心逻辑（编译规则表 / 授权目录 / IR Schema）不放这里 —— 它们是代码
 #
 #  本文件的值来自 docs/02-模型调研与适配方案.md 的实测结论，
 #  凡标注「实测」的项都有本机实测数据支撑，改动前请先看该文档。
+#  接线计划见 docs/24-文件层次与前后端边界规范.md §7 第 6 项。
 # ============================================================================
 
 [project]
@@ -113,16 +128,19 @@ deterministic_first = true
 max_threshold_relax = 0.15
 
 [gates.scoring]
-# QC-5 五维权重（阶段不同权重不同，此处为 S3 分镜阶段）
-completeness = 0.15
-consistency = 0.30
+# QC-5 五维权重（阶段不同权重不同，此处为 S3 分镜阶段）。
+# ⚠️ 这四个数字**必须与代码一致**：`agent/messages.py` 的 `DEFAULT_QC5_WEIGHTS`。
+# 改这里而不改代码 = 只改文档，`cli/project_toml_check.py` 会红。
+consistency = 0.40
+completeness = 0.25
 quality = 0.25
-executability = 0.25
+feasibility = 0.05
 compliance = 0.05
-# 判定阈值
-pass_threshold = 80
+# 判定阈值：与 `agent/orchestrator.py` 的 `PASS_THRESHOLD`（65）同源。
+# 65 来自 `research/threshold-calibration/` 的 10 次实测标定。
+pass_threshold = 65
 human_review_threshold = 65
-# 服务端计算分与模型自报分的最大容许偏差，超出则报告作废
+# 服务端计算分与模型自报分的最大容许偏差，超出则报告作废（`messages.SELF_REPORT_TOLERANCE`）
 max_self_report_deviation = 5
 # 审查循环最大轮数
 max_review_rounds = 3

@@ -5,7 +5,7 @@
 | 修改范围 | 维护位置 |
 | --- | --- |
 | 单集职业声明与执行入口 | `src/little_crew/agent/roles/`、`agent/roster.py` |
-| 画布可连线的产物及执行 | `runtime/workflow_contracts.json`、`node_workflow.py`、`node_workflow_roles.py` |
+| 画布可连线的产物及执行 | `contracts/workflow_contracts.json`、`node_workflow.py`、`node_workflow_roles.py` |
 | 既有整集任务及报告 | `runtime/episode.py`、`runtime/report_html.py`、`api/server.py` |
 | 外置程序启动、设置与凭据 | `api/local_services.py`、`api/settings.py`、`config.py` |
 | 系列运行、场景资产与费用 | `tools/series_run.py`、`runtime/series_bible.py`、`runtime/series_budget.py` |

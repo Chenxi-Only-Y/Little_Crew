@@ -3,7 +3,7 @@
 原则（项目纪律）：
 1. 核心（`runtime/` / `agent/` / `compiler/` / `api/`）**不 import 具体插件**
 2. 插件通过 `PluginManifest.provides` 注册能力（如 `series.plan`），
-   通过 `PluginManifest.positions` 声明**剧组职位**（如 19 个核心职位）
+   通过 `PluginManifest.positions` 声明**剧组职位**（如 17 个核心职位）
 3. 插件可卸载；缺插件时功能给出明确提示，不崩、不影响默认 19 职位单集流水线
 4. 插件只能依赖核心公开模块（`runtime.*` / `agent.*`），反向依赖禁止
 
@@ -17,11 +17,11 @@ from little_crew.plugin import load_plugins, get_registry
 load_plugins(["little_crew.agent.roles.showrunner"])
 get_registry().positions()        # 全部职位（默认 19，加载 showrunner 后 20）
 get_registry().default_roster()   # 默认名册职位（仅 default_roster=True 插件）
-get_registry().position_owner("director")   # -> "core_crew"
+get_registry().position_owner("producer")   # -> "core_crew"
 get_registry().role_implementation("showrunner", "plan")
 ```
 
-**20/20 口径**：19 个核心职位（`agent/roles/core_crew.py`，`default_roster=True`）
+**18/18 口径**：17 个核心职位（`agent/roles/core_crew.py`，`default_roster=True`）
 + 1 个总导演/showrunner（`agent/roles/showrunner.py`），全部通过 positions 声明；
 默认单集名册仍是 19（showrunner 是插件专属，不进默认名册）。
 

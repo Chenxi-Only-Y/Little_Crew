@@ -26,6 +26,7 @@ from __future__ import annotations
 import ast
 import os
 import fnmatch
+import re
 import sys
 from pathlib import Path
 
@@ -292,6 +293,316 @@ def _check_gitignore_shadows_src() -> list[str]:
                     f"；应改成 `/{pkg}/` 只忽略根目录的同名目录")
     return problems
 
+
+# ---------------------------------------------------------------------------
+# 存储守卫 ⑦：`.gitignore` 裸规则的**作用范围**（不止 src）
+# ---------------------------------------------------------------------------
+#
+# ⑥ 只查了 `src/little_crew/` 的包名。2026-11-23 发现同一类错误的另一个受害者：
+# `.gitignore` 的 `comfyui*/` 本意是"根目录下有人把 ComfyUI 解压进来了"，
+# 而裸名字匹配**任意深度** —— 于是 `research/comfyui-internals/`
+# （ComfyUI 源码快照；docs/01 与 capability/comfy_interfaces.py 都引它当行号依据）
+# 被整目录吞掉：`git status` 干净、clone 下来却"引用在、证据不在"。
+#
+# 判据：**裸名字规则只允许命中构建产物名**；有意图的忽略必须写成带路径形式
+# （`research/**/cache/`、`/outputs/`、`research/comfyui-internals/*.py`）。
+# 这样"误伤"与"有意"在盘上可区分，而不是靠谁记得。
+
+_PROTECTED_SCOPE_ROOTS: tuple[str, ...] = (
+    "src/little_crew", "frontend/src", "tests", "docs", "research", "assets",
+)
+
+#: **允许**到处生效的构件名 —— 它们是工具自动生成的，任何深度都该被忽略
+#: （`__pycache__` 出现在哪一层都不是"证据"）。这张表是"裸名字"的准入名单：
+#: 不在表里的裸名字就是可疑的（`comfyui*` 就是被这条抓到的）。
+_ARTIFACT_NAMES: frozenset[str] = frozenset({
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".idea", ".vscode", ".venv", "venv", "build", "dist", "node_modules",
+    "htmlcov", ".tox", ".nox", ".eggs", "pip-wheel-metadata",
+})
+
+
+def _check_gitignore_scope() -> list[str]:
+    """裸规则不得命中受保护根下的任何目录。**返回违规说明列表。**"""
+    gi = ROOT / ".gitignore"
+    if not gi.is_file():
+        return [".gitignore 不存在，无法校验"]
+
+    patterns = [ln.strip() for ln in gi.read_text(encoding="utf-8").splitlines()
+                if ln.strip() and not ln.strip().startswith(("#", "!"))]
+
+    problems: list[str] = []
+    for pat in patterns:
+        if pat.startswith("/"):
+            continue                     # 已锚到根：作用范围是明确的
+        base = pat.rstrip("/")
+        if not base or "/" in base:
+            continue                     # 带路径的规则 -> 意图明确
+        if base in _ARTIFACT_NAMES:
+            continue                     # 工具自动生成物：到处忽略是合理的
+        for rel in _PROTECTED_SCOPE_ROOTS:
+            d = ROOT / rel
+            if not d.is_dir():
+                continue
+            for child in sorted(d.iterdir()):
+                if not child.is_dir() or child.name in _ARTIFACT_NAMES:
+                    continue
+                if fnmatch.fnmatchcase(child.name, base):
+                    problems.append(
+                        f".gitignore 裸规则 `{pat}` 命中了 {rel}/{child.name}/"
+                        f"（裸名字匹配任意深度）。若是有意忽略，请写成带路径的"
+                        f"形式（如 `{rel}/{child.name}/`）；若是兜底规则，请锚到根"
+                        f"（`/{base}/`）")
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# 存储守卫 ⑧：前后端边界
+# ---------------------------------------------------------------------------
+#
+# 一条目录规则写"前端在 frontend/、后端在 src/little_crew/"，不等于分离。
+# 真正要断的是**互相伸手**：
+#   ① 后端读前端目录（0.9.0 之前的 `runtime/node_workflow_media.py` 读
+#      `frontend/public/demo/*.jpg` 当演示帧）；
+#   ② 前端 import 后端包内文件（0.9.0 之前的 `workflowContracts.ts` 用
+#      `../../../../src/little_crew/runtime/workflow_contracts.json`）；
+#   ③ 两端各自留一份"契约副本"然后慢慢漂移。
+#
+# 所以规则只有一条：**两端只允许在 `contracts/` 交汇，且只有那一份文件。**
+# 注释与 docstring 不算违规 —— 它们本来就要提到对方（否则解释不清边界）。
+
+_CONTRACT_FILE = "contracts/workflow_contracts.json"
+
+
+def _docstring_constant_ids(tree: ast.AST) -> set[int]:
+    """收集 docstring 对应的 `ast.Constant` 的 id（这些不计入"引用"）。"""
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef,
+                             ast.AsyncFunctionDef)):
+            body = getattr(node, "body", []) or []
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value,
+                                                                     ast.Constant):
+                ids.add(id(body[0].value))
+    return ids
+
+
+def _check_frontend_backend_boundary() -> list[str]:
+    """前后端只能通过 `contracts/` 交汇。**返回违规说明列表。**"""
+    problems: list[str] = []
+    pkg = ROOT / "src" / "little_crew"
+    front = ROOT / "frontend"
+    if not pkg.is_dir():
+        return [f"找不到后端包目录 {pkg}"]
+    if not front.is_dir():
+        return [f"找不到前端目录 {front}"]
+
+    # ① 后端不得引用前端目录（只看字符串常量，注释/docstring 豁免）
+    for p in sorted(pkg.rglob("*.py")):
+        try:
+            tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"))
+        except SyntaxError:
+            continue
+        doc_ids = _docstring_constant_ids(tree)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+                continue
+            if id(node) in doc_ids:
+                continue
+            if re.search(r"(^|[/\\])frontend([/\\]|$)", node.value):
+                problems.append(
+                    f"后端引用了前端目录：{p.relative_to(ROOT)}:{node.lineno} "
+                    f"{node.value[:60]!r} —— 后端不得读 frontend/（演示素材归 assets/）")
+
+    # ② 前端 import 只允许落在 frontend/ 与 contracts/
+    for p in sorted((front / "src").rglob("*.ts")) + sorted(
+            (front / "src").rglob("*.tsx")):
+        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = line.strip()
+            if stripped.startswith(("//", "*", "/*")):
+                continue
+            for spec in re.findall(r"""from\s+["']([^"']+)["']""", line):
+                if not spec.startswith("."):
+                    continue
+                target = (p.parent / spec).resolve()
+                try:
+                    rel = target.relative_to(ROOT)
+                except ValueError:
+                    problems.append(
+                        f"前端 import 解析到仓库外：{p.relative_to(ROOT)} -> {spec}")
+                    continue
+                if rel.parts[0] not in ("frontend", "contracts"):
+                    problems.append(
+                        f"前端 import 越界：{p.relative_to(ROOT)} -> {spec}"
+                        f"（落到 {rel}；只允许 frontend/ 与 contracts/）")
+
+    # ②b 两种语言的源文件不得混进对方目录
+    for p in sorted(front.rglob("*.py")):
+        if "node_modules" in p.parts or "dist" in p.parts:
+            continue
+        problems.append(f"前端目录里出现 Python 源文件：{p.relative_to(ROOT)}")
+    for pat in ("*.ts", "*.tsx", "*.css"):
+        for p in sorted(pkg.rglob(pat)):
+            problems.append(f"后端包目录里出现前端源文件：{p.relative_to(ROOT)}")
+
+    # ③ 共享契约必须存在，且两端各读**同一份**
+    contract = ROOT / _CONTRACT_FILE
+    if not contract.is_file():
+        problems.append(f"{_CONTRACT_FILE} 缺失 —— 前后端唯一共享面必须存在")
+    else:
+        backend = pkg / "runtime" / "node_workflow.py"
+        frontend = front / "src" / "features" / "canvas" / "workflowContracts.ts"
+        if not backend.is_file() or "contracts" not in backend.read_text(
+                encoding="utf-8", errors="replace"):
+            problems.append(
+                f"{backend.relative_to(ROOT)} 没有从 contracts/ 读契约 —— "
+                f"后端不得自带副本（两份契约必然漂移）")
+        if not frontend.is_file() or _CONTRACT_FILE not in frontend.read_text(
+                encoding="utf-8", errors="replace"):
+            problems.append(
+                f"{frontend.relative_to(ROOT)} 没有 import {_CONTRACT_FILE} —— "
+                f"前端不得自带副本（两份契约必然漂移）")
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# 存储守卫 ⑨：`*_check.py` 的命名契约
+# ---------------------------------------------------------------------------
+#
+# 项目里 `*_check.py` 是一个**有含义的后缀**：可独立运行的套件
+# （有 `main()`、打印「结果：n/m 通过」、登记在 `tests/run_all.py`）。
+# 2026-11-23 发现 `review/voice_check.py` 其实是库模块（被两个模块 import），
+# 只因名字带了 `_check` 就被当成"漏登记的套件"——已改名 `voice_metrics.py`。
+# 这条守卫让下次同类混用直接变红，而不是靠人肉扫。
+
+def _check_check_module_contract() -> list[str]:
+    """`*_check.py` 必须是可独立运行的注册套件。**返回违规说明列表。**"""
+    run_all = ROOT / "tests" / "run_all.py"
+    if not run_all.is_file():
+        return ["tests/run_all.py 不存在，无法校验自检登记"]
+    registry = run_all.read_text(encoding="utf-8", errors="replace")
+
+    problems: list[str] = []
+    src = ROOT / "src"
+    for p in sorted((src / "little_crew").rglob("*_check.py")):
+        if "__pycache__" in p.parts:
+            continue
+        mod = ".".join(p.relative_to(src).with_suffix("").parts)
+        body = p.read_text(encoding="utf-8", errors="replace")
+        if "def main(" not in body:
+            problems.append(
+                f"{mod} 名字是自检脚本但没有 main() —— 库模块请改名"
+                f"（例如 `voice_check.py` -> `voice_metrics.py`）")
+        if "结果：" not in body:
+            problems.append(
+                f"{mod} 不打印「结果：n/m 通过」—— run_all 只能靠退出码判定，"
+                f"条数会丢失（也就发现不了「用例被误删」）")
+        if mod not in registry:
+            problems.append(
+                f"{mod} 未登记在 tests/run_all.py —— 全量套件不会跑它，"
+                f"它的存在等于没有")
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# 存储守卫 ⑩：文档编号
+# ---------------------------------------------------------------------------
+#
+# 2026-11-23 的实际情况：`docs/` 里 04–11、13–19 是删文档留下的空洞，附录 A
+# 被删后只剩 B/C（字母也不连续），新文档只能"接着往上加"。于是编号失去意义 ——
+# 看编号既猜不出分组，也判断不出新旧。
+#
+# 规则（与 docs/README.md 的「编号规则」同源）：
+#   · `NN-标题.md`      —— 编号分 0x/1x/2x… 组，**组内从 N0 连续、不留空号**
+#   · `附录X-标题.md`   —— 字母从 A 连续
+#   · 每份文档都要出现在 `docs/README.md` 的索引里（否则等于没人找得到）
+#   · 文件名不带年份（日期属于内容）
+# 删文档时"把后面编号前移 + 改引用"是硬要求，不是风格问题。
+_DOC_NUMBERED = re.compile(r"^(?P<num>\d{2})-(?P<title>[^-].*)\.md$")
+_DOC_APPENDIX = re.compile(r"^附录(?P<letter>[A-Z])-(?P<title>.+)\.md$")
+_DOC_YEAR = re.compile(r"(?:19|20)\d{2}")
+
+
+def _check_docs_numbering() -> list[str]:
+    """docs/ 的编号必须成组连续、且全部进索引。**返回违规说明列表。**"""
+    docs = ROOT / "docs"
+    if not docs.is_dir():
+        return ["docs/ 目录不存在"]
+    readme = docs / "README.md"
+    if not readme.is_file():
+        return ["docs/README.md 不存在 —— 文档索引是编号规则的单一来源"]
+    index = readme.read_text(encoding="utf-8", errors="replace")
+
+    problems: list[str] = []
+    groups: dict[int, list[int]] = {}
+    letters: list[str] = []
+
+    for p in sorted(docs.glob("*.md")):
+        if p.name == "README.md":
+            continue
+        numbered = _DOC_NUMBERED.match(p.name)
+        appendix = _DOC_APPENDIX.match(p.name)
+        if numbered:
+            num = int(numbered.group("num"))
+            groups.setdefault(num // 10, []).append(num)
+        elif appendix:
+            letters.append(appendix.group("letter"))
+        else:
+            problems.append(
+                f"docs/{p.name} 不符合编号规则：应为 `NN-标题.md`（00–99）"
+                f"或 `附录X-标题.md`")
+            continue
+        if p.name not in index:
+            problems.append(
+                f"docs/{p.name} 没有出现在 docs/README.md 的索引里 —— "
+                f"没进索引的文档等于没人找得到")
+        if _DOC_YEAR.search(p.name):
+            problems.append(
+                f"docs/{p.name} 文件名里带年份 —— 日期属于内容，不属于编号")
+
+    for tens, nums in sorted(groups.items()):
+        want = list(range(tens * 10, tens * 10 + len(nums)))
+        if sorted(nums) != want:
+            problems.append(
+                f"docs/ 的 {tens}x 组编号有空洞或重复：{sorted(nums)}"
+                f"（组内必须从 {tens}0 起连续；删文档后要把后面编号前移并改引用）")
+
+    if letters:
+        want_letters = [chr(ord("A") + i) for i in range(len(letters))]
+        if sorted(letters) != want_letters:
+            problems.append(
+                f"docs/ 的附录编号必须从 A 起连续：{sorted(letters)}")
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# 存储守卫 ⑪：`research/` 的索引
+# ---------------------------------------------------------------------------
+#
+# 2026-11-23 的数：32 个一级目录里 21 个没有 README —— 证据在，但"这是什么、
+# 什么条件跑出来的、怎么复现"只能靠猜。补 21 份小 README 会立刻腐烂，
+# 所以改成**一份索引**（`research/README.md`）+ 一条守卫：每个一级目录都要在
+# 索引里有一行。加目录的人顺手加一行，成本最低、也不容易忘。
+def _check_research_index() -> list[str]:
+    """`research/` 的每个一级目录都必须在 `research/README.md` 里登记。**返回违规说明列表。**"""
+    res = ROOT / "research"
+    if not res.is_dir():
+        return ["research/ 目录不存在"]
+    index = res / "README.md"
+    if not index.is_file():
+        return ["research/README.md 不存在 —— 证据目录需要一个索引说明它是什么"]
+    text = index.read_text(encoding="utf-8", errors="replace")
+    problems: list[str] = []
+    for d in sorted(p for p in res.iterdir() if p.is_dir()):
+        if d.name in ("__pycache__",):
+            continue
+        if f"`{d.name}`" not in text:
+            problems.append(
+                f"research/{d.name}/ 没有在 research/README.md 的索引里登记 —— "
+                f"补一行（内容 + 样本条件 + 有无独立 README）")
+    return problems
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
@@ -433,6 +744,15 @@ ALLOWED_ROOT_ENTRIES: frozenset[str] = frozenset({
     # 白名单多列一个不存在的目录是**无害**的：检查是"根里的条目 ∈ 白名单"，
     # 不是"白名单 ⊆ 根里的条目"。
     "legacy",
+    # 前后端共享契约（2026-11-23）：**唯一**允许两端同时读的目录。
+    #
+    # 为什么必须单独一层而不是塞进某一侧：`workflow_contracts.json`
+    # 同时被后端（`runtime/node_workflow.py`，运行期）与前端
+    # （`frontend/src/features/canvas/workflowContracts.ts`，构建期）读取。
+    # 放在任一侧，另一侧就只能用 `../../` 伸手进对方内部 —— 那正是
+    # "前后端分离"没断开的那一条。移到根 `contracts/` 后，边界是结构性的，
+    # 并由 `_check_frontend_backend_boundary()` 持续检查。
+    "contracts",
     # 入库的顶层文件
     "README.md", "STRUCTURE.md", "ARCHITECTURE.md", "CHANGELOG.md",
     # HANDOFF.md（2026-11-18）：**上下文到上限时的续跑入口**。
@@ -592,18 +912,23 @@ def _check_storage() -> list[str]:
 
 
 def storage_main() -> int:
-    """存储规范守卫的独立入口。"""
+    """结构与边界守卫的独立入口。"""
     print("=" * 74)
-    print("存储规范守卫（依据 STRUCTURE.md §1 目录职责表 + §2.0 凭据政策）")
+    print("结构与边界守卫（STRUCTURE.md §1 目录职责 · §2 凭据政策 · 前后端边界）")
     print("=" * 74)
     print(f"项目根: {ROOT}")
     print(f"白名单: {len(ALLOWED_ROOT_ENTRIES)} 个条目")
     print()
     problems = (_check_storage() + _check_config_precedence()
-                + _check_gitignore_shadows_src())
+                + _check_gitignore_shadows_src() + _check_gitignore_scope()
+                + _check_frontend_backend_boundary()
+                + _check_check_module_contract()
+                + _check_docs_numbering() + _check_research_index())
     if not problems:
         print("结果：PASS（项目根合规 · 凭据在项目外 · 配置取值规则成立"
-              " · .gitignore 未误伤源码包）")
+              " · .gitignore 作用范围正确 · 前后端只经 contracts/ 交汇"
+              " · 自检脚本全部登记 · 文档编号成组连续且全在索引里"
+              " · research/ 证据目录全部登记）")
         print("=" * 74)
         return 0
     print(f"发现 {len(problems)} 处违规：")

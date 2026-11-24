@@ -71,16 +71,33 @@ research/h3-controlnet/*.png
 # awesome-* 是他人维护的索引，体积大且可重新获取
 research/model-survey/awesome-minimax-H3.md
 
+# ---- ComfyUI 官方源码快照（**显式**忽略源码，保留 README）----
+# 判据同 `src-*/`：可重新下载 + 属他人版权（ComfyUI 为 GPL-3.0，
+# 本项目为 Apache-2.0，不随仓库分发源码）。
+# ⚠️ **只排除源码，不排除 README** —— 与 `h3-controlnet` 同一处理：
+# 那篇 README 是**本项目的**溯源记录（来源 URL、抓取日期、许可、机制索引），
+# 它必须入库，否则"引用在、来源说不清"。
+# ⚠️ 之所以在这里显式写路径：原来的裸规则 `comfyui*/` 是"碰巧"命中的，
+# 任何人把它改成锚定写法就会让证据静默消失 —— 显式写法把意图留在盘上。
+research/comfyui-internals/*.py
+
 # ---- 外部工具链的兜底防线（STRUCTURE.md §1.1）----
 # 规则要求外部工具放项目外（如 D:\AI\ComfyUI_windows_portable）。
 # 下面几条是**兜底**：万一有人把它解压进了项目目录，
 # 也不会让数 GB 二进制进入 git 历史（一旦进入几乎无法干净移除）。
-ComfyUI*/
-ComfyUI_windows_portable/
-comfyui*/
+#
+# ⚠️ **必须锚到根**（2026-11-23 修）：
+# gitignore 的裸名字匹配**任意深度**。原来的 `comfyui*/` 本意只挡根目录，
+# 实际把 `research/comfyui-internals/`（ComfyUI 源码快照，docs/01 与
+# capability/comfy_interfaces.py 都引它当行号依据）整目录吞掉 ——
+# 于是"引用在、证据不在"，clone 下来无从核对。
+# 裸名字只留给**构建产物名**（__pycache__ 之类）；有意图的忽略写成带路径的形式。
+/ComfyUI*/
+/ComfyUI_windows_portable/
+/comfyui*/
 /models/
 /checkpoints/
-loras/
+/loras/
 *.safetensors
 *.ckpt
 *.pth

@@ -34,10 +34,10 @@ def _from_agent(orch, shots, total: float, out_dir,
                 ffmpeg: str = "") -> tuple[dict, str]:
     """跑 composer 职位。返回 `(bed, why)`；`why` 非空表示没拿到。"""
     impls = getattr(orch, "_impls", {}) or {}
-    if "composer" not in impls:
+    if "audio_engineer" not in impls:
         return {}, "composer 未绑定"
     try:
-        out = orch.run_stage("composer", "shot.music",
+        out = orch.run_stage("audio_engineer", "shot.music",
                              {"shot.list": list(shots),
                               "totalSeconds": total,
                               "outDir": str(out_dir),
@@ -52,7 +52,7 @@ def _from_agent(orch, shots, total: float, out_dir,
         return ({"path": str(plan["path"]),
                  "source": str(plan.get("source") or ""),
                  "seconds": float(plan.get("seconds") or 0),
-                 "via": "composer"}, "")
+                 "via": "audio_engineer"}, "")
     except Exception as e:                                    # noqa: BLE001
         return {}, f"composer 异常：{type(e).__name__}: {str(e)[:70]}"
 

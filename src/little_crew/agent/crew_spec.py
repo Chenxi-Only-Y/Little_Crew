@@ -6,7 +6,7 @@
   · `AgentSpec`：一个剧组职位的完整声明（frozen dataclass）
 
 具体职位是**插件声明**：
-  · `agent/roles/core_crew.py`：19 个核心职位（默认单集名册，`default_roster=True`）
+  · `agent/roles/core_crew.py`：17 个核心职位（默认单集名册，`default_roster=True`）
   · `agent/roles/showrunner.py`：系列总导演（插件专属，不进默认名册）
 
 为什么拆出来：`plugins/*` 可以 import 本模块（核心公开模块），而**不能**
@@ -152,6 +152,9 @@ class AgentSpec:
     mandatory: bool = False
     #: 显式顺序约束：本职业必须排在这些职业之后（与产物依赖合并做拓扑）
     after: tuple[str, ...] = ()
+    #: 是否为**唯一的一级（L1）决策职位**。2026-11-23 起不再由「导演组」推导：
+    #: 导演组已并入制片组，L1 改由声明显式给出（`roster.validate_roster` 断言恰好一个）。
+    decision: bool = False
 
     # ---- 派生 ----------------------------------------------------------
 
@@ -159,11 +162,11 @@ class AgentSpec:
     def layer(self) -> Layer:
         """由部门推导运行时层。
 
-        **只有导演组是 L1**（艺术决策与调度中枢）；其余剧组职位都是 L2。
-        单一来源，避免两处声明不一致。
+        只有 decision=True 的职位是 L1（艺术决策与调度中枢）；其余都是 L2。
+        **由显式声明推导，不由部门推导**：2026-11-23 把「导演助理」并入
+        「制片主任」并改到制片组后，部门不再与层一一对应。
         """
-        return (Layer.DECISION if self.department is Department.DIRECTOR
-                else Layer.COLLAB)
+        return Layer.DECISION if self.decision else Layer.COLLAB
 
     @property
     def is_generative(self) -> bool:
