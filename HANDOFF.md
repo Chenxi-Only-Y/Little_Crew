@@ -28,6 +28,7 @@
   - E02：`characters` 已补全、跨集道具复用 `propReusedE01ToE02=true`；复审 PASS，成片 10.0s / 220,914 B；终审 **revise**（只剩手部/手指类 warning，无 blocker；黑帧 blocker 已消除，接缝帧实测亮度 82.9）。
   - 交付件：`outputs/_handoff-20261205/e01e02-paid/delivery/{E01,E02}-master.mp4`（含接缝/手部证据帧）。完整记录：`outputs/_handoff-20261205/two-episode-recheck.md`。
 - 付费调用记录（供对账）：H3 4s 生成 1 次；云端 gpt-image-2.6 约 10 张（含两轮缓存策略重试与少量诊断误触发）；MiMo 审片/终审约 8 次。以 88api / Sudorelay / 小米账单为准。
+- 最终包恢复演练（2026-12-05 22:10）：用 `portable-final` 的 `LittleCrew.exe --restore-archive handoff-workspace.zip --smoke-test` 退出 0；恢复目录含 `workspace.json`（1 项目 / 1 画布）、工作台媒体、系列资产、`runs.sqlite3`，服务与页面自检 PASS。
 - 工作树与快照（**发布收口，2026-12-05 22:00**）：本轮改动已提交到分支 `rollback/after-ab`：
   - `312f0c2` `feat: ... (handoff baseline)` —— 交接基线，236 文件 +30172/−5458（等价于快照 v1 的全量工作树）；
   - `92d242d` `fix: ...` —— 本轮 5 项修复 + 3 条回归测试 + CHANGELOG；
@@ -47,7 +48,7 @@
 1. **E02 手部（KI-2026-12-05-01）**：已接受为残余、不阻塞内测；下一轮用专门的「手部修复」流程（参考图局部编辑或人工换镜），不要再靠整帧重画碰运气。
 2. **浏览器手工项**：`settings → 工作台备份 → 导入已恢复的画布` 的点击步骤仍未在真实浏览器验证过；后端入口/数据结构已用 API 验证通过（见 `restored-canvas-check.log`）。
 3. **国际网络依赖**：88api / Sudorelay / MiMo 均需代理（本机 FlClash，WinINET 配置 127.0.0.1:7890，需 TUN 或显式 `HTTPS_PROXY`）。代理关闭时云端验收不可做。
-4. 正式发布已收口到本地提交（`312f0c2` 基线 + `92d242d` 修复 + 本文档提交），CHANGELOG 已补本轮条目。剩余：① 推送远端（需确认网络与远端凭据）；② 用新包 `20261205-192346-16ad88b4` 在空目录再做一次完整恢复演练；③ 浏览器手工导入画布。
+4. 正式发布已收口到本地提交（`312f0c2` 基线 + `92d242d` 修复 + 文档收口提交），CHANGELOG 已补本轮条目；最终包恢复演练已通过。剩余：① 推送远端（需确认网络与远端凭据）；② 浏览器手工导入画布。
 
 ## 本轮已落地
 
