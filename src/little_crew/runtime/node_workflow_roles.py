@@ -713,6 +713,38 @@ def _stable_shot_ids(listing: ShotList) -> ShotList:
     return replace(listing, shots=tuple(shots))
 
 
+def _fill_scene_cast(listing: Any, run: RoleRun) -> Any:
+    """模型分镜漏填 `characters` 时，用场次剧本里的 `@角色` 兜底补齐。
+
+    2026-12-05 两集样本实测：DeepSeek 生成的 E02 镜头表第一镜 `characters` 为空，
+    独立审片因此判 major（consistency 维度）并给出 `update_binding` 返工指令。
+    规则分镜路径本来就给每镜填场次角色（script_rules），模型路径漏填时用同一口径
+    补齐，避免首帧/审片因为缺角色绑定而卡住。只补空值，不覆盖模型显式给出的角色。
+    """
+    if not isinstance(listing, ShotList):
+        return listing
+    script = as_data(run.payload.get("script.final")) if run.payload.get("script.final") is not None else {}
+    cast_by_scene: dict[str, tuple[str, ...]] = {}
+    for row in (script.get("scenes") or ()) if isinstance(script, dict) else ():
+        if not isinstance(row, dict):
+            continue
+        names = row.get("characters")
+        if not isinstance(names, list) or not names:
+            names = re.findall(r"@([\w\u4e00-\u9fff]{1,12})", str(row.get("text") or ""))
+        cast_by_scene[str(row.get("id") or "")] = tuple(dict.fromkeys(str(name) for name in names if name))
+    if not cast_by_scene:
+        return listing
+    shots, changed = [], False
+    for shot in listing.shots:
+        cast = cast_by_scene.get(str(shot.scene_id))
+        if not shot.characters and cast:
+            shots.append(replace(shot, characters=cast))
+            changed = True
+        else:
+            shots.append(shot)
+    return replace(listing, shots=tuple(shots)) if changed else listing
+
+
 def _storyboard(run: RoleRun) -> Any:
     """分镜师（2026-11-24 合并白模预演师）：按节点产物分派。"""
     if run.output == "previs.layouts":
@@ -729,13 +761,14 @@ def _storyboard(run: RoleRun) -> Any:
         llm_options["pace"] = run.node.get("storyboardPace", "")
     if run.output != "shot.image":
         if run.params.get("model"):
-            listing = run.run("shot.list", run.output, llm_options=llm_options)
+            listing = _fill_scene_cast(run.run("shot.list", run.output, llm_options=llm_options), run)
         else:
             shots = run.run("shot.list", "shot.list")
             listing = _apply_local_shot_context(shots, run, sheets)
         return _stable_shot_ids(listing) if capacity and isinstance(listing, ShotList) else listing
     # Old saved canvases could use a storyboard node to produce a frame directly from a script.
     shots = run.payload.get("shot.list") or run.run("shot.list", "shot.list", llm_options=llm_options)
+    shots = _fill_scene_cast(shots, run)
     return _render_first_frame(run, shots, sheets)
 
 
@@ -1147,7 +1180,11 @@ def _camera(run: RoleRun) -> dict:
     movement = ({"static": "static", "zoom": "push_in"}[motion] if motion
                 else previs["movement"] if previs else shot.get("cameraMovement", ""))
     if canvas_video or previs and not motion:
-        render_clip = partial(render, camera_motion=movement, focus_x=focus_x)
+        # 2026-12-05 两集成片实测：`render()` 默认在片段头尾各加 0.12s 淡入/淡出，
+        # 而画布片段会按 cut 直接首尾拼接 —— 于是每个接缝处出现**单帧纯黑**
+        # （E02 成片终审因此被 blocker 判 reject）。画布片段不叠加边缘淡变，
+        # 转场交给合成层（assemble_clips 的 fade/xfade）决定。
+        render_clip = partial(render, camera_motion=movement, focus_x=focus_x, fade=0.0)
     else:
         render_clip = partial(render, zoom_max=1.0 if movement == "static" else 1.12)
     prompt_shot = {**shot}

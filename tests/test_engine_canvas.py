@@ -1496,6 +1496,112 @@ def test_engine_run_cache_reuses_unchanged_shots(tmp_path: Path, monkeypatch):
     assert all(edited[f"shot.video:shot-{i:03d}"]["cacheHit"] for i in range(1, 7) if i != 3)
 
 
+def test_retake_keeps_downstream_reuse_when_series_assets_are_archived(tmp_path):
+    """局部重拍后「仅复用上游产物做审片」不能被阻塞。
+
+    2026-12-05 两集样本实测缺陷：复用系列资产时值里会带 `seriesContinuity`
+    记账字段；它一旦参与缓存指纹，系列里归档新资产就会改变上游（scene.image）
+    指纹，进而让所有下游 shot.image 的缓存键失效。表现是 E01 局部重拍后，
+    仅复用上游的审片运行被 blocked 为「上游暂无可复用产物」。
+    """
+    if not find_ffmpeg():
+        pytest.skip("FFmpeg needed to produce shot.video for review.precompose")
+    fixture = tmp_path / "fixture.png"
+    Image.new("RGB", (854, 480), "navy").save(fixture)
+    media, cache, series = tmp_path / "media", tmp_path / "cache", tmp_path / "series"
+    rendered: list[str] = []
+
+    def render(request: dict) -> Path:
+        rendered.append(request["prompt"])
+        return fixture
+
+    request = {"script": "[场1] 山间邮局 · 清晨\n[道具] 黄铜铃\n@林夏 摇响黄铜铃。",
+               "episodeId": "E01", "shotCount": 2, "style": "暖色写实，清晨自然光",
+               "products": ["script.final", "scene.image", "shot.image", "shot.video", "review.precompose"]}
+    plan = build_engine_plan(request)
+    body = {"plan": request, "confirmedHash": plan["hash"], "boardId": "retake-reuse-test",
+            "directorRequireReview": True}
+
+    def run(**control):
+        _, workflow = engine_workflow({**body, **control})
+        return execute_node_workflow(workflow, media_root=media, cache_dir=cache, render_image=render,
+                                     series_dir=series)["nodes"]
+
+    first = run()
+    assert all(row["status"] == "ready" for row in first.values()), first
+    shot = "shot.image:shot-001"
+    after_first = len(rendered)
+    retake = run(target=shot, force=True, reuseInputs=True,
+                 edits={shot: {"prompt": "窗边较柔和的晨光"}})
+    assert retake[shot]["status"] == "ready" and len(rendered) == after_first + 1
+
+    review = run(target="review.precompose:E01", force=True, reuseInputs=True)
+    assert all(row["status"] == "ready" for row in review.values()), {
+        node: row for node, row in review.items() if row["status"] != "ready"
+    }
+    assert review["shot.image:shot-001"]["cacheHit"] and review["shot.image:shot-002"]["cacheHit"]
+    assert len(rendered) == after_first + 1
+
+
+def test_model_shot_list_fills_scene_cast_when_characters_missing(tmp_path, monkeypatch):
+    """模型分镜漏填 characters 时，用场次剧本的 @角色 兜底补齐。
+
+    2026-12-05 两集样本：E02 第一镜 characters 为空，独立审片判 major 并给
+    `update_binding` 返工指令。规则分镜路径本来就会给每镜填场次角色，
+    模型路径漏填时补齐同一口径，避免首帧/审片因缺绑定反复返工。
+    """
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture")
+    shot = {"sceneId": "SC-E01-001", "shotSize": "medium", "cameraMovement": "static",
+            "action": "stand", "durationSec": 4, "characters": [], "description": "林夏在邮局柜台前。"}
+    reply_shots = json.dumps({"shots": [shot, {**shot, "characters": ["林夏"], "description": "林夏摇响黄铜铃。"}]})
+
+    def reply(_request, **_):
+        return BytesIO(json.dumps({"choices": [{"message": {"content": reply_shots},
+                                                "finish_reason": "stop"}]}).encode())
+
+    monkeypatch.setattr("little_crew.agent.llm._net.urlopen", reply)
+    request = {"script": "[场1] 山间邮局 · 清晨\n[道具] 黄铜铃\n@林夏 摇响黄铜铃。",
+               "episodeId": "E01", "shotCount": 2, "products": ["shot.list"]}
+    plan = build_engine_plan(request)
+    target = "shot.list:E01"
+    _, workflow = engine_workflow({"plan": request, "confirmedHash": plan["hash"], "target": target,
+                                   "confirmModelUse": True,
+                                   "edits": {target: {"model": "deepseek-flash"}}})
+    result = execute_node_workflow(workflow, media_root=tmp_path)["nodes"][target]
+    assert result["status"] == "ready", result
+    assert result["value"]["shots"][0]["characters"] == ["林夏"]
+
+
+def test_canvas_shots_have_no_black_frame_at_cut(tmp_path):
+    """画布片段按 cut 拼接时，接缝处不能出现单帧纯黑。
+
+    2026-12-05 两集成片实测：`render()` 默认给每段加 0.12s 首尾淡入淡出，
+    两段 cut 拼接后边界正好是一帧黑，E02 终审因此被 blocker 判 reject。
+    画布片段应关闭边缘淡变（转场交给合成层）。
+    """
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        pytest.skip("FFmpeg needed to verify the assembled master")
+    fixture = tmp_path / "frame.png"
+    Image.new("RGB", (854, 480), (60, 120, 150)).save(fixture)
+    request = {"script": "[场1] 山间邮局\n@林夏 摇响黄铜铃。", "episodeId": "E12", "shotCount": 2,
+               "products": ["shot.image", "shot.video", "episode.master"]}
+    plan = build_engine_plan(request)
+    _, workflow = engine_workflow({"plan": request, "confirmedHash": plan["hash"]})
+    nodes = execute_node_workflow(workflow, media_root=tmp_path / "media", cache_dir=tmp_path / "cache",
+                                  render_image=lambda _request: fixture)["nodes"]
+    master = (nodes["episode.master:E12"].get("value") or {}).get("video")
+    assert master, nodes["episode.master:E12"]
+    boundary = float(nodes["shot.video:shot-001"]["value"]["seconds"])
+    source = (tmp_path / "media") / master.rsplit("/", 1)[-1]
+    still = tmp_path / "boundary.png"
+    ffmpeg_run(ffmpeg, ["-ss", f"{boundary:.3f}", "-i", str(source), "-frames:v", "1", str(still)])
+    with Image.open(still) as image:
+        pixels = list(image.convert("RGB").resize((16, 9)).getdata())  # noqa: F841
+    average = sum(sum(color) for color in pixels) / (3 * len(pixels))
+    assert average > 10, f"拼接边界出现黑帧（亮度 {average:.1f}）"
+
+
 def test_video_renders_from_frame_and_matching_previs_layout(tmp_path):
     ffmpeg = find_ffmpeg()
     if not ffmpeg:

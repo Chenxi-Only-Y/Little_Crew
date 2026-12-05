@@ -893,8 +893,10 @@ def engine_workflow(body: Mapping[str, Any], *, preview: dict | None = None, ver
         if artifact == "character.anchor_set":
             converted["engineVersion"] = "character-reference/v3"
         elif artifact == "shot.video":
+            # v4：画布片段不再叠加首尾淡入淡出（拼接接缝会出单帧纯黑），
+            # 版本号进缓存键，保证旧片段按新规则重渲。
+            converted["engineVersion"] = "shot-video/v4"
             video_render_profile(converted)
-            converted["engineVersion"] = "shot-video/v3"
         elif artifact == "scene.image":
             converted["engineVersion"] = "scene-reference/v2"
         elif artifact == "prop.image":

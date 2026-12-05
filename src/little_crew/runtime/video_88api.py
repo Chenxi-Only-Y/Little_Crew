@@ -37,6 +37,14 @@ _MAX_DOWNLOAD = 250_000_000
 _SUBMISSION_LOCKS = tuple(Lock() for _ in range(32))
 _TASK_ID = re.compile(r"[a-zA-Z0-9_-]{1,160}")
 
+#: 88api 的 `assets.88api.ai`（Cloudflare 前置）会对 **Python-urllib 的默认 UA**
+#: 直接返回 403，响应体是 HTML 的 `error code: 1010`。实测同一 URL 只把 UA 换成
+#: 常见浏览器 UA 就恢复：参考图 PUT 从 403 变 201、成片 GET 从 403 变 206。
+#: 本项目的真实故障（交接记录里的「参考图预上传 403」「成片下载 403」）就是它，
+#: 与账号/下载权限无关。统一在 `_open` 补默认 UA，API 与资产请求都覆盖。
+_BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
 
 class _TaskFailed(ValueError):
     pass
@@ -63,6 +71,8 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 def _open(request: Request, timeout: int):
+    if not request.get_header("User-agent"):
+        request.add_unredirected_header("User-Agent", _BROWSER_UA)
     return build_opener(_NoRedirect(), HTTPSHandler(context=net.ssl_context())).open(request, timeout=timeout)
 
 

@@ -105,6 +105,10 @@ def frame_filter(duration: float, *, size=(768, 1024), fps: int = 24,
                 direction = "-" if camera_motion.endswith("left") else "+"
                 focus = f"clip({focus}{direction}0.4*{progress},0,1)"
         crop = f"x='(iw-iw/zoom)*({focus})':y='(ih-ih/zoom)/2':"
+    fade_part = ""
+    if float(fade) > 0:
+        fade_part = (f"fade=t=in:st=0:d={fade},"
+                     f"fade=t=out:st={max(0.0, float(duration) - float(fade)):.2f}:d={fade},")
     return (
         f"[0:v]split=2[bga][fga];"
         f"[bga]scale={W}:{H}:force_original_aspect_ratio=increase,"
@@ -113,8 +117,7 @@ def frame_filter(duration: float, *, size=(768, 1024), fps: int = 24,
         f"[bg][fg]overlay=(W-w)/2:(H-h)/2,"
         f"zoompan=z='{zoom}':{crop}d={frames}:"
         f"s={W}x{H}:fps={fps},"
-        f"fade=t=in:st=0:d={fade},"
-        f"fade=t=out:st={max(0.0, float(duration) - fade):.2f}:d={fade},"
+        f"{fade_part}"
         f"format=yuv420p[v]"
     )
 
@@ -130,7 +133,7 @@ def render(image, out_path, *, duration: float, size=(768, 1024), fps: int = 24,
            backend: str = "kenburns", ffmpeg: str = "ffmpeg", prompt: str = "",
            h3_steps: int = 8, export_h3: bool = False,
            zoom_max: float = 1.12, timeout: float = 300.0,
-           camera_motion: str = "", focus_x: float = 0.5) -> dict:
+           camera_motion: str = "", focus_x: float = 0.5, fade: float = 0.12) -> dict:
     """把一张静帧渲成一段 mp4。返回 `{ok, seconds, bytes, sha256, backend, error}`。"""
     if backend == "h3":
         if export_h3:
@@ -160,7 +163,9 @@ def render(image, out_path, *, duration: float, size=(768, 1024), fps: int = 24,
     frames = max(1, int(round(dur * fps)))
     # 模糊填充 + 淡入淡出（2026-11-08）：既填满画幅又不裁掉构图。
     # 详见 `frame_filter()` 的注释（crop 会把构图切没、pad 会留黑边）。
-    vf = frame_filter(dur, size=(W, H), fps=fps, zoom_max=zoom_max, camera_motion=camera_motion, focus_x=focus_x)
+    # `fade=0` 供画布片段使用：片段要按 cut 拼接，边缘淡变会在接缝处变成单帧纯黑。
+    vf = frame_filter(dur, size=(W, H), fps=fps, zoom_max=zoom_max, camera_motion=camera_motion,
+                      focus_x=focus_x, fade=fade)
     cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
            "-loop", "1", "-i", str(img), "-t", f"{dur:.3f}",
            "-filter_complex", vf, "-map", "[v]",

@@ -4,6 +4,47 @@
 
 **当前适合 Windows 单机定向内测。** 正式发布仍需完成桌面包重建、供应商视频通道复核，以及一次独立审片通过后的实际成片交付。当前工作树有已暂存和未暂存改动，最新 Git 提交为 `3b1117e`，从该提交重新检出无法复现本轮成果。接手前先看 `git status --short`，保留现有改动。 [运行指南](README.md) · [变更记录](CHANGELOG.md#未发布) · [上线验收底稿](outputs/_release-audit-20261205/上线验收报告.md)
 
+## 2026-12-05 晚间续跑（最新，先看本节）
+
+> 下方「本轮已落地 / 两集实测 / 验证与发布物 / 接手顺序」保留为当日白天记录；本节是续跑后的最新状态，冲突时以本节为准。
+
+### 本轮修复（均带回归测试）
+
+| 问题 | 修改位置 | 说明 |
+| --- | --- | --- |
+| 88api 参考图上传与成片下载 403 | `runtime/video_88api.py` | 根因是 Cloudflare 对 Python-urllib 默认 UA 返回 `error code: 1010`，不是账号/权限问题。`_open()` 统一补浏览器 UA。H3 原成片已下载验证（887,961 B / 4.458s / 1344×768 h264+aac）；4s 图生视频完整链路复测成功（见下方运行记录）。 |
+| 系列连续性记账字段污染缓存指纹 | `runtime/engine_node_cache.py` | 复用系列资产时值里带 `seriesContinuity`，参与指纹后，系列归档新资产会让上游 `scene.image` 指纹变化、所有下游 `shot.image` 缓存键失效——即「E01 局部重拍后仅复用审片受阻」的根因。`_fingerprint` 排除该字段。测试 `test_retake_keeps_downstream_reuse_when_series_assets_are_archived`。 |
+| 模型分镜漏填 `characters` | `runtime/node_workflow_roles.py` | E02 首镜角色为空触发审片 major（update_binding）。规则分镜本来给每镜填场次角色，模型路径漏填时按场次剧本 `@角色` 兜底补齐。测试 `test_model_shot_list_fills_scene_cast_when_characters_missing`。 |
+| 画布镜头边缘淡变导致成片接缝单帧纯黑 | `runtime/video_operator.py`、`runtime/node_workflow_roles.py`、`runtime/engine_canvas.py` | `render()` 默认 0.12s 首尾淡入淡出，cut 拼接处出现单帧纯黑（E02 终审 blocker「5.00s 纯色」）。新增 `fade` 参数（`fade<=0` 时省略 fade 滤镜），画布片段传 `fade=0.0`；`shot.video` 引擎版本升到 v4 使旧片段重渲。测试 `test_canvas_shots_have_no_black_frame_at_cut`。 |
+| 自检 C1 误判 `probe --json` | `cli/check.py` | 自检把 stdout/stderr 合流捕获，而设计是告警走 stderr、stdout 保持纯 JSON；本地自定义供应商同名告警会让 C1 假红并少跑 2 项。新增 `_run_cli_split()`，C1/C4 分开捕获。 |
+
+### 验证与产物
+
+- 全量自检：**pytest 222 passed**；`tests/run_all.py` **3598/3598 通过，架构守卫 PASS**（最后一次复跑 367s）。日志：`outputs/_handoff-20261205/selfchecks.log`、`pytest.log`、`pytest.xml`。
+- 新便携包：`outputs/desktop/20261205-192346-16ad88b4/LittleCrew-Windows-x64.zip`，27,141,597 B，SHA256 `BFBDDC22…97B7`；解包 `--smoke-test` 冷启动 PASS。**旧包 `20261205-172212` 早于本轮全部修复，不要再用于测试。**
+- H3 运行记录：原 t2v 任务 `task_ckZwAtzxlFrm0Htfodh4Z6srxQ3qg16v` 已取回成片；图生视频复测任务 `task_YG43r9ylijiOWyk5XutIfP1dm6E9Rav5`（4s，854×480，316,434 B，218.3s 全链路通过）。
+- 两集样本复核（隔离目录 `outputs/_handoff-20261205/e01e02-paid/`，原样本 `outputs/_release-fixes-20261205/cloud-8e9823ea` 未改）：
+  - E01：复审 `review.precompose=PASS`，成片 9.0s / 327,299 B，终审 **pass**（issues 空）。
+  - E02：`characters` 已补全、跨集道具复用 `propReusedE01ToE02=true`；复审 PASS，成片 10.0s / 220,914 B；终审 **revise**（只剩手部/手指类 warning，无 blocker；黑帧 blocker 已消除，接缝帧实测亮度 82.9）。
+  - 交付件：`outputs/_handoff-20261205/e01e02-paid/delivery/{E01,E02}-master.mp4`（含接缝/手部证据帧）。完整记录：`outputs/_handoff-20261205/two-episode-recheck.md`。
+- 付费调用记录（供对账）：H3 4s 生成 1 次；云端 gpt-image-2.6 约 10 张（含两轮缓存策略重试与少量诊断误触发）；MiMo 审片/终审约 8 次。以 88api / Sudorelay / 小米账单为准。
+- 工作树与快照：分支 `rollback/after-ab`、HEAD `3b1117e`、工作树仍 **229 项**改动（未提交，保留原样）。本地快照 `refs/backup/handoff-20261205`（提交号与恢复方法见 `outputs/_handoff-20261205/git-snapshot.txt`；本文件更新后需再前移一次快照）。
+
+### 已接受为残余的已知问题（2026-12-05 决定）
+
+| 编号 | 现象 | 证据 | 判定 | 决定 |
+| --- | --- | --- | --- | --- |
+| KI-2026-12-05-01 | E02 成片终审 `revise`：1s / 5s / 9s 处手部、手指细节不自然 | `outputs/_handoff-20261205/e01e02-paid/delivery/E02-master.mp4`、`E02-t1-hand-crop-v2.png`；终审运行 `33dc871e6397`（黑帧修复后）、`b3d01001f792`（手部定向重画后） | 无 blocker；硬门禁 `review.precompose=PASS`，成片 10.0s / 220,914 B 可播放、可交付 | **已接受为残余（放行）**：不阻塞本轮内测交付，不继续整帧重画；下一轮用局部编辑/换镜专门修复，不再靠重 roll |
+
+说明：2026-12-05 先因「5.00s 纯黑」被 blocker 判 `reject`，修掉画布接缝黑帧后复审通过并降为 `revise`；随后又做了一次带手部提示的定向重画（1 张云端图 + 复审），VLM 仍判 `revise` 且列出更多手部 warning，据此决定接受为残余。完整记录见 `outputs/_handoff-20261205/known-issues.md`。
+
+### 遗留与下一步
+
+1. **E02 手部（KI-2026-12-05-01）**：已接受为残余、不阻塞内测；下一轮用专门的「手部修复」流程（参考图局部编辑或人工换镜），不要再靠整帧重画碰运气。
+2. **浏览器手工项**：`settings → 工作台备份 → 导入已恢复的画布` 的点击步骤仍未在真实浏览器验证过；后端入口/数据结构已用 API 验证通过（见 `restored-canvas-check.log`）。
+3. **国际网络依赖**：88api / Sudorelay / MiMo 均需代理（本机 FlClash，WinINET 配置 127.0.0.1:7890，需 TUN 或显式 `HTTPS_PROXY`）。代理关闭时云端验收不可做。
+4. 正式发布前：从当前工作树重新提交/快照 → 用新包在独立目录复测冷启动与恢复 → 跑完整自检 → 再写发布记录。HANDOFF 与 CHANGELOG 尚未收口本轮变更。
+
 ## 本轮已落地
 
 | 范围 | 当前行为 |

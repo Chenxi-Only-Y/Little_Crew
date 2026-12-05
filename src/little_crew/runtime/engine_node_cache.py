@@ -31,10 +31,22 @@ def shot_signature(value: Any) -> str:
     return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+#: 恒定不参与内容指纹的**记账字段**（不是画面内容）。
+#:
+#: 为什么 `seriesContinuity` 必须排除（2026-12-05 两集样本实测）：
+#: 复用一个系列资产时，值里会被加上 `{"mode": "reused", "episode": ...}`。
+#: 它随「是否命中系列资产」变化，但画面是同一张。系列里一旦归档了新资产，
+#: 上游（如 scene.image）的值指纹就变，于是**所有下游 shot.image 的缓存键失效**，
+#: 表现是：E01 局部重拍后「仅复用上游产物做审片」被阻塞为「上游暂无可复用产物」。
+#: 原有字段指纹只该反映内容与媒体文件哈希，不该被复用来源影响。
+_CONTENT_METADATA: frozenset[str] = frozenset({"seriesContinuity"})
+
+
 def _fingerprint(value: Any, root: Path) -> Any:
     if isinstance(value, dict):
         metadata = {"msgId", "createdAt", "traceId", "replyTo"} if "msgId" in value and "kind" in value else set()
-        return {key: _fingerprint(item, root) for key, item in value.items() if key not in metadata}
+        excluded = metadata | _CONTENT_METADATA
+        return {key: _fingerprint(item, root) for key, item in value.items() if key not in excluded}
     if isinstance(value, (tuple, list)):
         return [_fingerprint(item, root) for item in value]
     if isinstance(value, str) and value.startswith("/v1/workflow-media/"):
@@ -96,3 +108,4 @@ def save(cache_dir: Path, key: str, value: Any, value_hash: str, evidence: dict)
     except (OSError, TypeError, ValueError):
         if temp is not None:
             temp.unlink(missing_ok=True)
+
