@@ -79,7 +79,7 @@ def main() -> int:
     # ==================================================================
     # A. 剧组名册
     # ==================================================================
-    check("A1 名册为 17 个剧组职位", len(DEFAULT_ROSTER) == 17,
+    check("A1 名册为 14 个剧组职位（2026-11-24 第一批合并后）", len(DEFAULT_ROSTER) == 14,
           f"{len(DEFAULT_ROSTER)} 个")
 
     check("A2 名册静态校验零问题", validate_roster() == [],
@@ -98,13 +98,15 @@ def main() -> int:
     # 职位名必须是真实剧组职务 —— 这是"按剧组职业组织"要求的落地检查。
     # 2026-11-23 更正到 0.9.0 名册：导演改称**制片主任**；剧本顾问 + 文学策划
     # 合并为**剧本策划**；镜头首帧交给独立的**首帧设计师**。
+    # 2026-11-24 第一批合并（17 → 14）：白模预演师并入分镜师、封面设计师并入
+    # 后期统筹、场记并入审片 —— 场记=审片的一部分（质检仍由它承担）。
     crew_titles = {s.crew_title for s in DEFAULT_ROSTER}
     expected_crew = {
         "制片主任", "编剧", "剧本策划",
-        "美术指导", "角色设计师", "场景设计师", "场记",
-        "分镜师", "首帧设计师", "白模预演师", "灯光师", "摄影师",
+        "美术指导", "角色设计师", "场景设计师",
+        "分镜师", "首帧设计师", "灯光师", "摄影师",
         "音频师",
-        "版权与合规", "审片", "封面设计师", "后期统筹",
+        "版权与合规", "审片", "后期统筹",
     }
     check("A5 职位名与真实剧组职务一致", crew_titles == expected_crew,
           f"缺 {sorted(expected_crew - crew_titles)}；多 {sorted(crew_titles - expected_crew)}")
@@ -172,7 +174,7 @@ def main() -> int:
     # 执行方式分布合理：确定性职责不该混进来
     kinds = execution_kind_counts()
     check("A12 执行方式分布：无纯确定性职位残留（它们应是工具）",
-          kinds.get("assembly", 0) >= 1 and sum(kinds.values()) == 17,
+          kinds.get("assembly", 0) >= 1 and sum(kinds.values()) == 14,
           json.dumps(kinds, ensure_ascii=False))
 
     tools = {t for t in reg._tools}  # noqa: SLF001

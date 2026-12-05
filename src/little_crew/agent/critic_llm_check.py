@@ -222,28 +222,37 @@ def _call_path() -> None:
     # -> 整轮审查作废为 ESCALATE。
     #
     # ⚠️ D2 抓不到它（story_editor 的能力名与产物名相同）—— 所以必须逐职位查。
-    from little_crew.agent.roles.core_crew import SCRIPT_REVIEWERS
+    from little_crew.agent.roles.core_crew import (
+        PROVIDER_SPECS,
+        SCRIPT_REVIEWERS,
+        merged_owner,
+    )
     from little_crew.agent.roster import DEFAULT_ROSTER
 
     # 2026-11-23 更正：`story_editor` / `dramaturge` 自 B1 起不在名册（并入剧本策划），
     # 但**它们仍是真实执行路径** —— SPEC 在 `SCRIPT_REVIEWERS` 里，编排器按它取契约。
-    # 判据不变（产出键必须落在**声明**的 produces 里），只是契约的来源多了一处；
-    # 同时断言这两者确实不在名册里，免得"漏登记"被这条宽松判据掩盖。
+    # 2026-11-24 第一批职业合并：`continuity_supervisor` 也不再是职位（并入审片），
+    # 批评家仍用旧执行 id，但**产物必须由合并后的职位在名册里声明** ——
+    # 否则编排器 `run_stage` 不会把意见写进黑板（那是 H-1 的同一类静默失败）。
     produces_of = {a.agent_id: tuple(a.produces) for a in DEFAULT_ROSTER}
     reviewer_ids = set(SCRIPT_REVIEWERS)
     produces_of.update({aid: tuple(r.SPEC.produces)
                         for aid, r in SCRIPT_REVIEWERS.items()})
-    check("D10a 剧本审读者不在名册（执行路径仍用它们）",
-          not (reviewer_ids & {a.agent_id for a in DEFAULT_ROSTER}),
-          str(sorted(reviewer_ids)))
+    hidden_ids = {spec.agent_id for spec in PROVIDER_SPECS}
+    roster_ids = {a.agent_id for a in DEFAULT_ROSTER}
+    check("D10a 剧本审读者/隐藏 provider 不在名册（执行路径仍用它们）",
+          not (reviewer_ids & roster_ids) and not (hidden_ids & roster_ids),
+          str(sorted(reviewer_ids | hidden_ids)))
     stray: list[str] = []
     for aid in CRITIC_CHECKS:
         cc = CriticLlm(aid, client=_FakeClient({"issues": []}))
         o = cc(envelope=_env({cc.artifact_key: TEXT}), runtime=None)
         keys = tuple((o.output or {}).keys())
-        if not keys or any(k not in produces_of.get(aid, ()) for k in keys):
-            stray.append(f"{aid}:产出 {keys} ⊄ produces {produces_of.get(aid)}")
-    check("D10 ★★ 5 个批评家的产出键都在名册 produces 里", not stray,
+        owner = merged_owner(aid)
+        declared = produces_of.get(owner, ())
+        if not keys or any(k not in declared for k in keys):
+            stray.append(f"{aid}(→{owner}):产出 {keys} ⊄ produces {declared}")
+    check("D10 ★★ 5 个批评家的产出键都在（合并后）职位 produces 里", not stray,
           str(stray[:2]))
 
     # 与编排器的读取侧对齐：`_REVIEW_FEEDBACK_KEY` 必须覆盖这 4 个职位，

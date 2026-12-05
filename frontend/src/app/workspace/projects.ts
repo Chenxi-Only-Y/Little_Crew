@@ -1,36 +1,19 @@
+import { projectsStorageKey } from "../../shared/workspaceStorage";
 import type { WorkflowTemplate } from "./workflowTemplates";
 
 export type ProjectEpisode = {
   id: string; code: string; title: string; template?: WorkflowTemplate; runId?: string; script?: string; outputKey?: string;
 };
-export type SeriesProject = { id: string; title: string; episodes: ProjectEpisode[] };
-// 键带版本号：2026-11-23 删掉旧画布/旧职位后，旧数据**不迁移**，
-// 直接把版本从 1 抬到 2 —— 旧浏览器数据自然失效，不留下半新半旧的项目。
-const storageKey = "lc-workspace-projects:2";
-const hiddenDemoKey = "lc-workspace-hidden-demos:2";
-
-export function readHiddenDemoEpisodes(): string[] {
-  try {
-    const ids: unknown = JSON.parse(localStorage.getItem(hiddenDemoKey) || "[]");
-    return Array.isArray(ids) ? ids.filter(id => typeof id === "string") : [];
-  } catch { return []; }
-}
-
-export function hideDemoEpisodes(episodeIds: string[]) {
-  const ids = [...new Set([...readHiddenDemoEpisodes(), ...episodeIds])];
-  localStorage.setItem(hiddenDemoKey, JSON.stringify(ids));
-  return ids;
-}
-
+export type SeriesProject = { id: string; title: string; style?: string; episodes: ProjectEpisode[] };
 export function readProjects(): SeriesProject[] {
   try {
-    const projects: unknown = JSON.parse(localStorage.getItem(storageKey) || "[]");
+    const projects: unknown = JSON.parse(localStorage.getItem(projectsStorageKey) || "[]");
     return Array.isArray(projects) ? projects : [];
   } catch { return []; }
 }
 
 export function saveProjects(projects: SeriesProject[]) {
-  localStorage.setItem(storageKey, JSON.stringify(projects));
+  localStorage.setItem(projectsStorageKey, JSON.stringify(projects));
 }
 
 export function deleteSavedProject(projectId: string) {
@@ -57,9 +40,17 @@ export function deleteSavedEpisode(projectId: string, episodeId: string) {
 }
 
 export function nextEpisodeCode(episodes: ProjectEpisode[] = []) {
-  const codes = new Set(episodes.map(episode => episode.code.toUpperCase()));
-  const format = (number: number) => `E${String(number).padStart(2, "0")}`;
-  let number = 1;
-  while (codes.has(format(number))) number++;
-  return format(number);
+  const numbers = new Set(episodes.flatMap(({ code }) => {
+    const digits = /^E?(\d+)$/i.exec(code)?.[1];
+    return digits ? [BigInt(digits)] : [];
+  }));
+  let largest = 0n;
+  for (const number of numbers) if (number > largest) largest = number;
+  const format = (number: bigint) => `E${String(number).padStart(2, "0")}`;
+  const next = format(largest + 1n);
+  if (next.length <= 32) return next;
+
+  let available = 1n;
+  while (numbers.has(available)) available++;
+  return format(available);
 }

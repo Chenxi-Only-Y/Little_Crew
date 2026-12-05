@@ -28,10 +28,8 @@ EXPLICIT_AFTER: dict[str, tuple[str, ...]] = {
     "storyboard_artist": ("producer", "character_designer", "scene_designer"),
     "gaffer": ("scene_designer",),
     "camera_operator": ("storyboard_artist", "gaffer"),
-    "continuity_supervisor": ("camera_operator",),
     "review_board": ("camera_operator",),
-    "post_production": ("camera_operator", "continuity_supervisor"),
-    "cover_designer": ("camera_operator",),
+    "post_production": ("camera_operator",),
     "compliance_officer": ("post_production",),
 }
 

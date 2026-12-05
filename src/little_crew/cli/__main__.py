@@ -285,6 +285,10 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("workdir", help="这一集的目录（如 outputs/_EF38）")
     rp.add_argument("--title", default="", help="标题（默认取集信息）")
 
+    restore = sub.add_parser("workspace-restore", help="将完整工作台 ZIP 恢复到尚不存在的新目录")
+    restore.add_argument("archive")
+    restore.add_argument("--workspace-root", required=True)
+
     return p
 
 
@@ -304,6 +308,18 @@ def main(argv: list[str] | None = None) -> int:
     if not args.command:
         build_parser().print_help()
         return ExitCode.USAGE
+
+    if args.command == "workspace-restore":
+        from pathlib import Path
+        from little_crew.runtime.workspace_backup import restore_archive
+
+        try:
+            restore_archive(Path(args.archive), Path(args.workspace_root))
+        except (OSError, ValueError) as exc:
+            print(f"恢复失败：{exc}", file=sys.stderr)
+            return ExitCode.USAGE
+        print("工作台已恢复。请在新工作目录启动，并在设置中导入已恢复的画布。")
+        return ExitCode.OK
 
     from little_crew.cli import commands, provider_cmd
 

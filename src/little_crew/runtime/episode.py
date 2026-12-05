@@ -2061,8 +2061,12 @@ class EpisodeRunner:
         self._stage_vision(picked, irs, per_shot_artifacts, artifacts,
                            priority_shots={r["shotId"] for r in applied_repairs if r.get("shotId")})
         # ---- 场记跨镜审计（2026-11-15）：只报警，不返工 ----
-        self._stage_continuity(picked, per_shot_artifacts)
+        # 2026-11-24 职业合并：场记并入审片 —— 执行仍走隐藏 provider
+        # `continuity_supervisor`（实现不重写），证据/画布归 `review_board`。
+        continuity_info = self._stage_continuity(picked, per_shot_artifacts)
         # 封面设计师（2026-11-13）：选帧 或 生成（默认选帧）
+        # 2026-11-24 职业合并：封面并入后期统筹 —— 执行仍走隐藏 provider
+        # `cover_designer`，证据归 `post_production`。
         self._run_cover(picked, per_shot_artifacts)
 
         self._stage_final(picked, per_shot_artifacts)
@@ -2191,13 +2195,17 @@ class EpisodeRunner:
             _wd_g = getattr(self, "_workdir", None) or getattr(self, "workdir", None)
             if _wd_g:
                 _stage_ev: dict[str, list[str]] = {}
+                # 2026-11-24 第一批职业合并：旧执行 id 的证据按**合并后的职位**归属：
+                # previs → storyboard_artist、cover_designer → post_production、
+                # continuity_supervisor → review_board（画布/报告里不应出现旧 id）。
                 _stage_map = {
                     "producer": locals().get("director_info"),
                     "production_designer": locals().get("art_info"),
                     "scene_designer": locals().get("scene_info"),
                     "gaffer": locals().get("lighting_info"),
                     "producer": locals().get("sched_info"),
-                    "previs": locals().get("previs_info"),
+                    "storyboard_artist": locals().get("previs_info"),
+                    "review_board": locals().get("continuity_info"),
                 }
                 for _aid, _info in _stage_map.items():
                     if isinstance(_info, Mapping) and _info.get("ok"):
@@ -2208,7 +2216,7 @@ class EpisodeRunner:
                     _stage_ev["first_frame_designer"] = ["delivery/run.report.json"]
                 if isinstance(getattr(self, "_cover_report", None), Mapping) \
                         and self._cover_report.get("enabled"):
-                    _stage_ev["cover_designer"] = ["delivery/run.report.json"]
+                    _stage_ev["post_production"] = ["delivery/run.report.json"]
                 _g = _pg.build_graph(
                     roster=_POSITIONS_G(),
                     crew=dict(getattr(self, "crew_profile", None) or {}),
@@ -2401,6 +2409,9 @@ class EpisodeRunner:
         """
         from little_crew.runtime import music_stage as _ms
 
+        directions = [shot.direction for shot in picked if getattr(shot, "direction", None)]
+        if directions and not any(direction.get("music") for direction in directions):
+            return {"path": "", "source": "", "note": ""}, _ms.film_seconds(picked)
         bed = _ms.resolve_bed(orch=self.orch, shots=picked, out_dir=out_dir,
                               ffmpeg=ffmpeg or "ffmpeg")
         film_s = float(bed.get("requestedSeconds") or _ms.film_seconds(picked))
@@ -2806,6 +2817,8 @@ class EpisodeRunner:
                 # 以前这里直接 `new LlmClient()` 调模型：24 次调用**不进预算账本、
                 # 不进调用树、没有跨族检查**。现在先问编排器有没有 `continuity_supervisor`（场记）；
                 # 绑了就按职位调（自动进账/进 span），没绑才退回直调。
+                # 2026-11-24 职业合并：场记并入审片 —— 执行 id 仍是隐藏 provider
+                # `continuity_supervisor`，报告/画布归属 `review_board`。
                 try:
                     if "continuity_supervisor" in (getattr(self.orch, "_impls", {}) or {}):
                         _qc_payload = {
@@ -3171,6 +3184,8 @@ class EpisodeRunner:
                                 refs.append(str(f))
                                 break
             build_cover = role_implementation("cover_designer", "build")
+            # 隐藏 provider：封面并入后期统筹（2026-11-24），实现仍用原 build 入口；
+            # 报告/画布归属 `post_production`（见 `_stage_ev` 的映射）。
             report = build_cover(refs, imgs, out, mode=mode,
                                      title=str(getattr(self, "cover_title", "")
                                                 or getattr(self, "title", "") or ""),
@@ -3923,6 +3938,9 @@ class EpisodeRunner:
 
         ⚠️ **只报警，不返工**：返工指令唯一出口是单镜质检（`qc.report`）。
         本阶段替代产物 `continuity.report` 进报告与 `delivery/continuity_audit.json`。
+
+        2026-11-24 职业合并：**场记并入审片**。执行 id 仍是隐藏 provider
+        `continuity_supervisor`（实现原样保留），但证据/画布归属 `review_board`。
         """
         impls = getattr(self.orch, "_impls", {}) or {}
         if "continuity_supervisor" not in impls:
@@ -3936,7 +3954,8 @@ class EpisodeRunner:
             descs[sid] = str(getattr(s, "description", "") or "")
             shots.append({"shotId": sid,
                           "sceneId": str(getattr(s, "scene_id", "") or ""),
-                          "description": descs[sid]})
+                          "description": descs[sid],
+                          "direction": getattr(s, "direction", {})})
             names = list(per_shot_artifacts.get(sid) or ())
             if not names or not wd:
                 continue
@@ -3950,6 +3969,8 @@ class EpisodeRunner:
                    "shots": shots,
                    "maxPairs": int(getattr(self, "continuity_pairs", 3))}
         try:
+            # 隐藏 provider：执行 id 保留 `continuity_supervisor`（实现不重写），
+            # 职位口径归 `review_board`（图/报告/编制都按合并职位显示）。
             out = self.orch.run_stage("continuity_supervisor",
                                       "continuity.check", payload)
         except Exception as e:                                # noqa: BLE001
@@ -4531,6 +4552,9 @@ class EpisodeRunner:
             # 设计成"不阻断"，最终表现是：一集"跑通"了，控制图一张没进画面。
             #
             # 本项目一条硬规矩：**不可用必须报出来，不能假装成功。**
+            #
+            # 2026-11-24 职业合并：**白模预演师并入分镜师**。执行 id 仍是隐藏
+            # provider `previs`（实现原样保留），图/报告归属 `storyboard_artist`。
             return {"ok": False,
                     "reason": "没有绑定 previs 实现 —— 加 --llm"
                               "（--llm-previs 需要它）"}
@@ -4553,6 +4577,8 @@ class EpisodeRunner:
         # 39 镜跑（多花约 10 分钟），因为这里取的是 `blackboard` 的**全量**表。
         #
         try:
+            # 隐藏 provider：执行 id 保留 `previs`（实现不重写），
+            # 职位口径归 `storyboard_artist`（图/报告/编制都按合并职位显示）。
             out = self.orch.run_stage("previs", "previs.layouts",
                                      {"shot.list": shot_list})
         except Exception as e:                                # noqa: BLE001
@@ -5514,6 +5540,8 @@ class EpisodeRunner:
             h3_backend,
             render_videos,
         )
+        from little_crew.agent.shot_direction import video_prompt
+        from little_crew.models.registry import native_audio_for
 
         backend = h3_backend()
         if backend is None:
@@ -5526,6 +5554,9 @@ class EpisodeRunner:
 
         shots: list[Any] = []
         skipped: list[dict[str, Any]] = []
+        shot_specs = {shot.shot_id: shot.as_dict() for shot in (getattr(self, "_clip_shots", ()) or ())
+                      if hasattr(shot, "as_dict")}
+        native_audio = bool(native_audio_for("minimax-h3").get("nativeAudio"))
         for sid, path in (stills or {}).items():
             prompt = str((prompts or {}).get(sid) or "").strip()
             if not prompt:
@@ -5534,6 +5565,8 @@ class EpisodeRunner:
             if path is None:
                 skipped.append({"shotId": sid, "why": "没有静帧"})
                 continue
+            if sid in shot_specs:
+                prompt = video_prompt(prompt, shot_specs[sid], seconds=seconds, native_audio=native_audio)
             shots.append(VideoShot(shot_id=sid, prompt=prompt,
                                    image_path=path, width=width, height=height))
         if not shots:
@@ -6072,6 +6105,9 @@ class EpisodeRunner:
             return ()
         try:
             from little_crew.agent.critic_llm import CriticLlm
+            # 2026-11-24 职业合并：旧执行 id（如 continuity_supervisor）仍可用，
+            # 但报告里的职位按合并后的 `review_board` 显示（执行实现另记）。
+            from little_crew.agent.roles.core_crew import merged_owner
         except Exception:                                     # noqa: BLE001
             return ()
 
@@ -6113,7 +6149,9 @@ class EpisodeRunner:
         except Exception:                                     # noqa: BLE001
             is_draft, has_scenes = True, True
         if not text.strip() or not is_draft or not has_scenes:
-            return tuple({"position": rid, "verdict": "error",
+            return tuple({"position": merged_owner(rid),
+                          "implementation": rid if merged_owner(rid) != rid else "",
+                          "verdict": "error",
                           "reason": ("取不到可审的剧本正文 —— "
                                      "**未审查，不算通过**"),
                           "issues": [], "total": 0.0} for rid in ids)
@@ -6122,6 +6160,8 @@ class EpisodeRunner:
 
         out: list[dict[str, Any]] = []
         for rid in ids:
+            _pos = merged_owner(rid)
+            _impl = rid if _pos != rid else ""
             if on_progress is not None:
                 try:
                     on_progress("advisory", rid, 0)
@@ -6135,22 +6175,28 @@ class EpisodeRunner:
                     callee_kind="agent")
                 res = critic(envelope=env, runtime=None)
             except Exception as e:                            # noqa: BLE001
-                out.append({"position": rid, "verdict": "error",
+                out.append({"position": _pos, "implementation": _impl,
+                            "verdict": "error",
                             "reason": f"{type(e).__name__}: {e}"[:160],
                             "issues": [], "total": 0.0})
                 continue
             if not res.ok:
-                out.append({"position": rid, "verdict": "error",
+                out.append({"position": _pos, "implementation": _impl,
+                            "verdict": "error",
                             "reason": str(res.error_message)[:160],
                             "issues": [], "total": 0.0})
                 continue
-            fb = res.output.get(critic.capability)
+            # 产物键是**职位的产物名**（`CriticLlm.produce_key`），不是能力名。
+            # 隐藏 provider 的产物名由 `provider_spec` 解析（合并前语义不变）。
+            fb = (res.output or {}).get(critic.produce_key)
             if fb is None:
-                out.append({"position": rid, "verdict": "error",
+                out.append({"position": _pos, "implementation": _impl,
+                            "verdict": "error",
                             "reason": "没有产出意见", "issues": [], "total": 0.0})
                 continue
             out.append({
-                "position": rid,
+                "position": _pos,
+                "implementation": _impl,
                 "verdict": fb.verdict.value,
                 "total": round(float(fb.score.total), 1) if fb.score else 0.0,
                 "issues": [

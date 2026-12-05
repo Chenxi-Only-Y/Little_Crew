@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 from little_crew.agent.crew_spec import AgentSpec, Department, ExecutionKind, Stage
+from little_crew.agent.shot_direction import SCENE_RULES
 
 #: 年代关键词（规则桩用；LLM 走封闭集校验）
 _ERA_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
@@ -181,7 +182,7 @@ class SceneDesignerLlm:
             "  · `space` 写结构与尺度，不写「古色古香」这类形容词\n"
             "  · 不要打光、不要写分镜、不要改剧情"
         )
-        return prompt, _SYSTEM
+        return prompt, _SYSTEM + "\n\n" + SCENE_RULES
 
     def __call__(self, *, envelope: Any, runtime: Any = None) -> Any:
         from little_crew.agent.protocol import CallResult

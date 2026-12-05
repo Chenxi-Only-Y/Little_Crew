@@ -569,27 +569,35 @@ def _loopback(address: str) -> bool:
         return False
 
 
-def allow_settings_request(server: str, client: str, headers: Mapping[str, str], *, write: bool,
-                           write_header: str = "X-Little-Crew-Settings") -> bool:
-    if not _loopback(server) or not _loopback(client):
+def allow_api_origin(server: str, client: str, headers: Mapping[str, str], *, local_only: bool = False) -> bool:
+    local = _loopback(server)
+    if (local_only and not local) or (local and not _loopback(client)):
         return False
     authority = headers.get("Host", "")
     try:
         target = urlsplit("//" + authority)
         hostname = target.hostname or ""
-        if (target.netloc != authority or target.username is not None or target.port == 0
-                or (hostname != "localhost" and not _loopback(hostname))):
+        if (not hostname or target.netloc != authority or target.username is not None or target.port == 0
+                or (local and hostname != "localhost" and not _loopback(hostname))):
             return False
         origin = headers.get("Origin")
         if origin:
             source = urlsplit(origin)
-            if source.scheme not in ("http", "https") or source.netloc.lower() != authority.lower():
+            if (source.scheme != "http" or source.netloc.lower() != authority.lower()
+                    or source.path or source.query or source.fragment):
                 return False
     except ValueError:
         return False
     if (headers.get("Sec-Fetch-Site") not in (None, "none", "same-origin")
             or headers.get("Forwarded") or headers.get("X-Forwarded-For")
             or headers.get("X-Forwarded-Host")):
+        return False
+    return True
+
+
+def allow_settings_request(server: str, client: str, headers: Mapping[str, str], *, write: bool,
+                           write_header: str = "X-Little-Crew-Settings") -> bool:
+    if not allow_api_origin(server, client, headers, local_only=True):
         return False
     if write:
         media_type = headers.get("Content-Type", "").split(";", 1)[0].strip().lower()

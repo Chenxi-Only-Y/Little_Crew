@@ -14,11 +14,14 @@ export interface BoardItem {
   media?: Media;
   description?: string;
   roleId?: string;
+  engineTitle?: string;
+  engineId?: string;
   requiredInputs?: string[];
   optionalInputs?: string[];
   manyInputs?: string[];
   ownerId?: string;
   artifactType?: string;
+  artifactName?: string;
   artifactStage?: "final";
   groupWith?: string;
   groupTitle?: string;
@@ -42,7 +45,7 @@ export interface BoardItem {
   facts?: Array<{ name: string; value: string }>;
 }
 
-export type BoardEdge = { from: string; to: string; label?: string; editable?: boolean; mode?: "after-review"; derived?: boolean; optional?: boolean };
+export type BoardEdge = { from: string; to: string; label?: string; editable?: boolean; mode?: "after-review"; derived?: boolean; optional?: boolean; inactive?: boolean };
 
 export interface Board {
   id: string;
@@ -52,6 +55,7 @@ export interface Board {
   edges: BoardEdge[];
   example?: boolean;
   nodeWorkflow?: boolean;
+  engineWorkflow?: "episode" | "storyboard" | "visual";
   sections?: Array<{ title: string; itemIds: string[] }>;
 }
 

@@ -1,11 +1,11 @@
-"""白模最小渲染器：**N 个几何体，各自有坐标**。
+"""白模渲染与工程导出，支持多人布局及重构镜头的可编辑动画。
 
 ## 与 `render_previs.py` 的区别
 
 | | `render_previs.py`（旧） | 本脚本（新） |
 |---|---|---|
-| 角色 | 一个**可绑骨**的人，固定在原点 | **N 个胶囊 + 球头**，各自 `x`/`z` |
-| 姿态 | `pose_at` / 动作模板 / 关节求解 | ❌ **全部删掉**（新范围不要姿态） |
+| 角色 | 一个**可绑骨**的人，固定在原点 | 多名分色关节人偶，各有 `x`/`z` 站位 |
+| 姿态 | `pose_at` / 动作模板 / 关节求解 | `motion` 提供走位、转身与关节关键帧 |
 | 深度图 | `measure_subject_depth` / 合成器 | ❌ **删掉**（不要纹理/灰度） |
 | 机位 | `setup_camera` | ✅ **逐字复用**（`alpha.90` 修对的那套） |
 
@@ -46,6 +46,7 @@ import json
 import math
 import os
 import sys
+from pathlib import Path
 
 import bpy  # type: ignore  # noqa: F401  (只在 Blender 里可用)
 from mathutils import Vector  # type: ignore
@@ -57,10 +58,13 @@ SHOT_COVER = {
 }
 SENSOR_HEIGHT_MM = 24.0
 FOCUS_RATIO = 0.55
+FOCUS_BY_SIZE = {"medium": .75, "medium_close": .82, "close": .89, "extreme_close": .91}
 
 #: 人物几何：胶囊半径按身高的比例（简单、不追求解剖正确）
 BODY_RADIUS_RATIO = 0.075
 HEAD_RADIUS_RATIO = 0.055
+CHARACTER_COLORS = ((.09, .28, .65), (.66, .13, .10), (.21, .46, .29),
+                    (.62, .39, .12), (.43, .27, .53))
 
 
 def _load_spec() -> dict:
@@ -121,21 +125,7 @@ def _capsule(name: str, loc, radius: float, half_len: float,
 
 def _subject(name: str, pos: Vector, height_m: float,
              params: dict | None = None, *, form: str = "marker") -> list:
-    """放一个人。**两种形态，用途不同。**
-
-    ## 为什么要两种
-
-    A/B 实测（`alpha.107`）发现一条真实的张力：
-
-    | 形态 | 给人看（位置参考） | 给模型（ControlNet 输入） |
-    |---|---|---|
-    | **等高圆柱** | ✅ 不假装是人，读位置最清楚 | ❌ **模型会照抄圆柱轮廓** → 人体塌成"柱子形状的涂抹" |
-    | **简化人形** | ⚠️ 会被问"为啥这么糙" | ✅ 有无肩/头/腿的轮廓，模型能正常出人 |
-
-    实测证据：`research/previs-ab/` 的 A/B 两图（像素差 9.81%，但 B 组画质崩塌）。
-
-    **所以分两路**：同一份布局、同一个机位，只换形体。
-    """
+    """Render an explicit marker or the simplified ControlNet figure."""
 
     if form == "figure":
         # ---- 简化人形：躯干锥台 + 球头 ----
@@ -179,12 +169,12 @@ def _subject(name: str, pos: Vector, height_m: float,
     return [ob]
 
 
-def _ground() -> None:
+def _ground(height: float = 0) -> None:
     """**地面平面** —— 零数据、零判断，但它提供"视平线在哪"这个关键参考。
 
     没有地面就看不出机位是平视还是俯拍，也看不出人站在哪一侧。
     """
-    bpy.ops.mesh.primitive_plane_add(size=40.0, location=(0.0, 0.0, 0.0))
+    bpy.ops.mesh.primitive_plane_add(size=40.0, location=(0.0, 0.0, height))
     g = bpy.context.object
     g.name = "ground"
 
@@ -196,14 +186,14 @@ def _prop(label: str, pos: Vector, w: float, d: float, h: float) -> list:
     但 2 米高的薄板在画面里的位置与比例，已经足够判断构图。
     """
     bpy.ops.mesh.primitive_cube_add(size=1.0,
-                                    location=(pos.x, pos.y, h / 2.0))
+                                    location=(pos.x, pos.y, pos.z + h / 2.0))
     box = bpy.context.object
     box.name = label
     box.scale = (max(w, 0.01), max(d, 0.01), max(h, 0.01))
     return [box]
 
 
-def _camera(shot: dict, subject_h: float):
+def _camera(shot: dict, subject_h: float, *, aim_height: float | None = None):
     sc = bpy.context.scene
     cam_data = bpy.data.cameras.new("CAM")
     cam_obj = bpy.data.objects.new("CAM", cam_data)
@@ -221,7 +211,9 @@ def _camera(shot: dict, subject_h: float):
 
     ang = math.radians(float(shot.get("angle_deg", 0.0)))
     azim = math.radians(float(shot.get("azimuth_deg", 0.0)))
-    focus = Vector((0.0, 0.0, FOCUS_RATIO * subject_h))
+    if aim_height is None:
+        aim_height = FOCUS_BY_SIZE.get(size, FOCUS_RATIO) * subject_h
+    focus = Vector((0.0, 0.0, aim_height))
     cam_obj.location = focus + Vector((
         math.sin(azim) * dist, -math.cos(azim) * dist, math.sin(ang) * dist))
     direction = focus - cam_obj.location
@@ -229,64 +221,279 @@ def _camera(shot: dict, subject_h: float):
     return cam_obj, dist, focus, azim
 
 
-def _move(cam_obj, shot: dict, dist: float, azim: float, frames: int) -> None:
-    """机位运动关键帧。**只做机位，不做角色走位。**"""
+def _move(cam_obj, shot: dict, dist: float, focus, azim: float, frames: int, follow_stride) -> None:
+    """Keyframe the lens and camera transform around the shot's framing target."""
     move = str(shot.get("camera_movement", "static"))
-    if move == "static":
+    if move in {"static", "fast_cut", "slow_motion", "long_take"} or frames < 2:
         return
-    sc = bpy.context.scene
-    sc.frame_start = 1
-    sc.frame_end = frames
     start = cam_obj.location.copy()
+    rotation = cam_obj.rotation_euler.copy()
+    lens = cam_obj.data.lens
     fwd = Vector((-math.sin(azim), math.cos(azim), 0.0))   # 相机水平朝向
     right = Vector((math.cos(azim), math.sin(azim), 0.0))
+    up = Vector((0.0, 0.0, 1.0))
     step = {
-        "dolly_in": fwd * (dist * 0.25),
-        "push_in": fwd * (dist * 0.25),
-        "dolly_out": fwd * (-dist * 0.25),
-        "truck_left": right * (-dist * 0.20),
-        "truck_right": right * (dist * 0.20),
-    }.get(move)
-    if step is None:
-        print(f"WARN_MOVE 未知运镜 {move!r}，按 static 处理")
+        "dolly_in": fwd * (dist * .20), "push_in": fwd * (dist * .20),
+        "dolly_out": -fwd * (dist * .24), "pull_out": -fwd * (dist * .24),
+        "truck_left": -right * (dist * .18), "truck_right": right * (dist * .18),
+        "rise": up * (dist * .22), "crane_up": (up - fwd * .45) * (dist * .24),
+        "fall": -up * (dist * .20), "crane_down": (-up + fwd * .3) * (dist * .24),
+        "aerial": (up + right - fwd) * (dist * .28), "steadicam": (right + fwd) * (dist * .12),
+        "follow": follow_stride if follow_stride.length > .05 else fwd * (dist * .12),
+        "dolly_zoom": -fwd * (dist * .22),
+    }.get(move, Vector((0, 0, 0)))
+    yaw = {"pan_left": 13, "pan_right": -13, "whip_pan": -32}.get(move, 0)
+    pitch = {"tilt_up": 12, "tilt_down": -12}.get(move, 0)
+    zoom = {"zoom_in": .22, "zoom_out": -.20, "dolly_zoom": .22}.get(move, 0)
+    for amount in (0, .25, .5, .75, 1):
+        at = 1 + round(amount * (frames - 1))
+        cam_obj.location = start + step * amount
+        cam_obj.rotation_euler = rotation.copy()
+        if move == "orbit":
+            angle = azim + amount * math.radians(36)
+            cam_obj.location = focus + Vector((math.sin(angle) * dist, -math.cos(angle) * dist, start.z - focus.z))
+        if move in {"orbit", "rise", "fall", "crane_up", "crane_down", "aerial", "steadicam", "dolly_zoom"}:
+            cam_obj.rotation_euler = (focus - cam_obj.location).to_track_quat("-Z", "Y").to_euler(rotation.order, rotation)
+        cam_obj.rotation_euler.z += math.radians(yaw) * amount
+        cam_obj.rotation_euler.x += math.radians(pitch) * amount
+        if move == "handheld":
+            cam_obj.location += right * (.025 * math.sin(amount * 22)) * amount
+            cam_obj.rotation_euler.z += .018 * math.sin(amount * 29) * amount
+        cam_obj.keyframe_insert("location", frame=at)
+        cam_obj.keyframe_insert("rotation_euler", frame=at)
+        if zoom:
+            cam_obj.data.lens = lens * (1 + zoom * amount)
+            cam_obj.data.keyframe_insert("lens", frame=at)
+
+
+def _articulated_subject(name: str, position, height: float, color, heading: float, *,
+                         track: dict | None = None, stride=None, frames: int, fps: int) -> None:
+    """Rigid white-model limbs parented to editable joint pivots."""
+    scale = height / 1.68
+    collection = bpy.context.scene.collection
+
+    def pivot(label, point, parent=None):
+        obj = bpy.data.objects.new(f"{name} | {label}", None)
+        collection.objects.link(obj)
+        obj.parent = parent
+        obj.location = point
+        obj.empty_display_size = .06
+        return obj
+
+    def part(label, position, dimensions, parent, *, spherical=False):
+        if spherical:
+            bpy.ops.mesh.primitive_uv_sphere_add(segments=20, ring_count=12, radius=.5)
+        else:
+            bpy.ops.mesh.primitive_cube_add(size=1)
+        obj = bpy.context.object
+        obj.name = f"{name} | {label}"
+        obj.parent = parent
+        obj.location = position
+        obj.scale = dimensions
+        obj.color = (*color, 1)
+        if spherical:
+            for face in obj.data.polygons:
+                face.use_smooth = True
+        return obj
+
+    root = pivot("Walk path", position)
+    root.scale = (scale,) * 3
+    root.rotation_euler.z = heading
+    hips = pivot("Pelvis", (0, 0, .85), root)
+    head = pivot("Head turn", (0, 0, .53), hips)
+    part("Torso", (0, 0, .255), (.43, .23, .48), hips)
+    part("Head", (0, 0, .125), (.28, .27, .29), head, spherical=True)
+    part("Face mark", (0, .133, .132), (.132, .018, .034), head).color = (.64, .72, .76, 1)
+    joints = []
+    for side, sign in (("L", -1), ("R", 1)):
+        shoulder = pivot(f"Shoulder {side}", (sign * .247, 0, .41), hips)
+        elbow = pivot(f"Elbow {side}", (0, 0, -.272), shoulder)
+        thigh = pivot(f"Hip {side}", (sign * .108, 0, 0), hips)
+        knee = pivot(f"Knee {side}", (0, 0, -.408), thigh)
+        part(f"Upper arm {side}", (0, 0, -.125), (.127, .13, .26), shoulder)
+        part(f"Forearm {side}", (0, 0, -.120), (.107, .116, .241), elbow)
+        part(f"Thigh {side}", (0, 0, -.198), (.159, .17, .404), thigh)
+        part(f"Shin {side}", (0, 0, -.186), (.140, .143, .385), knee)
+        part(f"Foot {side}", (0, .043, -.401), (.149, .216, .071), knee)
+        part(f"Knee joint {side}", (0, 0, 0), (.135, .135, .135), knee, spherical=True)
+        joints.append((sign, shoulder, elbow, thigh, knee))
+
+    if track is None:
+        for sign, shoulder, elbow, _, _ in joints:
+            shoulder.rotation_euler.y = math.radians(-sign * 7)
+            elbow.rotation_euler.x = math.radians(12)
         return
-    cam_obj.location = start
-    cam_obj.keyframe_insert("location", frame=1)
-    cam_obj.location = start + step
-    cam_obj.keyframe_insert("location", frame=frames)
+
+    delay = max(1, min(frames - 1, round(track.get("delay", 0) * fps) + 1))
+    turn = math.radians(track["turn"])
+    origin = Vector((0.0, 0.0, 0.0))
+    if frames > 1:
+        for at, offset, angle in ((1, origin, heading), (delay, origin, heading), (frames, stride, heading + turn)):
+            root.location = position + offset
+            root.rotation_euler.z = angle
+            root.keyframe_insert("location", frame=at)
+            root.keyframe_insert("rotation_euler", frame=at)
+
+    run = track["action"] == "run"
+    moving = track["action"] in {"walk", "run"} and stride.length > .08
+    rhythm = 2.15 if run else 1.46
+    for at in (*range(1, frames, 3), frames):
+        phase = max(0, at - delay) / fps * math.tau * rhythm
+        weight = min(1., max(0, at - delay) / 6, max(0, frames - at) / 5) if moving else 0
+        hips.location.z = .85 + weight * (.047 if run else .024) * abs(math.cos(phase))
+        hips.rotation_euler.x = math.radians(-8 * weight if run else 0)
+        hips.keyframe_insert("location", frame=at)
+        hips.keyframe_insert("rotation_euler", frame=at)
+        head.rotation_euler.z = turn * .40 * math.sin(math.pi * (at - 1) / max(1, frames - 1))
+        head.keyframe_insert("rotation_euler", frame=at)
+        for sign, shoulder, elbow, thigh, knee in joints:
+            step = math.sin(phase) * sign * weight
+            reach = math.sin(math.pi * (at - 1) / max(1, frames - 1)) if track.get("reach") == ("left" if sign < 0 else "right") else 0
+            shoulder.rotation_euler.x = math.radians(-step * (36 if run else 25) + 64 * reach)
+            shoulder.rotation_euler.y = math.radians(-sign * (7 + 12 * reach))
+            elbow.rotation_euler.x = math.radians((10 + 37 * weight if run else 12 + 8 * weight) + 29 * reach)
+            thigh.rotation_euler.x = math.radians(step * (41 if run else 29))
+            knee.rotation_euler.x = math.radians(min(0, step) * (62 if run else 41))
+            for joint in (shoulder, elbow, thigh, knee):
+                joint.keyframe_insert("rotation_euler", frame=at)
 
 
-def main() -> None:
-    spec = _load_spec()
+def _reconstruction_set(pieces: list[dict], world, right, forward, azimuth: float, frames: int) -> None:
+    def cube(label, x, z, height, dimensions, color):
+        bpy.ops.mesh.primitive_cube_add(size=1, location=world(x, z, height))
+        obj = bpy.context.object
+        obj.name = label
+        obj.scale = dimensions
+        obj.rotation_euler.z = azimuth
+        obj.color = (*color, 1)
+        return obj
+
+    tile_gray = (.40, .44, .47)
+    iron = (.15, .20, .24)
+    slate = (.35, .39, .42)
+    for x in range(-6, 7):
+        for z in range(-2, 25):
+            tint = ((5*x + 7*z) % 11) / 380
+            cube("Roof tile", x*.74, z*.74, .012, (.728, .728, .024), tuple(c + tint for c in tile_gray))
+
+    for piece in pieces:
+        x, z = piece["x"], piece["z"]
+        width = piece.get("width", 5.)
+        kind = piece["kind"]
+        if kind == "rail":
+            along_depth = piece.get("axis") == "depth"
+            for height in (.29, 1.13):
+                dims = (.06, width, .065) if along_depth else (width, .06, .065)
+                cube("Railing bar", x, z, height, dims, iron)
+            for index in range(round(width / .25) + 1):
+                step = -width / 2 + .25 * index
+                px, pz = (x, z+step) if along_depth else (x+step, z)
+                cube("Railing picket", px, pz, .72, (.045, .045, .89), iron)
+        elif kind == "doorway":
+            for side in (-1, 1):
+                cube("Stair tower wall", x+side*(width+1.65)/4, z, 1.62, ((width-1.65)/2, .54, 3.24), slate)
+                cube("Door jamb", x+side*.875, z-.30, 1.34, (.13, .10, 2.65), iron)
+                for ratio in (.15, .55, .95):
+                    offset = .92 + ratio * (width / 2 - 1.03)
+                    cube("Tower pilaster", x+side*offset, z-.292, 1.61, (.10, .10, 3.21), (.42, .46, .48))
+                for height in (.65, 1.43, 2.20, 2.98):
+                    cube("Tower horizontal seam", x+side*(width+1.65)/4, z-.276, height,
+                         ((width-1.86)/2, .012, .015), iron)
+            cube("Stair tower lintel", x, z, 2.92, (width, .56, .68), slate)
+            cube("Stairwell recess", x, z+.70, 1.23, (1.65, .16, 2.45), (.11, .15, .18))
+            door = cube("Access door", x, z-.24, 1.25, (1.62, .08, 2.50), (.20, .25, .28))
+            if opening := piece.get("opening"):
+                if not piece.get("startsOpen"):
+                    door.keyframe_insert("location", frame=1)
+                    door.keyframe_insert("rotation_euler", frame=1)
+                # Compensate for the mesh's central origin so the panel swings around its right edge.
+                angle = math.radians(float(opening))
+                door.location += right * (.81 * (1 - math.cos(angle))) - forward * (.81 * math.sin(angle))
+                door.rotation_euler.z += angle
+                if not piece.get("startsOpen"):
+                    opened_at = max(2, round(frames * .65))
+                    door.keyframe_insert("location", frame=opened_at)
+                    door.keyframe_insert("rotation_euler", frame=opened_at)
+        elif kind == "skyline":
+            for row in range(3):
+                for i in range(21):
+                    bx = x + (i - 10) * 1.4 + (row % 2) * .54
+                    bh = 1.5 + ((i * 7 + row * 3) % 11) * .37
+                    cube("City mass", bx, z + row * 3 + (i % 3) * .9,
+                         -3.0 + bh / 2, (1.02, 1.20, bh), (.25+row*.065, .32+row*.06, .40+row*.055))
+
+
+def _build_scene(spec: dict) -> dict:
     shot = spec.get("shot", {})
     subs = spec.get("subjects") or []
-    out_dir = str(spec.get("outDir", "out"))
     fps = int(spec.get("fps", 24))
     res = spec.get("resolution") or {}
     rx, ry = int(res.get("width", 640)), int(res.get("height", 384))
 
-    _clear()
     _setup(rx, ry, fps)
+    form = str(spec.get("form") or "articulated")
+    motion = spec.get("motion")
+    tracks = {row["who"]: row for row in motion.get("tracks", [])} if motion else {}
+    articulated = form == "articulated" or bool(motion)
+    scene = bpy.context.scene
+    if articulated:
+        shading = scene.display.shading
+        shading.color_type = "OBJECT"
+        shading.show_shadows = True
+        shading.show_cavity = True
+        shading.cavity_type = "BOTH"
+        if scene.world:
+            scene.world.color = (.34, .41, .48)
+            shading.background_type = "WORLD"
+    frames = max(1, int(round(float(shot.get("duration_sec", 2.5)) * fps)))
 
-    if not subs:
-        raise SystemExit("spec 里没有 subjects —— 无法渲染")
-    subject_h = max(float(s.get("height_cm") or 168) for s in subs) / 100.0
+    subject_h = max((float(s.get("height_cm") or 168) for s in subs), default=168.0) / 100.0
 
-    cam_obj, dist, focus, azim = _camera(shot, subject_h)
+    aim_height = (motion or {}).get("aimHeight", spec.get("aimHeight"))
+    cam_obj, dist, focus, azim = _camera(shot, subject_h, aim_height=aim_height)
+    if (reference := spec.get("referencePath")) and Path(reference).is_file():
+        image = bpy.data.images.load(reference, check_existing=True)
+        if not image.packed_file:
+            image.pack()
+        background = cam_obj.data.background_images.new()
+        background.image = image
+        background.alpha = .45
+        background.frame_method = "FIT"
+        cam_obj.data.show_background_images = True
 
     # ---- 按"离相机 z、偏右 x"摆人 ----
-    fwd = Vector((-math.sin(azim), math.cos(azim), 0.0))
-    right = Vector((math.cos(azim), math.sin(azim), 0.0))
+    placement = spec.get("placement") or {}
+    basis_yaw = math.radians(placement["azimuth_deg"]) if placement else azim
+    basis_distance = placement["distance"] if placement else dist
+    fwd = Vector((-math.sin(basis_yaw), math.cos(basis_yaw), 0.0))
+    right = Vector((math.cos(basis_yaw), math.sin(basis_yaw), 0.0))
+    camera_plane = -fwd * basis_distance
+
+    def world(x, z, elevation=0):
+        return camera_plane + fwd * z + right * x + Vector((0, 0, elevation))
+
     placed = []
-    for s in subs:
-        z = float(s.get("z") or dist)
+    strides = []
+    for index, s in enumerate(subs):
+        z = float(s.get("z") or basis_distance)
         x = float(s.get("x") or 0.0)
         h = float(s.get("height_cm") or 168) / 100.0
         elevation = float(s.get("elevation_m", 0.0))
-        pos = Vector((cam_obj.location.x, cam_obj.location.y, elevation)) \
-            + fwd * z + right * x
-        form = str(spec.get("form") or "marker")
+        pos = world(x, z, elevation)
         name = str(s.get("who") or "A")
+        track = tracks.get(name)
+        if articulated:
+            color = CHARACTER_COLORS[index % len(CHARACTER_COLORS)]
+            heading = (track["heading"] if track else 180) + float(s.get("rotation_deg", 0))
+            stride = None
+            if track:
+                color = track.get("color", color)
+                stride = fwd * (track["endZ"] - z) + right * (track["endX"] - x)
+                strides.append(stride)
+            _articulated_subject(name, pos, h, color, math.radians(heading) + basis_yaw,
+                                 track=track, stride=stride, frames=frames, fps=fps)
+            placed.append({"who": name, "z": z, "x": x})
+            continue
         # Build around the ground pivot, then transform every part around it.
         pivot = Vector((pos.x, pos.y, 0.0))
         parts = _subject(name, pivot, h, form=form)
@@ -297,7 +504,7 @@ def main() -> None:
                 indicator.name = f"{name}_facing"
                 indicator.scale = (h * 0.1, h * 0.07, h * 0.04)
                 parts.append(indicator)
-            turn = math.radians(float(s["rotation_deg"])) + azim
+            turn = math.radians(float(s["rotation_deg"])) + basis_yaw
             c, d = math.cos(turn), math.sin(turn)
             for part in parts:
                 dx, dy = part.location.x - pos.x, part.location.y - pos.y
@@ -308,50 +515,91 @@ def main() -> None:
         placed.append({"who": s.get("who"), "z": z, "x": x})
 
     # ---- 场景：地面 + 道具盒体 ----
-    _ground()
+    _ground(-.02 if placement else 0)
+    if articulated:
+        bpy.context.object.color = (.34, .38, .41, 1)
+    if motion and (pieces := motion.get("setPieces")):
+        _reconstruction_set(pieces, world, right, fwd, basis_yaw, frames)
     set_out = []
     for it in (spec.get("set") or []):
         try:
             sx = float(it.get("x") or 0.0)
-            sz = float(it.get("z") or dist)
+            sz = float(it.get("z") or basis_distance)
             sw = float(it.get("w") or 0.5)
             sd = float(it.get("d") or 0.3)
             sh = float(it.get("h") or 1.0)
         except (TypeError, ValueError):
             continue
-        pp = Vector((cam_obj.location.x, cam_obj.location.y, 0.0)) \
-            + fwd * sz + right * sx
-        _prop(str(it.get("label") or "prop"), pp, sw, sd, sh)
+        pp = world(sx, sz, float(it.get("elevation_m") or 0))
+        prop = _prop(str(it.get("label") or "prop"), pp, sw, sd, sh)
+        prop[0].rotation_euler.z = math.radians(float(it.get("rotation_deg") or 0))
+        if articulated:
+            prop[0].color = (.35, .39, .42, 1)
         set_out.append({"label": it.get("label"), "x": sx, "z": sz,
                         "w": sw, "d": sd, "h": sh})
 
-    frames = max(1, int(round(float(shot.get("duration_sec", 2.5)) * fps)))
-    _move(cam_obj, shot, dist, azim, frames)
+    if motion and motion.get("follow") and strides and frames > 1:
+        cam_obj.keyframe_insert("location", frame=1)
+        cam_obj.location += sum(strides[1:], strides[0]) * (.81 / len(strides))
+        cam_obj.keyframe_insert("location", frame=frames)
+    else:
+        moving = [stride for stride in strides if stride.length > .05]
+        follow_stride = sum(moving[1:], moving[0]) / len(moving) if moving else Vector((0, 0, 0))
+        _move(cam_obj, shot, dist, focus, azim, frames, follow_stride)
+    scene.frame_start = 1
+    scene.frame_end = frames
+    scene.frame_set(1)
+    return {
+        "frames": frames, "fps": fps, "durationSec": round(frames / fps, 3),
+        "engine": "BLENDER_WORKBENCH", "resolution": [rx, ry],
+        "cameraMovement": str(shot.get("camera_movement", "static")),
+        "shotSize": str(shot.get("shot_size", "medium")),
+        "form": form, "subjects": placed, "set": set_out,
+        "distance": round(dist, 3),
+    }
 
+
+def _save_project(filepath: str, shots: list[dict]) -> None:
+    window = bpy.context.window
+    first_scene = window.scene
+    for index, shot in enumerate(shots):
+        scene = first_scene if index == 0 else bpy.data.scenes.new(shot["shotId"])
+        scene.name = shot["shotId"]
+        window.scene = scene
+        _build_scene(shot)
+        bpy.ops.object.select_all(action="DESELECT")
+    window.scene = first_scene
+    for area in window.screen.areas:
+        if area.type == "VIEW_3D":
+            area.spaces.active.region_3d.view_perspective = "CAMERA"
+            if shots[0].get("form", "articulated") == "articulated" or shots[0].get("motion"):
+                area.spaces.active.shading.color_type = "OBJECT"
+                area.spaces.active.overlay.show_extras = False
+    bpy.ops.wm.save_as_mainfile(filepath=filepath)
+
+
+def main() -> None:
+    spec = _load_spec()
+    _clear()
+    if "blendPath" in spec:
+        _save_project(spec["blendPath"], spec["shots"])
+        return
+    if not spec.get("subjects") and not spec.get("set"):
+        raise SystemExit("场景里没有人物或物件，无法渲染")
+
+    info = _build_scene(spec)
+    frames = info["frames"]
+    out_dir = str(spec.get("outDir", "out"))
     gray_dir = os.path.join(out_dir, "gray")
     os.makedirs(gray_dir, exist_ok=True)
-    bpy.context.scene.frame_start = 1
-    bpy.context.scene.frame_end = frames
     for f in range(1, frames + 1):
         bpy.context.scene.frame_set(f)
         bpy.context.scene.render.filepath = os.path.join(
             gray_dir, f"f{f:05d}.png")
         bpy.ops.render.render(write_still=True)
 
-    print("RENDER_DONE " + json.dumps({
-        "frames": frames, "fps": fps,
-        "durationSec": round(frames / fps, 3),
-        "engine": "BLENDER_WORKBENCH",
-        "resolution": [rx, ry],
-        "cameraMovement": str(shot.get("camera_movement", "static")),
-        "shotSize": str(shot.get("shot_size", "medium")),
-        "form": str(spec.get("form") or "marker"),
-        "subjects": placed,
-        "set": set_out,
-        "distance": round(dist, 3),
-        "grayFrames": frames, "depthFrames": 0,
-        "outDir": out_dir,
-    }, ensure_ascii=False))
+    print("RENDER_DONE " + json.dumps({**info, "grayFrames": frames, "depthFrames": 0, "outDir": out_dir},
+                                     ensure_ascii=False))
 
 
 if __name__ == "__main__":

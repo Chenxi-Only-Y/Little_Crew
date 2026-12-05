@@ -43,6 +43,7 @@ from little_crew.agent.messages import (
     Verdict,
 )
 from little_crew.agent.protocol import Budget, CallEnvelope, CallResult
+from little_crew.agent.shot_direction import REVIEW_RULES
 
 __all__ = [
     "CRITIC_CHECKS",
@@ -151,11 +152,19 @@ class CriticLlm:
         **名册是唯一真源**：产物名从 `DEFAULT_ROSTER` 取，不在这里再写一份
         （否则又是一份会漂移的副本）。名册不可用时退回能力名 —— 那是
         今天唯一"没错但也可能没写进去"的选项，比编一个键名好。
+
+        **隐藏 provider**（2026-11-24 职业合并）：被合并职位的旧执行 id
+        （如 `continuity_supervisor`）已不在名册，但仍是真实执行路径；
+        它的产物名从 `core_crew.PROVIDER_SPECS` 取 —— 与合并前完全一致。
         """
         try:
+            from little_crew.agent.roles.core_crew import provider_spec
             from little_crew.agent.roster import DEFAULT_ROSTER
         except ImportError:                                   # 名册不可用
             return capability
+        hidden = provider_spec(agent_id)
+        if hidden is not None and hidden.produces:
+            return str(hidden.produces[0])
         for a in DEFAULT_ROSTER:
             if getattr(a, "agent_id", "") == agent_id and getattr(a, "produces", ()):
                 return str(a.produces[0])
@@ -170,6 +179,8 @@ class CriticLlm:
                            for i, c in enumerate(self.spec["checks"], 1))
         system = _SYSTEM.format(position_cn=self.agent_id,
                                 focus=self.spec["focus"])
+        if self.agent_id == "review_board":
+            system += "\n\n" + REVIEW_RULES
         prompt = (
             f"## 待审内容\n{body or '（空）'}\n\n"
             f"## 你只负责检查这 {len(self.spec['checks'])} 条\n{checks}\n\n"

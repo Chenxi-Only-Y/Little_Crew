@@ -1,9 +1,86 @@
-import { useSyncExternalStore } from "react";
+import { lazy, Suspense, useState, useSyncExternalStore, type RefCallback } from "react";
+import { Play } from "lucide-react";
+import { flushSync } from "react-dom";
+import { readProjects, type SeriesProject } from "./workspace/projects";
+import { DesktopWindowControls } from "./DesktopWindowControls";
+
+const AssetLibrary = lazy(() => import("../features/canvas/SeriesAssetLibrary").then(({ SeriesAssetLibrary }) =>
+  ({ default: SeriesAssetLibrary })));
 
 const routeChange = "little-crew:workspace-route";
+const directorPath = "/workspace/director";
+const lastEpisodeKey = "lc-active-episode";
+const workspacePaths = new Set(["/workspace", "/workspace/previs", "/workspace/editing"]);
+export type DirectorView = "compact" | "side";
 
-export function replaceWorkspaceLocation(href: string) {
-  window.history.replaceState({}, "", href);
+export function directorView(url: URL): DirectorView {
+  return url.searchParams.get("view") === "compact" ? "compact" : "side";
+}
+
+export function isDirectorLocation(url: URL) {
+  return url.pathname === directorPath || url.pathname === "/workspace" && url.searchParams.get("showrunner") === "1";
+}
+
+export function directorSurfaceHref(url: URL) {
+  if (!isDirectorLocation(url)) return url.pathname + url.search;
+  const source = localUrl(url.pathname === "/workspace" ? url.href : url.searchParams.get("surface"));
+  const target = source && (workspacePaths.has(source.pathname) || ["/", "/settings"].includes(source.pathname))
+    ? source : new URL("/workspace", location.origin);
+  target.searchParams.delete("showrunner");
+  if (workspacePaths.has(target.pathname) && url.searchParams.has("project")) {
+    for (const key of ["project", "episode"]) {
+      const value = url.searchParams.get(key);
+      if (value) target.searchParams.set(key, value);
+      else target.searchParams.delete(key);
+    }
+  }
+  return target.pathname + target.search;
+}
+
+function localUrl(value: string | null) {
+  if (!value) return;
+  try {
+    const url = new URL(value, location.origin);
+    if (url.origin === location.origin) return url;
+  } catch { /* Fall back to the workbench for an invalid location. */ }
+}
+
+export function rememberWorkspaceEpisode(project: string, episode: string) {
+  try { sessionStorage.setItem(lastEpisodeKey, new URLSearchParams({ project, episode }).toString()); }
+  catch { /* The current URL still carries the episode. */ }
+}
+
+export function workspaceDirectorHref(href: string, episodeContext?: URL, view = episodeContext ? directorView(episodeContext) : "side") {
+  const surface = new URL(href, location.origin);
+  surface.searchParams.delete("showrunner");
+  const settingsBack = surface.pathname === "/settings" ? localUrl(surface.searchParams.get("back")) : undefined;
+  const params = settingsBack && workspacePaths.has(settingsBack.pathname)
+    ? settingsBack.searchParams : surface.searchParams;
+  const inheritedProject = episodeContext?.searchParams.get("project");
+  let projectId = params.get("project") ?? inheritedProject;
+  let episodeId = params.get("episode") ?? (projectId === inheritedProject ? episodeContext?.searchParams.get("episode") : undefined);
+  if (!projectId && !workspacePaths.has(surface.pathname) && !episodeContext) {
+    let remembered = new URLSearchParams();
+    try { remembered = new URLSearchParams(sessionStorage.getItem(lastEpisodeKey) || ""); } catch { /* Optional browser context. */ }
+    const projects = readProjects();
+    const project = projects.find(entry => entry.id === remembered.get("project")) ?? projects.find(entry => entry.episodes.length);
+    projectId = project?.id;
+    episodeId = project?.episodes.find(entry => entry.id === remembered.get("episode"))?.id ?? project?.episodes[0]?.id;
+  }
+  const query = new URLSearchParams({ surface: surface.pathname + surface.search });
+  if (view === "compact") query.set("view", view);
+  if (projectId) query.set("project", projectId);
+  if (episodeId) query.set("episode", episodeId);
+  return directorPath + "?" + query.toString();
+}
+
+export function withOpenDirector(href: string, locationHref = currentLocation()) {
+  const current = new URL(locationHref, location.origin);
+  return isDirectorLocation(current) ? workspaceDirectorHref(href, current) : href;
+}
+
+export function replaceWorkspaceLocation(href: string, state: object = {}) {
+  window.history.replaceState(state, "", href);
   window.dispatchEvent(new Event(routeChange));
 }
 
@@ -11,6 +88,59 @@ export function openWorkspaceLocation(href: string) {
   if (href === currentLocation()) return;
   window.history.pushState({ workspaceFrom: currentLocation() }, "", href);
   window.dispatchEvent(new Event(routeChange));
+}
+
+export function openPrevisFromCanvas(href: string, media?: HTMLElement | null) {
+  href = withOpenDirector(href);
+  if (href === currentLocation()) return;
+  if (!(media instanceof HTMLImageElement || media instanceof HTMLVideoElement)) {
+    openWorkspaceLocation(href);
+    return;
+  }
+
+  const origin = media.getBoundingClientRect();
+  const frame = capturePrevisFrame(media);
+  flushSync(() => openWorkspaceLocation(href));
+  const target = document.querySelector<HTMLElement>("[data-previs-video] .media-preview");
+  if (!frame || !target || !origin.width || !origin.height) return;
+
+  const destination = target.getBoundingClientRect();
+  if (!destination.width || !destination.height) return;
+  const ratio = origin.width / origin.height;
+  const width = Math.min(destination.width, destination.height * ratio);
+  const height = width / ratio;
+  const x = destination.x + (destination.width - width) / 2;
+  const y = destination.y + (destination.height - height) / 2;
+  frame.className = "previs-video-flyout";
+  frame.setAttribute("aria-hidden", "true");
+  Object.assign(frame.style, { left: `${origin.x}px`, top: `${origin.y}px`, width: `${origin.width}px`, height: `${origin.height}px` });
+  frame.style.setProperty("--previs-video-end", `translate(${x - origin.x}px, ${y - origin.y}px) scale(${width / origin.width})`);
+  const cleanup = () => {
+    frame.remove();
+    target.classList.remove("previs-video-arriving");
+  };
+  frame.addEventListener("animationend", cleanup, { once: true });
+  frame.addEventListener("animationcancel", cleanup, { once: true });
+  target.classList.add("previs-video-arriving");
+  document.body.append(frame);
+}
+
+function capturePrevisFrame(media: HTMLImageElement | HTMLVideoElement) {
+  if (media instanceof HTMLVideoElement && media.videoWidth && media.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+    const frame = document.createElement("canvas");
+    frame.width = media.videoWidth;
+    frame.height = media.videoHeight;
+    const context = frame.getContext("2d");
+    if (context) {
+      context.drawImage(media, 0, 0);
+      return frame;
+    }
+  }
+  const src = media instanceof HTMLImageElement ? media.currentSrc || media.src : media.poster;
+  if (!src) return;
+  const frame = new Image();
+  frame.src = src;
+  return frame;
 }
 
 function subscribe(onChange: () => void) {
@@ -30,21 +160,102 @@ export function useWorkspaceLocation() {
   return useSyncExternalStore(subscribe, currentLocation);
 }
 
-export function AppNavigation() {
-  const href = useWorkspaceLocation();
+export function workspacePrevisHref(href: string, nodeId?: string, shotId?: string) {
   const url = new URL(href, location.origin);
-  if (url.pathname === "/workspace/previs") return null;
-  const page = url.pathname.startsWith("/workspace") ? "workspace"
+  url.pathname = "/workspace/previs";
+  url.searchParams.delete("compare");
+  url.searchParams.delete("showrunner");
+  url.searchParams.delete("editing");
+  if (nodeId) url.searchParams.set("node", nodeId);
+  else url.searchParams.delete("node");
+  if (shotId) url.searchParams.set("shot", shotId);
+  else url.searchParams.delete("shot");
+  return url.pathname + url.search;
+}
+
+export function workspaceEditingHref(href: string, nodeId?: string) {
+  const url = new URL(href, location.origin);
+  url.pathname = "/workspace/editing";
+  url.searchParams.delete("compare");
+  url.searchParams.delete("showrunner");
+  url.searchParams.delete("shot");
+  if (nodeId) url.searchParams.set("node", nodeId);
+  else url.searchParams.delete("node");
+  url.searchParams.delete("editing");
+  return url.pathname + url.search;
+}
+
+export function isWorkspaceEditing(url: URL) {
+  return url.pathname === "/workspace/editing" || url.pathname === "/workspace" && url.searchParams.get("editing") === "1";
+}
+
+export function AppNavigation({ actionHostRef }: { actionHostRef: RefCallback<HTMLDivElement> }) {
+  const [library, setLibrary] = useState<{ project: SeriesProject; code: string }>();
+  const href = useWorkspaceLocation();
+  const route = new URL(href, location.origin);
+  const director = isDirectorLocation(route);
+  const surface = directorSurfaceHref(route);
+  const url = new URL(surface, location.origin);
+  const inWorkspace = url.pathname.startsWith("/workspace");
+  const compare = url.searchParams.has("compare");
+  const page = url.pathname === "/workspace/previs" ? "previs" : inWorkspace
+    ? isWorkspaceEditing(url) ? "editing" : "workspace"
     : url.pathname === "/settings" ? "settings" : "home";
   const back = url.searchParams.get("back");
-  const workspace = page === "workspace" ? href : page === "settings" && back?.startsWith("/workspace?") ? back : "/workspace";
+  const from = inWorkspace ? surface : page === "settings" && back && /^\/workspace(?:\/(?:previs|editing))?(?:\?|$)/.test(back) ? back : "/workspace";
+  const canvas = new URL(from, location.origin);
+  if (director && !canvas.searchParams.has("project")) {
+    for (const key of ["project", "episode"]) {
+      const value = route.searchParams.get(key);
+      if (value) canvas.searchParams.set(key, value);
+    }
+  }
+  canvas.pathname = "/workspace";
+  canvas.searchParams.delete("node");
+  canvas.searchParams.delete("shot");
+  canvas.searchParams.delete("showrunner");
+  canvas.searchParams.delete("editing");
+  const workspace = canvas.pathname + canvas.search;
   const items = [
     { id: "home", title: "首页", href: "/" },
     { id: "workspace", title: "工作台", href: workspace },
-    { id: "settings", title: "设置", href: page === "workspace" ? "/settings?back=" + encodeURIComponent(href) : "/settings" },
+    { id: "previs", title: "预演台", href: page === "previs" ? surface : workspacePrevisHref(workspace) },
+    { id: "editing", title: "剪辑台", href: page === "editing" ? surface : workspaceEditingHref(workspace) },
+    { id: "settings", title: "设置", href: inWorkspace ? "/settings?back=" + encodeURIComponent(surface) : "/settings" },
   ];
 
-  return <nav className="app-nav" aria-label="主导航">
-    {items.map(item => <a key={item.id} href={item.href} aria-current={item.id === page ? "page" : undefined}>{item.title}</a>)}
-  </nav>;
+  const projects = readProjects();
+  let remembered = new URLSearchParams();
+  try { remembered = new URLSearchParams(sessionStorage.getItem(lastEpisodeKey) ?? ""); } catch { /* Optional browser context. */ }
+  const projectId = canvas.searchParams.get("project") ?? remembered.get("project");
+  const assetProject = projects.find(project => project.id === projectId) ?? projects.find(project => project.episodes.length);
+  const episodeId = canvas.searchParams.get("episode") ?? remembered.get("episode");
+  const assetEpisode = assetProject?.episodes.find(episode => episode.id === episodeId) ?? assetProject?.episodes[0];
+  const fallbackAction = page === "previs" ? "渲染" : page === "editing" ? "导出" : "运行";
+
+  const links = items.map(item => <a className="app-nav-link" key={item.id} href={director ? workspaceDirectorHref(item.href, route) : item.href}
+      aria-current={item.id === page ? "page" : undefined}
+      onClick={event => {
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+        if (!director && (item.id !== "editing" || page !== "workspace" || compare)) return;
+        event.preventDefault();
+        if (item.id !== page) openWorkspaceLocation(director ? workspaceDirectorHref(item.href, route) : item.href);
+      }}>{item.title}</a>);
+
+  return <>
+    <nav className="app-nav" aria-label="主导航">
+      {links.slice(0, 2)}
+      <button type="button" className="app-nav-link" disabled={!assetProject || !assetEpisode}
+        title={!assetEpisode ? "请先创建或选择项目" : undefined}
+        onClick={() => { if (assetProject && assetEpisode) setLibrary({ project: assetProject, code: assetEpisode.code }); }}>资产库</button>
+      <div className="app-nav-action-slot">
+        <div className="app-nav-action" ref={actionHostRef} />
+        <button type="button" className="app-nav-primary app-nav-action-fallback" disabled><Play size={14} />{fallbackAction}</button>
+      </div>
+      {links.slice(2)}
+    </nav>
+    <DesktopWindowControls />
+    {library && <Suspense fallback={null}><AssetLibrary key={library.project.id}
+      series={{ ...library.project, key: library.project.id }} episode={library.code} onClose={() => setLibrary(undefined)} /></Suspense>}
+  </>;
 }

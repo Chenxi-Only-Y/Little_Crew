@@ -127,13 +127,17 @@ export function workflowArtifact(result?: NodeWorkflowResult["nodes"][string]): 
       rows: frames.map((row, i) => ({ title: `首帧 ${i + 1}`, detail: `${row.width} × ${row.height}`, tags: words(row.format) })),
       note: value.visualJudgment === "unverified" ? "已登记帧和角色资料，画面连续性待复核。" : text(value.scope) };
   }
-  if (["script.critique", "style.guard", "review.verdict", "compliance.report"].includes(type || "")) {
-    const issues = rows(value.issues ?? value.actions ?? value.findings ?? value.humanReview);
-    const status = verdicts[text(value.effectiveVerdict || value.verdict || value.status)];
-    return { metrics: [...metric(status, "结论"), ...metric(issues.length, "条意见")],
+  if (["script.critique", "style.guard", "review.precompose", "review.verdict", "compliance.report"].includes(type || "")) {
+    const issues = [...rows(value.issues ?? value.actions ?? value.findings ?? value.humanReview), ...rows(value.mediaIssues)];
+    const samples = rows(value.mediaChecks);
+    const visualCount = amount(value.visualSampleCount ?? record(value.contentFirstPass).reviewed) ?? 0;
+    const status = verdicts[text(value.effectiveVerdict || value.verdict || value.status).toLowerCase()];
+    return { metrics: [...metric(status, "结论"), ...metric(issues.length, "条意见"),
+      ...(samples.length ? metric(samples.length, "帧已检查") : [])],
       rows: issues.map((row, i) => ({ title: title(`意见 ${i + 1}`, row.problem, row.action, row.title, row.kind, row.owner),
         detail: title("", row.suggestion, row.why, row.reason), tone: "warn" })),
-      note: value.mediaJudgment === "unverified" ? "镜头规则已检查，画面内容待复核。" : text(value.note) };
+      note: visualCount > 0 ? `已完成 ${visualCount} 帧视觉抽检。`
+        : value.mediaJudgment === "unverified" ? (samples.length ? "已做抽帧技术检查，画面内容待复核。" : "镜头规则已检查，画面内容待复核。") : text(value.note) };
   }
 }
 

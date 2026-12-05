@@ -1,9 +1,12 @@
 import base64
 import io
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+from threading import Thread
 
 import pytest
 
-from little_crew.api.server import ApiServer
+from little_crew.api.server import ApiServer, _Handler
 from little_crew.runtime.video import find_ffmpeg
 
 
@@ -57,6 +60,169 @@ def test_each_typed_input_has_a_single_source():
     })
     assert status == 400
     assert "只能连接一份产物" in response["error"]
+
+
+def test_workflow_video_can_seek_using_http_byte_ranges(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITTLE_CREW_OUT_ROOT", str(tmp_path))
+    monkeypatch.setenv("LITTLE_CREW_RUNS_DIR", str(tmp_path / "runs"))
+    monkeypatch.delenv("LITTLE_CREW_API_TOKEN", raising=False)
+    name = "a" * 32 + ".mp4"
+    root = tmp_path / "_workflow_media"
+    root.mkdir()
+    (root / name).write_bytes(b"0123456789")
+
+    class MediaHandler(_Handler):
+        api = ApiServer()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), MediaHandler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        connection = HTTPConnection(*server.server_address, timeout=5)
+        try:
+            url = f"/v1/workflow-media/{name}"
+            for headers, status, content_range, body in (
+                ({}, 200, None, b"0123456789"),
+                ({"Range": "bytes=4-6"}, 206, "bytes 4-6/10", b"456"),
+                ({"Range": "bytes=7-"}, 206, "bytes 7-9/10", b"789"),
+                ({"Range": "bytes=-2"}, 206, "bytes 8-9/10", b"89"),
+                ({"Range": "bytes=10-"}, 416, "bytes */10", b""),
+            ):
+                connection.request("GET", url, headers=headers)
+                reply = connection.getresponse()
+                assert reply.status == status
+                assert reply.getheader("Accept-Ranges") == "bytes"
+                assert reply.getheader("Content-Range") == content_range
+                assert reply.read() == body
+        finally:
+            connection.close()
+            server.shutdown()
+            thread.join()
+
+
+def test_previs_reconstruction_agent_preserves_cast_across_shots():
+    from little_crew.agent.messages import Shot, ShotList
+    from little_crew.agent.orchestrator import CrewOrchestrator
+    from little_crew.agent.roles import role_implementation
+
+    shots = ShotList(frm="reference", to="storyboard_artist", shots=(
+        Shot(frm="reference", to="storyboard_artist", shot_id="A", duration_sec=2, characters=("A", "B")),
+        Shot(frm="reference", to="storyboard_artist", shot_id="B", duration_sec=2, characters=("B", "A")),
+    ))
+    actors = {"A": {"start": [-.4, 3], "end": [-.4, 5], "action": "walk"}, "B": {"start": [.4, 3]}}
+    observations = {"A": {"actors": actors, "follow": True}, "B": {"actors": actors}}
+    engine = CrewOrchestrator().bind("storyboard_artist", role_implementation("previs", "reconstruct")())
+    result = engine.run_stage("storyboard_artist", "previs.layouts",
+                              {"shot.list": shots, "previs.observations": observations})
+    assert result.ok, result.error
+    first, second = engine.blackboard.value("previs.layouts")
+    assert first["motion"]["follow"] and not second["motion"]["follow"]
+    assert first["motion"]["tracks"][0]["color"] == second["motion"]["tracks"][1]["color"]
+    assert first["motion"]["tracks"][0]["endZ"] == 5
+
+
+def test_previs_manual_space_survives_camera_changes_and_export():
+    from little_crew.runtime.previs import layout_to_spec
+    from little_crew.runtime.workflow_previs import edit_layout, _canvas_layout
+
+    initial = {
+        "shotId": "SH-room", "shot": {"shot_size": "full", "lens_mm": 38, "azimuth_deg": 0,
+                                      "angle_deg": 8, "duration_sec": 3, "camera_movement": "static"},
+        "subjects": [],
+    }
+    wall = {"label": "墙体", "x": 1.5, "z": 5, "w": 3, "d": .2, "h": 2.5, "elevation_m": .4, "rotation_deg": 35}
+    placement = {"azimuth_deg": 0, "distance": 3}
+    layout = edit_layout(initial, {"shot": {"azimuth_deg": 120}, "set": [wall], "placement": placement})
+    assert not [issue for issue in layout["issues"] if issue["severity"] == "blocker"]
+    spec, warnings = layout_to_spec(_canvas_layout(layout), out_dir="")
+    assert spec["placement"] == placement and spec["set"] == [wall]
+    assert spec["shot"]["azimuth_deg"] == 120 and warnings == []
+
+
+def test_canvas_previs_defaults_to_articulated_subjects_and_keeps_motion():
+    from little_crew.runtime.previs import layout_to_spec
+    from little_crew.runtime.workflow_previs import _canvas_layout, edit_layout
+
+    subject = {"who": "A", "x": 0.2, "z": 3.0, "height_cm": 168, "rotation_deg": 35}
+    layout = _canvas_layout({"shotId": "SH-001", "shot": {"duration_sec": 2}, "subjects": [subject]})
+    spec, _ = layout_to_spec(layout, out_dir="unused")
+    assert spec["form"] == "articulated"
+    assert spec["subjects"] == [subject]
+    assert "motion" not in spec
+
+    track = {"who": "A", "endX": 0.6, "endZ": 4.0, "action": "walk", "turn": 15}
+    animated = _canvas_layout({**layout, "motion": {"tracks": [track], "follow": True}})
+    spec, _ = layout_to_spec(animated, out_dir="unused")
+    assert spec["motion"]["follow"] is True
+    assert {key: spec["motion"]["tracks"][0][key] for key in track} == track
+
+    swapped = edit_layout(animated, {"subjects": [{**subject, "who": "B"}]})
+    spec, _ = layout_to_spec(swapped, out_dir="unused")
+    assert spec["motion"]["tracks"] == []
+    control, _ = layout_to_spec(animated, out_dir="unused", form="figure")
+    assert control["form"] == "figure" and "motion" not in control
+
+
+def test_shot_direction_reaches_downstream_prompts_with_legacy_shots(tmp_path):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from little_crew.agent.messages import ShotList
+    from little_crew.agent.roles.continuity_supervisor import cross_shot_audit
+    from little_crew.agent.roles.post_production import build_plan
+    from little_crew.agent.roles.previs import PrevisAgentLlm
+    from little_crew.agent.roles.storyboard_artist import STORYBOARD_SYSTEM, StoryboardArtistLlm
+    from little_crew.agent.shot_direction import video_prompt
+    from little_crew.runtime.engine_node_cache import _restore, shot_signature
+    from little_crew.runtime.node_workflow_roles import RoleRun, _render_first_frame
+
+    draft = SimpleNamespace(episode_id="E01", scenes=({"id": "S01", "dialogue": [
+        {"character": "林夏", "line": "你还在等他吗？"},
+    ]},))
+    original = {"sceneId": "S01", "durationSec": 4, "characters": ["林夏"], "description": "林夏站在门外。"}
+    direction = {"startState": "右手握住门把手", "endState": "门保持打开", "beats": [
+        {"startSec": 0, "endSec": 2, "action": "用右手推门", "sound": "门锁轻响"},
+        {"startSec": 1, "endSec": 3, "action": "重叠的不合法动作"},
+        {"startSec": 2, "endSec": 4, "speaker": "林夏", "line": "你还在等他吗？"},
+    ]}
+    storyboard = StoryboardArtistLlm(client=object())
+    assert "严格 JSON" in STORYBOARD_SYSTEM and "endState" in STORYBOARD_SYSTEM
+    assert "林夏：「你还在等他吗？」" in storyboard._build_prompt(draft)
+    shots, problems = storyboard._to_shots({"shots": [{**original, "direction": direction}, original]}, draft)
+    assert not problems
+    assert "direction" not in shots[1].as_dict()
+    listing = ShotList(frm="storyboard_artist", to="*", shots=tuple(shots), total_seconds=8)
+    restored = _restore("shot.list", listing.as_dict())
+    first = restored.shots[0].as_dict()
+    assert len(first["direction"]["beats"]) == 2
+    assert shot_signature(shots[0]) == shot_signature(restored.shots[0])
+    assert shot_signature(first) != shot_signature({**first, "direction": {}})
+
+    previs_prompt, previs_system = PrevisAgentLlm(client=object())._render(first)
+    assert "右手握住门把手" in previs_prompt and "关节人偶" in previs_system
+    sample = Path(__file__).resolve().parents[1] / "assets" / "demo" / "shot-01.jpg"
+    requests = []
+    run = RoleRun(engine=None, node={"params": {"prompt": "保留原自定义指令"}}, payload={}, media_root=tmp_path,
+                  ffmpeg=None, render_image=lambda request: requests.append(request) or sample)
+    _render_first_frame(run, restored, [])
+    prompt = requests[0]["prompt"]
+    assert "林夏站在门外" in prompt and "右手握住门把手" in prompt and "保留原自定义指令" in prompt
+    assert "门保持打开" not in prompt and "门锁轻响" not in prompt
+    prompt = video_prompt(original["description"], first, seconds=2, native_audio=True)
+    assert "0–1 秒" in prompt and "门锁轻响" in prompt and "林夏：「你还在等他吗？」" in prompt
+    assert "门保持打开" in prompt and "重叠的" not in prompt
+    assert "门锁轻响" not in video_prompt(original["description"], first, seconds=2)
+    post = build_plan({"shot.list": restored.shots})
+    assert post["audioStrategy"] == "tts" and post["soundCues"][0]["sound"] == "门锁轻响"
+    assert build_plan({"shot.list": restored.shots, "shot.music": {"audio": "explicit"}})["audioStrategy"] == "tts+bgm"
+    second = shots[1].as_dict()
+
+    def review(prompt, image, **options):
+        assert "上镜结束：门保持打开" in prompt and image
+        return '{"consistent":true,"issues":[]}'
+
+    images = {row["shotId"]: str(sample) for row in (first, second)}
+    audit = cross_shot_audit([first, second], images, client=SimpleNamespace(chat_image=review))
+    assert audit["reviewedPairs"] == 1 and audit["performed"]
 
 
 def test_uploaded_frame_renders_through_camera_node(tmp_path, monkeypatch):
@@ -139,11 +305,12 @@ def test_all_episode_professions_execute_on_one_graph(tmp_path, monkeypatch):
     job("light", "gaffer", "lighting.plan", "space")
     job("shot", "storyboard_artist", "shot.list", "final", "character", "space", "light", "plan", "art")
     job("frame", "first_frame_designer", "shot.image", "shot", frame="demo:a")
-    job("previs", "previs", "previs.layouts", "shot")
+    # 2026-11-24 第一批合并：白模预演师→分镜师、封面设计师→后期统筹、场记→审片。
+    job("previs", "storyboard_artist", "previs.layouts", "shot")
     job("schedule", "producer", "production.schedule", "shot")
     job("music", "audio_engineer", "shot.music", "shot")
-    job("cover", "cover_designer", "cover.image", "frame")
-    job("continuity", "continuity_supervisor", "continuity.report", "frame", "character", "shot")
+    job("cover", "post_production", "cover.image", "frame")
+    job("continuity", "review_board", "continuity.report", "frame", "character", "shot")
     job("camera1", "camera_operator", "shot.video", "frame", seconds=1, fps=12)
     job("camera2", "camera_operator", "shot.video", "frame", seconds=1.5, fps=30)
     job("pre-review", "review_board", "review.verdict", "shot")
@@ -156,10 +323,9 @@ def test_all_episode_professions_execute_on_one_graph(tmp_path, monkeypatch):
     api = ApiServer()
     status, catalog = api.route("GET", "/v1/crew", {})
     assert status == 200
-    assert len(catalog["roles"]) == 17
-    assert {role["id"] for role in catalog["roles"]} == {
-        role_id for role_id in ROLE_CONTRACTS
-    } == {role.agent_id for role in DEFAULT_ROSTER}
+    assert {role["id"] for role in catalog["roles"]} == set(ROLE_CONTRACTS) == (
+        {role.agent_id for role in DEFAULT_ROSTER} | {"prop_designer"}
+    )
     status, result = api.route("POST", "/v1/workflow", graph)
     assert status == 200, result
     nodes = result["nodes"]
@@ -167,6 +333,8 @@ def test_all_episode_professions_execute_on_one_graph(tmp_path, monkeypatch):
     assert [section["title"] for section in nodes["planning"]["value"]["sections"]] == ["剧情结构", "文风"]
     assert nodes["frame"]["value"]["shotNumber"] == 1
     assert nodes["review"]["value"]["mediaJudgment"] == "unverified"
+    assert len(nodes["review"]["value"]["mediaChecks"]) == 3
+    assert len(nodes["audit"]["value"]["mediaChecks"]) == 3
     assert nodes["master"]["value"]["seconds"] == 2.5
     assert nodes["master"]["value"]["audioTracks"] == ["music"]
     assert "reviewIssues" in nodes["post-plan"]["value"]

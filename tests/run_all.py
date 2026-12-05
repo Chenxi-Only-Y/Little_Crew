@@ -49,6 +49,8 @@ SUITES: list[tuple[str, list[str], int | None]] = [
     ("真实 LLM 剧组", [sys.executable, "-m", "little_crew.runtime.llm_crew_check"], 15),
     ("生图去重/缓存", [sys.executable, "-m", "little_crew.runtime.cloud_cache_check"], 14),
     ("自定义供应商", [sys.executable, "-m", "little_crew.runtime.custom_providers_check"], 30),
+    # 模型供应商设置（2026-11-25）：内置目录 + 自定义模型 API（设置页）
+    ("模型供应商设置", [sys.executable, "-m", "little_crew.api.provider_settings_check"], 34),
     ("角色设定图", [sys.executable, "-m", "little_crew.runtime.character_sheets_check"], 47),
     ("三级内容缓存", [sys.executable, "-m", "little_crew.runtime.selfcheck"], 42),
     ("模型路由与双通道", [sys.executable, str(PLATFORM / "tests" / "test_model_routing.py")], 60),
@@ -151,7 +153,7 @@ SUITES: list[tuple[str, list[str], int | None]] = [
     ("边界重拍自动循环", [sys.executable, "-m", "little_crew.runtime.boundary_retake_check"], 70),
     ("插件化注册", [sys.executable, "-m", "little_crew.runtime.plugin_check"], 36),
     # 职位声明和执行入口集中在 agent/roles；两个内置插件合计 20 个职位。
-    ("全职业插件化 20/20", [sys.executable, "-m", "little_crew.runtime.core_crew_check"], 51),
+    ("全职业插件化 15/15", [sys.executable, "-m", "little_crew.runtime.core_crew_check"], 51),
     ("职业依赖/顺序", [sys.executable, "-m", "little_crew.runtime.position_order_check"], 22),
     ("场景档位 LLM 决策", [sys.executable, "-m", "little_crew.runtime.scene_tier_planner_check"], 20),
     # 系列资产台账（2026-11-18 #8）：多进程并发写 + 合并锁（按集增量、原子写、
@@ -201,7 +203,7 @@ SUITES: list[tuple[str, list[str], int | None]] = [
     ("配置记录一致性", [sys.executable, "-m", "little_crew.cli.project_toml_check"], 8),
     ("LLM 温度配置", [sys.executable, "-m", "little_crew.agent.temperature_check"], 18),
     # 27 = 19 + H1–H8（2026-11-23：静态前端托管 `--web` 的边界）
-    ("对外接口面", [sys.executable, "-m", "little_crew.api.surface_check"], 54),
+    ("对外接口面", [sys.executable, "-m", "little_crew.api.surface_check"], 55),
     # 计划画布（2026-11-24）：先建画布再跑 —— 预览/开关/跑前打回/序列化
     ("计划画布", [sys.executable, "-m", "little_crew.runtime.plan_check"], 25),
     # 暂停 / 打回（2026-11-24）：跑中的两个人工时点 —— 等待、继续、打回、取消

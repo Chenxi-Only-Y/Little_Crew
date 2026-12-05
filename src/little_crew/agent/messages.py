@@ -927,6 +927,7 @@ class Shot(Message):
     characters: tuple[str, ...] = ()
     #: 画面描述（驱动文生图）
     description: str = ""
+    direction: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         d = super().as_dict()
@@ -940,6 +941,8 @@ class Shot(Message):
             "characters": list(self.characters),
             "description": self.description,
         })
+        if self.direction:
+            d["direction"] = self.direction
         return d
 
 

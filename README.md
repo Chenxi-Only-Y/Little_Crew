@@ -2,7 +2,19 @@
 
 **0.9.0 · Beta**　｜　基于多智能体协作的 AIGC 漫剧生成平台
 
-在一张画布上连接剧本、场景与角色资产、镜头表、首帧、视频和成片。职业节点接收实际产物，以各自的参数执行，结果可以留在原卡片预览。也可以通过 CLI 或 HTTP API 运行既有整集流水线，生成报告和交付文件。
+在一张画布上连接剧本、角色、场景、道具、镜头表、白模、首帧、视频与成片。工作台提供 8 类引擎和 25 种产物，职业在后台承担制作和审核。可以手动搭建画布、让总导演从剧本编排，或使用 CLI 和 HTTP API 执行既有整集流水线。
+
+## Windows 桌面端
+
+解压 `LittleCrew-Windows-x64.zip`，打开其中的 `LittleCrew.exe`。工作台、预演台、剪辑台与小导在同一个桌面窗口运行。发行包自带 Python 后端和前端构建产物，Windows 需要 Microsoft Edge WebView2 运行时。
+
+从源码构建便携包：
+
+```powershell
+.\tools\desktop\build.ps1
+```
+
+在仓库的 `outputs/desktop/` 下打开构建结果时，桌面端沿用仓库的模型设置、任务数据库和媒体目录。浏览器里的项目、分集和画布可通过「设置 → 工作台备份」导出，再在桌面端导入。换机器或移动便携包时，可用 `--workspace-root` 明确指定原工作目录。 [部署与外部服务](docs/21-部署与外部服务.md)
 
 ## 本地启动
 
@@ -22,7 +34,7 @@ npm ci
 npm run dev
 ```
 
-打开 [Little Crew](http://127.0.0.1:5173/)。进入「设置 → 外置服务」，填程序路径后保存。ComfyUI、出图和配音服务点击「启动连接」，由后端识别实际端口。Blender 在白模预演时按需启动。云服务凭据在「API 服务」配置，存放于仓库外。
+打开 [Little Crew](http://127.0.0.1:5173/)。在「设置 → 外置服务」登记本机程序。ComfyUI、出图和配音可由后端启动并探测端口，Blender 在预演时按需启动。供应商和模型在「设置 → 模型 API」登记，密钥写入仓库外。
 
 单进程部署（后端同时托管前端构建产物）：
 
@@ -33,11 +45,13 @@ npm --prefix frontend run build
 
 然后打开 [http://127.0.0.1:8787/](http://127.0.0.1:8787/)。细节与纯静态反代见 [部署与外部服务](docs/21-部署与外部服务.md)。
 
-## 两种制作入口
+## 选择制作入口
 
 | 入口 | 操作与结果 |
 | --- | --- |
-| 工作台 | 从项目菜单新建单集并选模板，或从空白画布双击添加职业。按类型连线，运行选中节点、节点和下游，或全画布。产物回到节点卡片，编辑器在画布底部。 |
+| 手动搭画布 | 从项目菜单新建单集并选模板，或双击空白添加引擎。选中节点后指定产物、添加素材和选择模型。匹配的产物可自动连线，也可手动连接。 |
+| 总导演 | 从导航打开总导演，粘贴或上传剧本，选择画风、节奏和产物，生成并确认计划后再运行。 |
+| 预演台与剪辑台 | 从导航或对应节点进入独立页面。预演台编辑三维白模并渲染单镜，也可以生成可编辑 Blender 工程。剪辑台汇集视频和音轨，剪辑并导出 MP4。 |
 | 整集流水线 | 将剧本交给 CLI 或 `POST /v1/episode`，由后端按既有阶段编排。运行任务、报告和交付物可回到工作台查看。 |
 
 ```powershell
@@ -53,13 +67,15 @@ npm --prefix frontend run build
 - [文档索引](docs/README.md)用于查找运行、开发和研究资料。
 - [部署与外部服务](docs/21-部署与外部服务.md)说明路径启动、已有服务连接、密钥和容器部署。
 - [架构总纲](ARCHITECTURE.md)和[前端规范](docs/22-前端架构与交互规范.md)说明模块边界。
+- [模型、参考素材与资产库](docs/25-模型-参考素材与资产库.md)说明模型扫描、视觉解读、创意提示词、网页搜图和跨集复用。
+- [预演、视频与剪辑](docs/26-预演-视频与剪辑.md)说明三维操作、Blender 工程、镜头视频四档分辨率和时间线导出。
 - [当前状态、验证与待办](docs/20-待办清单.md)统一记录功能状态、证据和验证缺口。
 - [变更记录](CHANGELOG.md)保留版本历史。
 
 ## 验证
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests/test_node_workflow.py tests/test_architecture.py tests/test_model_routing.py
+.\.venv\Scripts\python.exe -m pytest tests/test_engine_canvas.py tests/test_node_workflow.py tests/test_architecture.py tests/test_reference_search.py tests/test_edit_timeline.py
 .\.venv\Scripts\python.exe tests/run_all.py
 npm --prefix frontend run build
 ```

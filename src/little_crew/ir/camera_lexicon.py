@@ -32,6 +32,7 @@ camera_prompt({"focal": "85mm", "aperture": "f1.4", "body": "70mm"}, "en")
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Mapping
 
 #: 每个字段允许的取值 → (英文片段, 中文片段)
@@ -142,6 +143,11 @@ def canonical_camera(camera: Mapping[str, Any] | None) -> dict[str, str]:
         if not val:
             continue
         canon = _ALIASES[key].get(val.lower())
+        if canon is None and key == "aperture":
+            if match := re.fullmatch(r"f\s*/?\s*([0-9]+)(?:\.([0-9]+))?", val.lower()):
+                integer, fraction = match.groups()
+                digits = (fraction or "").rstrip("0")
+                canon = _ALIASES[key].get(f"f{integer}" + (f".{digits}" if digits else ""))
         if canon is None:
             raise ValueError(
                 f"相机字段 {key!r} 的取值 {val!r} 不认识；可用："

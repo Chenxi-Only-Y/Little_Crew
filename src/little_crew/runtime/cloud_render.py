@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from little_crew import net
+from little_crew.agent.shot_direction import first_frame_prompt
 from little_crew.config import env_value
 
 #: 默认云端模型（Sudorelay；2.6 的 edits 可用）
@@ -73,8 +74,10 @@ def _prompt_of(shot: Any, extra: str = "") -> str:
         if v:
             desc = str(v)
             break
-    return _PROMPT.replace("{desc}", desc[:600]).replace(
+    original = _PROMPT.replace("{desc}", desc[:600]).replace(
         "{extra}", (f"补充：{extra}。" if extra else ""))
+    direction = shot.get("direction") if isinstance(shot, Mapping) else getattr(shot, "direction", None)
+    return first_frame_prompt(original, direction)
 
 
 def content_key(*, prompt: str, anchor: str, model: str, size: str,

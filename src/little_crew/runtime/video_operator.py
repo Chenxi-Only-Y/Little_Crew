@@ -27,6 +27,9 @@ from __future__ import annotations
 import hashlib
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from little_crew.models.concurrency import local_model_slot
 
 #: 目前可用的后端（顺序即优先）
 BACKENDS = ("kenburns", "h3", "cloud")
@@ -77,7 +80,7 @@ def _h3_ready(timeout: float = 1.5) -> bool:
 
 def frame_filter(duration: float, *, size=(768, 1024), fps: int = 24,
                  zoom_max: float = 1.12, fade: float = 0.12,
-                 blur: int = 18) -> str:
+                 blur: int = 18, camera_motion: str = "", focus_x: float = 0.5) -> str:
     """**模糊填充**：背景是放大模糊的同图，前景保持原比例居中。
 
     为什么不直接 crop：源素材 1216×832（宽幅）对 768×1024（竖幅），
@@ -88,13 +91,27 @@ def frame_filter(duration: float, *, size=(768, 1024), fps: int = 24,
     """
     W, H = int(size[0]), int(size[1])
     frames = max(1, int(round(float(duration) * fps)))
+    zoom = f"min(zoom+0.0009,{zoom_max})"
+    crop = ""
+    if camera_motion:
+        progress = f"on/{max(1, frames - 1)}"
+        zoom = "1"
+        focus = f"{focus_x:.4f}"
+        if camera_motion in {"dolly_out", "pull_out", "zoom_out"}:
+            zoom = f"1+{zoom_max - 1:.6f}*(1-{progress})"
+        elif camera_motion in {"dolly_in", "push_in", "zoom_in", "truck_left", "truck_right", "pan_left", "pan_right"}:
+            zoom = f"1+{zoom_max - 1:.6f}*{progress}"
+            if camera_motion in {"truck_left", "truck_right", "pan_left", "pan_right"}:
+                direction = "-" if camera_motion.endswith("left") else "+"
+                focus = f"clip({focus}{direction}0.4*{progress},0,1)"
+        crop = f"x='(iw-iw/zoom)*({focus})':y='(ih-ih/zoom)/2':"
     return (
         f"[0:v]split=2[bga][fga];"
         f"[bga]scale={W}:{H}:force_original_aspect_ratio=increase,"
         f"crop={W}:{H},gblur=sigma={int(blur)}[bg];"
         f"[fga]scale={W}:{H}:force_original_aspect_ratio=decrease[fg];"
         f"[bg][fg]overlay=(W-w)/2:(H-h)/2,"
-        f"zoompan=z='min(zoom+0.0009,{zoom_max})':d={frames}:"
+        f"zoompan=z='{zoom}':{crop}d={frames}:"
         f"s={W}x{H}:fps={fps},"
         f"fade=t=in:st=0:d={fade},"
         f"fade=t=out:st={max(0.0, float(duration) - fade):.2f}:d={fade},"
@@ -103,12 +120,22 @@ def frame_filter(duration: float, *, size=(768, 1024), fps: int = 24,
 
 
 
+def fit_video_frame(size: tuple[int, int]) -> str:
+    width, height = size
+    return (f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1")
+
+
 def render(image, out_path, *, duration: float, size=(768, 1024), fps: int = 24,
            backend: str = "kenburns", ffmpeg: str = "ffmpeg", prompt: str = "",
-           h3_steps: int = 8,
-           zoom_max: float = 1.12, timeout: float = 300.0) -> dict:
+           h3_steps: int = 8, export_h3: bool = False,
+           zoom_max: float = 1.12, timeout: float = 300.0,
+           camera_motion: str = "", focus_x: float = 0.5) -> dict:
     """把一张静帧渲成一段 mp4。返回 `{ok, seconds, bytes, sha256, backend, error}`。"""
     if backend == "h3":
+        if export_h3:
+            return _export_h3_clip(image, Path(str(out_path)), duration=duration, fps=fps,
+                                   size=size, prompt=prompt, ffmpeg=ffmpeg, timeout=timeout)
         return _render_h3(image, out_path, duration=duration, fps=fps,
                           prompt=prompt)
     if backend == "cloud":
@@ -133,7 +160,7 @@ def render(image, out_path, *, duration: float, size=(768, 1024), fps: int = 24,
     frames = max(1, int(round(dur * fps)))
     # 模糊填充 + 淡入淡出（2026-11-08）：既填满画幅又不裁掉构图。
     # 详见 `frame_filter()` 的注释（crop 会把构图切没、pad 会留黑边）。
-    vf = frame_filter(dur, size=(W, H), fps=fps, zoom_max=zoom_max)
+    vf = frame_filter(dur, size=(W, H), fps=fps, zoom_max=zoom_max, camera_motion=camera_motion, focus_x=focus_x)
     cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
            "-loop", "1", "-i", str(img), "-t", f"{dur:.3f}",
            "-filter_complex", vf, "-map", "[v]",
@@ -201,7 +228,42 @@ def _seconds(path: Path, ffmpeg: str) -> float:
     return 0.0
 
 
+def _export_h3_clip(image, out: Path, *, duration: float, fps: int, size: tuple[int, int],
+                    prompt: str, ffmpeg: str, timeout: float) -> dict:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out.parent) as directory:
+        source = Path(directory) / "native.mp4"
+        result = _render_h3(image, source, duration=duration, fps=fps, prompt=prompt)
+        if not result["ok"]:
+            return result
+        exported = Path(directory) / "export.mp4"
+        filters = f"{fit_video_frame(size)},fps={fps},tpad=stop_mode=clone:stop_duration={duration}"
+        try:
+            process = subprocess.run(
+                [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                 "-protocol_whitelist", "file", "-f", "mov", "-i", str(source),
+                 "-map", "0:V:0", "-map", "0:a:0?", "-vf", filters, "-af", "apad",
+                 "-t", str(duration), "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                 "-c:a", "aac", "-movflags", "+faststart", str(exported)],
+                capture_output=True, timeout=timeout, check=False,
+            )
+            if process.returncode or not exported.is_file() or not exported.stat().st_size:
+                return _err("H3 产物转为所选分辨率失败")
+            exported.replace(out)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return _err(f"H3 产物导出失败：{type(exc).__name__}")
+    data = out.read_bytes()
+    return {**result, "seconds": _seconds(out, ffmpeg), "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest()[:16]}
+
+
 def _render_h3(image, out_path, *, duration: float, fps: int = 24,
+               prompt: str = "", steps: int = 8, timeout: float = 1800.0) -> dict:
+    with local_model_slot():
+        return _render_h3_job(image, out_path, duration=duration, fps=fps, prompt=prompt, steps=steps, timeout=timeout)
+
+
+def _render_h3_job(image, out_path, *, duration: float, fps: int = 24,
                prompt: str = "", steps: int = 8, timeout: float = 1800.0) -> dict:
     """本机 H3 图生视频（**真运动**，不是缓推）。
 
@@ -209,7 +271,7 @@ def _render_h3(image, out_path, *, duration: float, fps: int = 24,
 
     三条实测约束（来自 local-gen 技能文档，别再试）：
       1 单镜 **≤10 秒**，12s/15s 在任何分辨率都 OOM
-      2 尺寸必须是 **32 的倍数**（这里固定 480×640 = 3:4，与我们静帧同比例）
+      2 尺寸必须是 **32 的倍数**（原生生成固定 480×640）
       3 每步约 54 秒 —— 8 步 ≈ 7 分钟/镜，**不要用在整集**
     """
     import base64

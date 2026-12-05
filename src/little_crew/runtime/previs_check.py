@@ -80,8 +80,9 @@ def _warn() -> None:
     print()
     print("B. 丢掉的信息必须报出来")
     spec, warns = layout_to_spec(_layout(subjects=[]), out_dir="/tmp/x")
-    check("B1 ★ 没有 subjects → 有警告", bool(warns), str(warns))
-    check("B2 spec 里 subjects 为空数组（下游会拒绝，不静默）",
+    _, empty_warnings = layout_to_spec(_layout(subjects=[], set=[]), out_dir="/tmp/x")
+    check("B1 ★ 有布景的空镜可渲染，人物和布景均为空时提示", not warns and bool(empty_warnings), str(warns))
+    check("B2 空镜的 spec 保留空人物列表",
           spec["subjects"] == [], str(spec["subjects"]))
 
 

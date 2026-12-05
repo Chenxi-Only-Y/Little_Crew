@@ -11,11 +11,14 @@ from little_crew.agent.roles.script_planner import REVIEW_CAPABILITIES
 from little_crew.agent.roster import DEFAULT_ROSTER
 from little_crew.models.registry import build_default_registry
 from little_crew.plugin import PluginError
+from little_crew.runtime.backend_guard import assert_allowed
+from little_crew.runtime.canvas_models import canvas_model_names
 from little_crew.runtime.model_family import cross_family, family_of
 from little_crew.runtime.llm_crew import DEFAULT_CRITIC, DEFAULT_REVIEWER
 
 _CORE = ("screenwriter", "storyboard_artist", "dramaturge")
 _REVIEW = ("dramaturge", "story_editor", "review_board")
+_CANVAS_TEXT_ROLES = {"character_designer", "post_production"}
 
 
 def _factory(role_id: str):
@@ -36,6 +39,7 @@ def text_models() -> list[Any]:
 
 def model_choices() -> list[dict[str, Any]]:
     return [{"id": model.model_id, "title": model.display_name,
+             **canvas_model_names(model, model.backends[0]),
              "configured": bool(resolve_api_key(model))}
             for model in text_models()]
 
@@ -46,25 +50,29 @@ def _number(value: Any, key: str, low: float, high: float, *, integer: bool = Fa
         raise ValueError(f"{key} 必须为 {low}–{high} 范围内的{'整数' if integer else '数字'}")
 
 
-def parse_role_settings(value: Any) -> dict[str, dict[str, Any]]:
+def parse_role_settings(value: Any, *, canvas: bool = False) -> dict[str, dict[str, Any]]:
     if value is None or value == {}:
         return {}
     if not isinstance(value, Mapping):
         raise ValueError("crewLlm 必须是按职业 ID 索引的对象")
     supported = configurable_roles() | REVIEW_CAPABILITIES.keys()
+    if canvas:
+        supported |= _CANVAS_TEXT_ROLES
     models = {model.model_id for model in text_models()}
     parsed: dict[str, dict[str, Any]] = {}
     for role_id, settings in value.items():
         if role_id not in supported or not isinstance(settings, Mapping):
             raise ValueError(f"职业 {role_id} 没有可配置的单集 LLM 实现")
-        unknown = set(settings) - {"model", "prompt", "temperature", "timeout", "retries"}
+        unknown = set(settings) - {"model", "prompt", "temperature", "timeout", "retries", "reasoningEffort", "maxTokens"}
         if unknown:
             raise ValueError(f"{role_id} 不支持这些参数：{', '.join(sorted(unknown))}")
         if "model" in settings and (not isinstance(settings["model"], str) or settings["model"] not in models):
             raise ValueError(f"{role_id} 请选择已注册的文本模型")
         if "prompt" in settings and (not isinstance(settings["prompt"], str) or len(settings["prompt"]) > 5000):
             raise ValueError(f"{role_id} 附加提示词最多 5000 字")
-        for key, lower, upper in (("temperature", 0, 2), ("timeout", 10, 600), ("retries", 0, 5)):
+        if "reasoningEffort" in settings and settings["reasoningEffort"] not in ("none", "low", "medium", "high", "max"):
+            raise ValueError(f"{role_id} 的推理等级无效")
+        for key, lower, upper in (("temperature", 0, 2), ("timeout", 10, 600), ("retries", 0, 5), ("maxTokens", 512, 65536)):
             if key in settings:
                 _number(settings[key], f"{role_id}.{key}", lower, upper, integer=(key != "temperature"))
         parsed[role_id] = dict(settings)
@@ -79,6 +87,7 @@ class _RoleClient(LlmClient):
                          max_retries=settings.get("retries", 2))
         self.role_prompt = str(settings.get("prompt", "")).strip()
         self.role_temperature = settings.get("temperature")
+        self.model_parameters = {key: settings[key] for key in ("maxTokens", "reasoningEffort") if key in settings}
 
     def chat(self, prompt: str, **options: Any):
         if self.role_prompt:
@@ -89,8 +98,9 @@ class _RoleClient(LlmClient):
 
 
 def workflow_role_client(role: str, settings: Mapping[str, Any]) -> LlmClient:
-    params = parse_role_settings({role: settings})[role]
+    params = parse_role_settings({role: settings}, canvas=True)[role]
     client = _RoleClient(params["model"], params)
+    assert_allowed(client.spec.backends[0], role)
     if not client.configured:
         raise ValueError(f"{client.model_id} 尚未配置密钥")
     return client
@@ -128,6 +138,7 @@ def bind_role_settings(stubs: dict[str, Any], settings: Mapping[str, dict[str, A
 
     clients = {role: _RoleClient(model, requested[role]) for role, model in resolved.items()}
     for role, client in clients.items():
+        assert_allowed(client.spec.backends[0], role)
         if not client.configured:
             raise ValueError(f"{role} 的 {client.model_id} 尚未配置密钥")
     stubs.update({role: _factory(role)(client=client) for role, client in clients.items()})

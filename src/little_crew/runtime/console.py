@@ -113,7 +113,8 @@ def _graph() -> tuple[list[dict[str, Any]], list[tuple[str, str, str]]]:
     """从**插件注册表**的职位生成节点与边。**不手写任何一条依赖。**
 
     2026-11-18（B1 全职业插件化）：改用 `agent.roster.positions()`
-    —— 默认 19 个职位；加载 showrunner 插件后自动变 20 个（多一个节点）。
+    —— 默认 14 个职位（2026-11-24 第一批合并后）；
+    加载 showrunner 插件后自动变 15 个（多一个节点）。
     节点带 `plugin`（声明它的插件名），画布能区分默认职位与插件专属职位。
     """
     from little_crew.agent.roster import positions
@@ -210,9 +211,6 @@ def _badge(agent: str, st: dict[str, Any]) -> tuple[str, str]:
         return ("ok", "已定场景") if st.get("art") else ("idle", "未参与")
     if agent == "gaffer":
         return ("ok", "已定光影") if st.get("gaffer") else ("idle", "未参与")
-    if agent == "previs":
-        n = st.get("previsShots") or 0
-        return ("ok" if n else "idle", f"{n}/{sc}") if n else ("idle", "未参与")
     if agent == "first_frame_designer":
         n = st.get("artifacts") or 0
         return ("ok", f"{n}/{sc}") if n else ("idle", "未参与")
@@ -220,8 +218,8 @@ def _badge(agent: str, st: dict[str, Any]) -> tuple[str, str]:
         return ("ok", "已排期") if st.get("schedule") else ("idle", "未参与")
     if agent in ("compliance_officer", "review_board"):
         return ("ok", "已核") if st.get("ok") else ("idle", "未参与")
-    if agent == "continuity_supervisor":
-        return ("ok", "在岗") if sc else ("idle", "未参与")
+    # 2026-11-24 职业合并：白模预演（previs）归分镜师、质检（场记）归审片，
+    # 它们不再是有独立节点的职位 —— 状态并进 storyboard_artist / review_board。
     return ("idle", "未参与")
 
 
@@ -233,7 +231,8 @@ def _artifacts_for(agent: str, workdir: Path,
     因为一行缩略图里放一段文字没有信息量。
     """
     out: list[tuple[str, Path]] = []
-    if agent == "previs":
+    if agent == "storyboard_artist":
+        # 2026-11-24 职业合并：白模预演归分镜师 —— 它的可见产物是白模控制图。
         for d in sorted((workdir / "previs").glob("*")):
             if not d.is_dir():
                 continue
@@ -256,6 +255,12 @@ def _artifacts_for(agent: str, workdir: Path,
         m = workdir / "delivery" / "episode.master.mp4"
         if m.is_file():
             out.append(("成片", m))
+        # 2026-11-24 职业合并：封面归后期统筹（隐藏 provider cover_designer 产出）。
+        for name in ("cover.png", "cover_v1.png"):
+            f = workdir / "delivery" / name
+            if f.is_file():
+                out.append(("封面", f))
+                break
     return out
 
 
@@ -350,7 +355,7 @@ def build_console(workdir: Path, *, editable: bool = False) -> Path:
         impl |= set(build_critic_crew())
     except Exception:                                        # noqa: BLE001
         pass
-    impl |= {"producer", "gaffer", "previs", "production_designer",
+    impl |= {"producer", "gaffer", "production_designer",
              "producer"}
 
     # 每个职位这一集的可见产物（缩略图用）
@@ -459,8 +464,9 @@ def build_console(workdir: Path, *, editable: bool = False) -> Path:
             "produces": n["produces"], "requires": n["requires"],
             "arts": [{"label": lbl, "src": src}
                      for lbl, src in arts_by_agent.get(n["id"], [])],
-            # 只有"一镜一图"的职位能在图上改（改的是那一镜的布局）
-            "canEdit": n["id"] in ("previs", "cinematographer"),
+            # 只有"一镜一图"的职位能在图上改（改的是那一镜的布局）。
+            # 2026-11-24 职业合并：白模预演归分镜师，可编辑的仍是分镜节点。
+            "canEdit": n["id"] in ("storyboard_artist", "cinematographer"),
         }
 
     ok = st.get("ok")

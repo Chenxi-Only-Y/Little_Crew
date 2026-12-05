@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Mapping
 
 from little_crew import net
+from little_crew.agent.shot_direction import SCENE_IMAGE_RULES
 from little_crew.runtime import scene_views
 from little_crew.runtime.series_budget import BudgetExceeded
 
@@ -72,6 +73,7 @@ def _prompt(scene: Mapping, card: Mapping, style: str, *, has_reference: bool) -
         "环境主导，保持视觉一致性，禁止文字、标志、水印、分格、图纸或测量标注。"
         + ("保留参考图的空间布局、主要陈设和材质，以最终构图、灯光和氛围重新完成画面。"
            if has_reference else "")
+        + "\n" + SCENE_IMAGE_RULES
     )
 
 

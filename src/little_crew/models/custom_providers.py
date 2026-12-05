@@ -49,6 +49,7 @@ ENV_ALLOW_UNVERIFIED = "LITTLE_CREW_ALLOW_UNVERIFIED"
 TASK_ALIASES: dict[str, str] = {
     "text": "LLM_TEXT", "text.complete": "LLM_TEXT",
     "text.structured": "LLM_STRUCTURED", "text.long_context": "LLM_LONG",
+    "text.reasoning": "TEXT_REASONING",
     "vlm.judge": "VLM_JUDGE",
     "image.t2i": "IMAGE_T2I", "image.edit": "IMAGE_EDIT",
     "image.upscale": "IMAGE_UPSCALE",
@@ -93,6 +94,11 @@ def _task_kind(task: str) -> Any:
     if name is None:
         # 也接受正枚举名（如 "IMAGE_T2I"）
         name = raw.upper().replace(".", "_")
+    # 兼容旧别名值：TASK_ALIASES 早期映射到 LLM_* 能力族名，而 TaskKind 枚举
+    # 的真名是 TEXT_*（2026-11-25 修：text 别名之前解析失败会拖垮整条供应商）。
+    _legacy = {"LLM_TEXT": "TEXT_COMPLETE", "LLM_STRUCTURED": "TEXT_STRUCTURED",
+               "LLM_LONG": "TEXT_LONG_CONTEXT"}
+    name = _legacy.get(name, name)
     try:
         return TaskKind[name]
     except KeyError as exc:
@@ -127,6 +133,7 @@ def _backend_from(item: Mapping[str, Any]) -> Any:
         status_path=str(item.get("statusPath") or ""),
         artifact_kind=str(item.get("artifactKind") or ""),
         is_local_by_default=bool(item.get("isLocal", False)),
+        serial_only=item.get("serialOnly") is True,
         notes=str(item.get("notes") or ""),
         allowed_agents=tuple(str(a) for a in allowed),
     )
@@ -188,11 +195,12 @@ def _provider_base(item: Mapping[str, Any]) -> dict[str, Any]:
 
 def _model_spec(provider: Mapping[str, Any], model: Mapping[str, Any]) -> Any:
     """把 (供应商, 模型) 组合成一个 `ModelSpec`。"""
-    from little_crew.models.providers_builtin import protocol as _proto
+    from little_crew.models.providers_builtin import api_88_origin, protocol as _proto, provider_base_url
     from little_crew.models.spec import Backend, BackendKind, Capability, CostProfile, Maturity, ModelSpec
 
     ov = dict(model.get("overrides") or {})
-    proto = _proto(str(provider["protocol"]))
+    protocol = str(provider["protocol"])
+    proto = _proto(protocol)
     is_local = bool(ov.get("isLocal", "127.0.0.1" in provider["baseUrl"]
                           or "localhost" in provider["baseUrl"]))
     kind_raw = str(ov.get("kind") or "http").lower()
@@ -218,10 +226,13 @@ def _model_spec(provider: Mapping[str, Any], model: Mapping[str, Any]) -> Any:
     for pat in ('"{model}"', "{model}"):
         body = body.replace(pat, json.dumps(mid) if pat == '"{model}"' else mid)
     task = _task_kind(task_raw)
+    endpoint = provider_base_url(provider["baseUrl"], protocol)
+    if path.startswith("/v1/") and (origin := api_88_origin(endpoint)):
+        endpoint = origin
 
     be = Backend(
         kind=kind,
-        endpoint=provider["baseUrl"],
+        endpoint=endpoint,
         api_key_env=str(provider["keyEnv"]),
         path=path,
         method=str(ov.get("method") or "POST"),
@@ -233,6 +244,7 @@ def _model_spec(provider: Mapping[str, Any], model: Mapping[str, Any]) -> Any:
         status_path=str(ov.get("statusPath") or ""),
         artifact_kind=artifact,
         is_local_by_default=is_local,
+        serial_only=ov.get("serialOnly") is True,
         notes=str(provider["notes"]),
         allowed_agents=tuple(provider["allowedAgents"]),
         insecure_tls=bool(ov.get("insecureTls") or provider.get("insecureTls")),
@@ -242,6 +254,7 @@ def _model_spec(provider: Mapping[str, Any], model: Mapping[str, Any]) -> Any:
     return ModelSpec(
         model_id=str(model["id"]),
         display_name=f"{model['id']}（{provider['displayName']}）",
+        provider_name=str(provider["displayName"]),
         task=task,
         backends=(be,),
         capability=Capability(**_capability_kwargs(ov)),
@@ -302,7 +315,12 @@ def _capability_kwargs(item: Mapping[str, Any]) -> dict[str, Any]:
     cap = item.get("capability")
     if not isinstance(cap, Mapping):
         return {}
-    return {k: v for k, v in cap.items() if k in fields}
+    values = {k: v for k, v in cap.items() if k in fields}
+    if "video_modes" in values:
+        modes = values.pop("video_modes")
+        if isinstance(modes, (list, tuple)):
+            values["video_modes"] = tuple(mode for mode in modes if mode in ("video.t2v", "video.i2v", "video.r2v"))
+    return values
 
 
 def describe(path: str | Path | None = None) -> dict[str, Any]:

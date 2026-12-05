@@ -69,13 +69,13 @@ def main() -> int:
     check("D3 ★★★ 密钥是掩码形式（含 …）",
           raw_key[:6] + "…" + raw_key[-4:] in text, "")
 
-    print(); print("E. TLS 只对显式声明的供应商放开（2026-11-14 GLM 小修）")
+    print(); print("E. 内置模型校验 TLS 证书")
     from little_crew.models.registry import build_default_registry as _reg
 
     _glm = _reg().get("GLM-5.3-flash")
     _ds = _reg().get("deepseek-flash")
-    check("E1 ★★★ GLM 后端声明 insecure_tls（证书链缺中间证书）",
-          bool(_glm.backends[0].insecure_tls), "")
+    check("E1 ★★★ GLM 后端使用严格 TLS 校验",
+          _glm.backends[0].insecure_tls is False, "")
     check("E2 ★★★ 其它供应商不放宽（deepseek=False）",
           bool(_ds.backends[0].insecure_tls) is False, "")
 
@@ -106,8 +106,8 @@ def main() -> int:
         pass
     finally:
         _llm_mod._net.urlopen = _orig
-    check("E3 ★★★ GLM 的 HTTP 调用带 insecure=True（只对这一家）",
-          _cap.get("insecure") is True, str(_cap))
+    check("E3 ★★★ GLM 调用保留 TLS 校验",
+          _cap.get("insecure") is False, str(_cap))
     _cap.clear()
     try:
         _llm_mod._net.urlopen = _fake

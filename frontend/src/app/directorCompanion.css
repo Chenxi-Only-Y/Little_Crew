@@ -1,0 +1,67 @@
+:root {
+  --director-compact-width: min(640px, calc(100vw - 220px));
+  --director-compact-bottom: max(18px, env(safe-area-inset-bottom));
+}
+
+.director-companion {
+  position: fixed;
+  z-index: 31;
+  inset: auto auto -38px 50%;
+  translate: -50% 0;
+  inline-size: 96px;
+  block-size: 96px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+  transition: inset-inline-start .28s cubic-bezier(.22, .75, .25, 1), bottom .28s cubic-bezier(.22, .75, .25, 1), translate .28s cubic-bezier(.22, .75, .25, 1);
+}
+.director-companion:not([data-awake]):is(:hover, :focus-visible) { bottom: -30px; }
+.director-companion[data-awake] {
+  inset-inline-start: calc(50% - var(--director-compact-width) / 2 - 10px);
+  bottom: var(--director-compact-bottom);
+  translate: -100% 0;
+}
+.director-companion:focus-visible { outline: 2px solid #f1cf84; outline-offset: -6px; }
+.director-companion-mark {
+  position: absolute;
+  inset: auto auto 0 0;
+  display: block;
+  width: 96px;
+  height: 96px;
+  pointer-events: none;
+  filter: drop-shadow(0 6px 11px #17120c6b);
+}
+.director-companion-paint { position: absolute; inset: 0 auto auto 0; }
+
+.workspace-director-dock {
+  position: fixed;
+  z-index: 30;
+  inset: calc(var(--lc-top-capsule-inset) + var(--lc-nav-height) + 12px) 0 0 auto;
+  width: clamp(350px, 32vw, 530px);
+}
+.workspace-director-dock[data-view="compact"] {
+  inset: auto auto var(--director-compact-bottom) 50%;
+  width: var(--director-compact-width);
+  translate: -50% 0;
+}
+
+@media (max-width: 760px) {
+  :root { --director-dock-height: min(48dvh, 430px); }
+  .workspace-director-dock[data-view="side"] { inset: auto 0 0; width: 100%; height: var(--director-dock-height); }
+  #root:has(.workspace-director-dock[data-view="side"]:not([hidden])) :is(.canvas-controls, .director-companion) {
+    margin-block-end: var(--director-dock-height);
+  }
+}
+@media (max-width: 620px) {
+  :root {
+    --director-compact-width: calc(100% - 65px);
+    --director-compact-bottom: max(10px, env(safe-area-inset-bottom));
+  }
+  .workspace-director-dock[data-view="compact"] { inset-inline: auto 9px; translate: none; }
+  .director-companion[data-awake] { inset-inline-start: 3px; width: 51px; height: 58px; translate: none; }
+  .director-companion[data-awake] .director-companion-mark { scale: .54; transform-origin: bottom left; }
+}
+
+@media (prefers-reduced-motion: reduce) { .director-companion { transition: none; } }

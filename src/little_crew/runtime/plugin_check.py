@@ -3,8 +3,8 @@
 - 清单/注册/卸载/查能力
 - **职位声明（positions）**（2026-11-18，B1 全职业插件化）：清单校验 /
   职位索引 / 跨插件重复拒绝 / 默认插件自动注册
-- 缺插件给出明确错误，不影响默认 17 职位
-- showrunner 插件：load → 提供 `series.plan` + 声明第 18 职位；卸载 → 能力消失
+- 缺插件给出明确错误，不影响默认 14 职位
+- showrunner 插件：load → 提供 `series.plan` + 声明第 15 职位；卸载 → 能力消失
 """
 from __future__ import annotations
 
@@ -64,7 +64,7 @@ def main() -> int:
           _raises(lambda: reg.provider("no.such")), "")
     check("B7 ★★ 卸载不存在的插件 -> False", reg.unload("no.such") is False, "")
 
-    print(); print("B2. 职位声明（positions，2026-11-18 B1 全职业插件化）")
+    print(); print("B2. 职位声明（positions，2026-11-18 B1 全职业插件化；2026-11-24 合并后 14）")
     from types import SimpleNamespace
 
     def _pos_plugin(name, ids, provides=("demo.pos",)):
@@ -101,15 +101,15 @@ def main() -> int:
     pc = _pos_plugin("pos_plugin_c", ["pos.c1", "pos.c2"])
     reg.register(pc)
     check("B14 ★★★ 注册后 positions()/position_owner() 可查",
-          len(reg.positions()) == 20
+          len(reg.positions()) == 17
           and reg.position_owner("pos.c1") == "pos_plugin_c", "")
     reg.unload("pos_plugin_c")
     reg.unload("pos_plugin_a")
-    check("B15 ★★ 卸载插件移除其职位索引（positions 回到 17）",
-          len(reg.positions()) == 17 and reg.position_owner("pos.demo") == "", "")
-    check("B16 ★★★ 默认插件 core_crew 已自动注册（positions=17，默认名册=17）",
+    check("B15 ★★ 卸载插件移除其职位索引（positions 回到 14）",
+          len(reg.positions()) == 14 and reg.position_owner("pos.demo") == "", "")
+    check("B16 ★★★ 默认插件 core_crew 已自动注册（positions=14，默认名册=14）",
           reg.get("core_crew") is not None
-          and len(reg.positions()) == 17 and len(reg.default_roster()) == 17,
+          and len(reg.positions()) == 14 and len(reg.default_roster()) == 14,
           str(reg.names()))
     from little_crew.plugin import ensure_default_plugins as _ensure
     check("B17 ★★ ensure_default_plugins 幂等（不重复注册默认插件）",
@@ -119,8 +119,8 @@ def main() -> int:
     p = load_plugin("little_crew.plugins.series_showrunner")
     check("C1 ★★★ 插件加载成功且提供 series.plan",
           p.name == "series_showrunner" and "series.plan" in p.provides, str(p.name))
-    check("C2 ★★★ 默认 17 职位名册不变（插件清单不挤占默认名册）",
-          len(DEFAULT_ROSTER) == 17 and len(reg.default_roster()) == 17
+    check("C2 ★★★ 默认 14 职位名册不变（插件清单不挤占默认名册）",
+          len(DEFAULT_ROSTER) == 14 and len(reg.default_roster()) == 14
           and {s.agent_id for s in reg.default_roster()}
           == {s.agent_id for s in DEFAULT_ROSTER},
           f"{len(DEFAULT_ROSTER)}/{len(reg.default_roster())}")
@@ -155,15 +155,15 @@ def main() -> int:
     check("C7 ★★ 总导演 prompt 明确不写正文",
           any("只规划，不写正文" in x for x in fake.prompts), "")
     reg.unload("series_showrunner")
-    check("C8 ★★★ 卸载 showrunner 后能力消失（默认 17 职位不受影响）",
-          "series.plan" not in _cap(reg) and len(DEFAULT_ROSTER) == 17
-          and len(reg.positions()) == 17 and len(reg.default_roster()) == 17, "")
-    check("C9 ★★★ showrunner 声明第 18 职位：加载后 positions=18，默认名册仍 17",
+    check("C8 ★★★ 卸载 showrunner 后能力消失（默认 14 职位不受影响）",
+          "series.plan" not in _cap(reg) and len(DEFAULT_ROSTER) == 14
+          and len(reg.positions()) == 14 and len(reg.default_roster()) == 14, "")
+    check("C9 ★★★ showrunner 声明第 15 职位：加载后 positions=15，默认名册仍 14",
           len(p.positions) == 1 and p.default_roster is False
           and len(load_plugin("little_crew.plugins.series_showrunner").positions) == 1
-          and len(reg.positions()) == 18
-          and len(reg.default_roster()) == 17
-          and len(DEFAULT_ROSTER) == 17, "")
+          and len(reg.positions()) == 15
+          and len(reg.default_roster()) == 14
+          and len(DEFAULT_ROSTER) == 14, "")
     reg.unload("series_showrunner")
 
     print(); print("D. 插件依赖（requires）：拓扑加载 / 缺依赖拒绝 / 卸载保护")
@@ -239,3 +239,4 @@ def _cap(reg) -> dict:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

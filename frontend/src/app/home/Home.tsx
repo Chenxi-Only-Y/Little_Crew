@@ -11,8 +11,9 @@ export function Home() {
   const video = useRef<HTMLVideoElement>(null);
   const [muted, setMuted] = useState(true);
   const [playing, setPlaying] = useState(false);
+  const [showFrame, setShowFrame] = useState(false);
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  useHomeScroll(landing);
+  const { pages, active } = useHomeScroll(landing);
   useHomeReveal(landing);
 
   const togglePlayback = () => {
@@ -23,13 +24,16 @@ export function Home() {
   };
 
   return <main ref={landing} className="landing">
-    <section className="home-hero" aria-labelledby="home-title">
+    <section id="home-top" className="home-hero" aria-labelledby="home-title" tabIndex={-1}>
       <video ref={video} className="home-reel" autoPlay={!reducedMotion} muted={muted}
         playsInline loop preload="metadata" poster="/demo/poster.jpg" src="/demo/last-train.mp4#t=3"
-        onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} aria-label="小剧组样片《最后一班》" />
-      <div className="hero-scrim" />
+        onPlay={() => setPlaying(true)} onPlaying={() => setShowFrame(true)} onPause={() => setPlaying(false)}
+        onError={() => { setPlaying(false); setShowFrame(false); }} aria-label="小剧组样片《最后一班》" />
+      {!showFrame && <img className="hero-media-poster" src="/demo/poster.jpg" alt="" />}
+      <div className="hero-scrim" aria-hidden="true" />
       <div className="hero-copy">
-        <p className="hero-caption"><span />AI 漫剧制作工作台</p>
+        <img className="hero-brand" src="/brand/little-crew-lockup-white.png" alt="小剧组" width={768} height={247} />
+        <p className="hero-caption">AI 漫剧制作工作台</p>
         <h1 id="home-title" data-home-reveal="hero">在一张画布上，<br />做完一集漫剧。</h1>
         <p className="hero-description">用职业节点串起剧本、场景、分镜和成片。</p>
       </div>
@@ -45,5 +49,10 @@ export function Home() {
       </div>
     </section>
     <HomeScreens />
+    <nav className="home-pagination" aria-label="首页分页">
+      {pages.map(({ id, title }, index) => <a key={id} href={"#" + id}
+        aria-label={title || "第 " + (index + 1) + " 页"} title={title}
+        aria-current={active === index ? "step" : undefined} />)}
+    </nav>
   </main>;
 }

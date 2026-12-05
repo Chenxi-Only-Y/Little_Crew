@@ -152,6 +152,8 @@ def _text_models() -> list[ModelSpec]:
             capability=Capability(
                 context_tokens=128_000,
                 supports_negative_prompt=False,
+                supports_reference_image=True,
+                supports_multi_reference=True,
                 structured_output_score=0.92,
             ),
             cost=CostProfile(kind="metered", cny_per_1k_tokens=0.001),
@@ -225,6 +227,8 @@ def _text_models() -> list[ModelSpec]:
             ),),
             capability=Capability(context_tokens=128_000,
                                   supports_negative_prompt=False,
+                                  supports_reference_image=True,
+                                  supports_multi_reference=True,
                                   structured_output_score=0.90),
             cost=CostProfile(kind="metered", cny_per_1k_tokens=0.001),
             license_id="mimo",
@@ -264,10 +268,7 @@ def _text_models() -> list[ModelSpec]:
                 kind=BackendKind.HTTP,
                 endpoint="https://open.bigmodel.cn/api/paas/v4",
                 api_key_env="GLM_API_KEY",
-                # 2026-11-14 实测：该端点证书链缺中间证书，Python 校验间歇失败
-                # （同一请求重试有时能过）。**只对这一家**关闭校验证书 ——
-                # 与自定义供应商的 `insecureTls` 语义一致，不全局放开。
-                insecure_tls=True,
+                serial_only=True,
                 path="/chat/completions",
                 body_template=(
                     '{"model": "GLM-5.3-flash",'
@@ -323,7 +324,7 @@ def _text_models() -> list[ModelSpec]:
         ),
         ModelSpec(
             model_id="vlm-judge-cloud",
-            display_name="云端视觉审片模型",
+            display_name="百炼视觉 · Qwen3-VL Plus",
             task=TaskKind.VLM_JUDGE,
             backends=(Backend(
                 kind=BackendKind.HTTP,
@@ -343,7 +344,8 @@ def _text_models() -> list[ModelSpec]:
                 ),
                 response_path="choices.0.message.content",
             ),),
-            capability=Capability(structured_output_score=0.85),
+            capability=Capability(supports_reference_image=True, supports_multi_reference=True,
+                                  structured_output_score=0.85),
             cost=CostProfile(kind="metered", cny_per_call=0.05),
             license_id="qwen3-vl-max",
             maturity=Maturity.PRODUCTION,
@@ -639,6 +641,7 @@ def _video_models() -> list[ModelSpec]:
             capability=Capability(
                 max_resolution=(1280, 704),
                 max_duration_s=5.04,          # 121 帧 @ 24fps
+                video_modes=("video.i2v",),
                 native_audio=False,
             ),
             resource=ResourceProfile(vram_peak_mb=10_000, ram_peak_mb=15_000,
@@ -747,6 +750,7 @@ def build_default_registry(*, with_custom: bool = True) -> ModelRegistry:
     if with_custom:
         try:
             import os as _os
+            import sys
 
             if str(_os.environ.get("LITTLE_CREW_CUSTOM_PROVIDERS", "1")) != "0":
                 from little_crew.models.custom_providers import (
@@ -762,10 +766,10 @@ def build_default_registry(*, with_custom: bool = True) -> ModelRegistry:
                         continue
                     specs.append(s)
                 for msg in problems:
-                    print(f"  ⚠️ 自定义供应商：{msg}")
+                    print(f"  ⚠️ 自定义供应商：{msg}", file=sys.stderr)
         except Exception as exc:                              # noqa: BLE001
             # 配置坏了不该让整个平台起不来 —— 但要让人看见
-            print(f"  ⚠️ 自定义供应商加载失败（已忽略）：{type(exc).__name__}: {exc}")
+            print(f"  ⚠️ 自定义供应商加载失败（已忽略）：{type(exc).__name__}: {exc}", file=sys.stderr)
     return ModelRegistry(specs)
 
 

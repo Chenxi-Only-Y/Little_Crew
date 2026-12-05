@@ -1,17 +1,51 @@
-import { useEffect, type RefObject } from "react";
+import { useEffect, useState, type RefObject } from "react";
 
 const edgeTolerance = 3;
 const turnDuration = 660;
+const reducedTurnDuration = 220;
 
 export function useHomeScroll(root: RefObject<HTMLElement | null>) {
+  const [pages, setPages] = useState<{ id: string; title: string }[]>([]);
+  const [active, setActive] = useState(0);
   useEffect(() => {
     const landing = root.current;
     if (!landing) return;
 
-    const screens = Array.from(landing.querySelectorAll<HTMLElement>("[data-home-screen]"));
+    const screens = Array.from(landing.querySelectorAll<HTMLElement>("#home-top, [data-home-screen]"));
+    setPages(screens.map(section => ({
+      id: section.id, title: section.querySelector("h1, h2")?.textContent ?? "",
+    })));
     let frame = 0;
     let swipe: { x: number; y: number; forward: number | undefined; backward: number | undefined } | undefined;
-    const topOf = (section: HTMLElement) => window.scrollY + section.getBoundingClientRect().top;
+    let screenTops: number[] = [];
+    // Pinned screens move relative to their usual layout positions. Measure the
+    // heights in order so that links always target the original scroll stops.
+    const measureScreens = () => {
+      let top = window.scrollY + landing.getBoundingClientRect().top;
+      screenTops = screens.map(section => {
+        const start = top;
+        const height = section.getBoundingClientRect().height;
+        section.style.setProperty("--home-screen-height", `${height}px`);
+        top += height;
+        return start;
+      });
+      updateActive();
+    };
+
+    const maxScroll = () => Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    function updateActive() {
+      const offset = window.scrollY;
+      const end = maxScroll();
+      if (offset >= end - edgeTolerance && end > edgeTolerance) {
+        setActive(screens.length - 1);
+        return;
+      }
+      const firstBelow = screenTops.findIndex(top => top > offset + window.innerHeight * .35);
+      setActive(firstBelow === -1 ? screens.length - 1 : Math.max(0, firstBelow - 1));
+    }
+    measureScreens();
+    const resize = new ResizeObserver(measureScreens);
+    screens.forEach(section => resize.observe(section, { box: "border-box" }));
     const stopAnimation = () => {
       window.cancelAnimationFrame(frame);
       frame = 0;
@@ -19,7 +53,7 @@ export function useHomeScroll(root: RefObject<HTMLElement | null>) {
 
     function destination(direction: number) {
       const offset = window.scrollY;
-      const stops = [0, ...screens.map(topOf)];
+      const stops = screenTops.map(top => Math.min(top, maxScroll()));
       const index = stops.findIndex(top => Math.abs(offset - top) <= edgeTolerance);
       if (index < 0) return;
 
@@ -33,6 +67,7 @@ export function useHomeScroll(root: RefObject<HTMLElement | null>) {
 
     function turnPage(to: number, complete?: () => void) {
       stopAnimation();
+      to = Math.min(to, maxScroll());
       const from = window.scrollY;
       if (Math.abs(from - to) < 1) {
         window.scrollTo({ top: to, behavior: "instant" });
@@ -40,9 +75,10 @@ export function useHomeScroll(root: RefObject<HTMLElement | null>) {
         return;
       }
 
+      const duration = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? reducedTurnDuration : turnDuration;
       const start = performance.now();
       function step(now: number) {
-        const progress = Math.max(0, Math.min((now - start) / turnDuration, 1));
+        const progress = Math.max(0, Math.min((now - start) / duration, 1));
         const eased = progress * progress * (3 - 2 * progress);
         window.scrollTo({ top: from + (to - from) * eased, behavior: "instant" });
         frame = progress < 1 ? window.requestAnimationFrame(step) : 0;
@@ -92,12 +128,13 @@ export function useHomeScroll(root: RefObject<HTMLElement | null>) {
       if (event.button || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
       if (!(event.target instanceof Element)) return;
       const link = event.target.closest<HTMLAnchorElement>("a[href^='#']");
-      const target = screens.find(section => link?.hash === "#" + section.id);
-      if (!target) return;
+      const index = screens.findIndex(section => link?.hash === "#" + section.id);
+      if (index < 0) return;
 
+      const target = screens[index];
       event.preventDefault();
       if (location.hash !== "#" + target.id) history.pushState(null, "", "#" + target.id);
-      turnPage(topOf(target), () => target.focus({ preventScroll: true }));
+      turnPage(screenTops[index], () => target.focus({ preventScroll: true }));
     }
 
     window.addEventListener("wheel", onWheel, { passive: false });
@@ -106,6 +143,8 @@ export function useHomeScroll(root: RefObject<HTMLElement | null>) {
     window.addEventListener("touchend", onTouchEnd, { passive: true });
     window.addEventListener("touchcancel", onTouchCancel);
     window.addEventListener("resize", stopAnimation);
+    window.addEventListener("resize", measureScreens);
+    window.addEventListener("scroll", updateActive, { passive: true });
     window.addEventListener("popstate", stopAnimation);
     landing.addEventListener("click", onSectionLink);
     return () => {
@@ -115,9 +154,13 @@ export function useHomeScroll(root: RefObject<HTMLElement | null>) {
       window.removeEventListener("touchend", onTouchEnd);
       window.removeEventListener("touchcancel", onTouchCancel);
       window.removeEventListener("resize", stopAnimation);
+      window.removeEventListener("resize", measureScreens);
+      window.removeEventListener("scroll", updateActive);
       window.removeEventListener("popstate", stopAnimation);
       landing.removeEventListener("click", onSectionLink);
+      resize.disconnect();
       stopAnimation();
     };
   }, [root]);
+  return { pages, active };
 }

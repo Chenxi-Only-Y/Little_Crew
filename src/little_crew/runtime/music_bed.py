@@ -106,14 +106,15 @@ def generate_bed(seconds: float, out_wav, *, ffmpeg: str = "ffmpeg",
 
 
 def resolve(seconds: float, out_dir, *, mood: str = "",
-            directory=None, ffmpeg: str = "ffmpeg") -> dict:
+            directory=None, ffmpeg: str = "ffmpeg", mode: str = "") -> dict:
     """**先找素材，找不到才生成。** 返回可直接喂给混流的结构。"""
-    files = find(directory)
-    chosen = pick(files, mood)
+    chosen = pick(find(directory), mood) if mode != "ambient" else ""
     if chosen:
         return {"ok": True, "path": chosen, "source": f"asset:{Path(chosen).name}",
                 "seconds": 0.0, "error": "",
                 "note": "用素材；时长由混流层按成片长度裁切"}
+    if mode == "assets":
+        return {"ok": False, "error": "本地音乐库没有可用素材，请导入配乐或切换执行方式"}
     out = Path(str(out_dir)) / "music_bed.wav"
     r = generate_bed(seconds, out, ffmpeg=ffmpeg)
     r["note"] = ("没有音乐素材，用程序生成的和弦垫音 —— **这不是配乐**，"

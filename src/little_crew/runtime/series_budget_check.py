@@ -61,35 +61,42 @@ def main() -> int:
             check("同一个 Tier3 场景可以零成本复用，上限计算一次", allocation.tier == 3)
 
         policy = root / "by_service"
-        configure(policy, config={
-            "scope": "all", "limitCny": "0.20", "episodeLimitsCny": {"A": "0.06"},
-            "channelLimitsCny": {"text": "0.04", "image": "0.05", "video": "0.07"},
-            "requestMaxCny": {"text": "0.02", "video:demo-video": "0.07"},
-        })
+        series_bible.locked_merge(policy, lambda data: data.update(budget={
+            "scope": "all", "limitFen": 0, "episodeLimitsFen": {"A": 0}, "tier3Max": 0,
+            "channelLimitFen": {"text": 0, "image": 0, "video": 0, "audio": 0},
+            "requestMaxFen": {"text": 2, "video:demo-video": 7},
+            "chargedFenByEpisode": {"A": {"text": 2, "video": 7}},
+        }), strict=True)
         a = SeriesBudget.open(policy, "A")
-        b = SeriesBudget.open(policy, "B")
         chat = Request("https://example.com/v1/chat/completions", b'{"model":"demo-text"}')
+        messages = Request("https://example.com/v1/messages", b'{"model":"demo-text"}')
         image = Request("https://api.sudorelay.com/v1/images/generations",
                         b'{"model":"gpt-image-2.6-sunburst","n":1}')
         video = Request("https://example.com/v1/videos/generations", b'{"model":"demo-video"}')
-        missing_rate = Request("https://example.com/v1/audio/speech", b'{"model":"demo-audio"}')
+        audio = Request("https://example.com/v1/audio/speech", b'{"model":"demo-audio"}')
+        unpriced_image = Request("https://example.com/v1/images/edits", b'{"model":"demo-image"}')
         local = Request("http://127.0.0.1:8100/v1/images/generations", b'{}')
         with patch("urllib.request.urlopen", return_value=object()) as send:
             with net.request_budget(a.authorize_request):
                 net.urlopen(chat)
-                check("单集额度先于派发验证", denied(lambda: net.urlopen(image)) and send.call_count == 1)
-                net.urlopen(local)
-                check("外置本地服务保持免费 HTTP 路径", send.call_count == 2 and a.status()["spentCny"] == 0.02)
-            with net.request_budget(b.authorize_request):
-                net.urlopen(chat)
-                check("文字上限用尽只影响文字", denied(lambda: net.urlopen(chat)) and send.call_count == 3)
-                net.urlopen(image)
+                net.urlopen(messages)
                 net.urlopen(video)
-                check("图片与视频各自记账",
-                      b.status()["byChannelCny"] == {"audio": 0.0, "image": 0.05,
-                                                     "other": 0.0, "text": 0.04, "video": 0.07})
-                check("未配置价格的云请求在发送前被拦截",
-                      denied(lambda: net.urlopen(missing_rate)) and send.call_count == 5)
+                net.urlopen(audio)
+                net.urlopen(unpriced_image)
+                check("旧全渠道限额不再拦截各类云端请求", send.call_count == 5)
+                check("旧账仍可查询，旧限额不转为出图额度", a.status()["spentCny"] == 0.09
+                      and a.status()["limitCny"] is None and a.status()["requestMaxCny"] == {})
+            configure(policy, config={"scope": "images", "limitCny": "0.05", "episodeLimitsCny": {"A": "0"},
+                                      "requestMaxCny": {"text": "0.02"}})
+            with net.request_budget(a.authorize_request):
+                check("独立出图预算仍检查单集额度", denied(lambda: net.urlopen(image)) and send.call_count == 5)
+                net.urlopen(chat)
+                net.urlopen(local)
+                check("独立出图预算不影响文本与本地服务", send.call_count == 7 and a.status()["spentCny"] == 0.09)
+            b = SeriesBudget.open(policy, "B")
+            with net.request_budget(b.authorize_request):
+                net.urlopen(image)
+                check("历史非图片用量不占出图额度", b.status()["remainingCny"] == 0 and send.call_count == 8)
 
         views_root = root / "views"
         configure(views_root, config={"limitCny": "0.20", "tier3SeriesMax": 0})

@@ -6,7 +6,7 @@
 2 参数不同（画风/镜头数）-> `params` 差异被列出；
 3 开关不同（封面/配音）-> 会执行的产物集合不同（onlyA/onlyB）；
 4 跳过阶段不同 -> `skipped.onlyA/onlyB` 正确；
-5 编制不同（crewRemove）-> 职位集合差异正确；
+5 编制不同（crewRemove）-> 职位集合差异正确（合并后封面差异落在产物层）；
 6 节点/边数量与 delta 正确；
 7 摘要字段（hash/nodes/edges/roles/skips）完整；
 8 空计划/坏输入不崩。
@@ -67,13 +67,16 @@ def main() -> int:
     check("B4 ★★ 不是 identical", diff["identical"] is False)
 
     print(); print("C. 编制差异")
-    # A 生成封面（cover_designer 会执行），B 不生成 -> 职位集合差异
+    # A 生成封面（后期统筹的 cover.image 节点会执行），B 不生成 -> 节点集合差异。
+    # 2026-11-24 职业合并：封面设计师并入后期统筹 —— 职位集合不再变
+    # （post_production 两个计划都在），差异落在**产物层**（cover.image 节点）。
     d = _plan({"styleHint": "国漫", "cover": True})
     c = _plan({"styleHint": "国漫", "cover": False})
     role_diff = diff_plans(d, c)
-    check("C1 ★★ 职位差异被列出（cover_designer 只在 A 执行）",
-          "cover_designer" in role_diff["roles"]["onlyA"],
-          str(role_diff["roles"]))
+    check("C1 ★★ 合并后的封面差异落在产物层（cover.image 只在 A 执行）",
+          any("cover.image" in item for item in role_diff["artifacts"]["onlyA"])
+          and "post_production" not in role_diff["roles"]["onlyA"],
+          str(role_diff["artifacts"]))
 
     print(); print("D. 数量与摘要")
     check("D1 ★★★ 节点/边数量与 delta 正确",

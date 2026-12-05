@@ -44,15 +44,24 @@ def _policy(data: Mapping[str, Any]) -> dict:
     budget = data.get("budget", {})
     if not isinstance(budget, dict):
         raise ValueError("series.json 的 budget 必须是对象")
+    if budget.get("scope") == "all":
+        # An old cross-channel limit must not silently become an image limit.
+        budget = {key: budget[key] for key in ("tier3Max", "tier3SceneKeys", "chargedFenByEpisode", "holds") if key in budget}
+        source = data["budget"]
+        budget["enabled"] = source.get("enabled", True) and budget.get("tier3Max") is not None
     for key in ("limitFen", "episodeLimitFen", "tier3Max"):
         value = budget.get(key)
         if value is not None and (type(value) is not int or value < 0):
             raise ValueError(f"系列预算字段 {key} 必须为非负整数")
-    if budget.get("scope", "images") not in ("images", "all"):
-        raise ValueError("系列预算 scope 只能为 images 或 all")
+    if budget.get("scope", "images") != "images":
+        raise ValueError("系列出图预算 scope 只能为 images")
     if type(budget.get("enabled", True)) is not bool:
         raise ValueError("系列预算 enabled 必须为布尔值")
     return budget
+
+
+def _image_rates(rates: Mapping[str, Any]) -> dict:
+    return {key: value for key, value in rates.items() if key == "image" or key.startswith("image:")}
 
 
 def _tier3_keys(data: Mapping[str, Any], budget: Mapping[str, Any]) -> set[str]:
@@ -64,8 +73,8 @@ def _tier3_keys(data: Mapping[str, Any], budget: Mapping[str, Any]) -> set[str]:
 
 def _balances(budget: Mapping[str, Any], episode_id: str) -> tuple[int, int]:
     episodes = budget.get("chargedFenByEpisode", {})
-    spent = sum(sum(row.values()) for row in episodes.values())
-    in_episode = sum(episodes.get(episode_id, {}).values())
+    spent = _channel_spent(budget, "image", include_holds=False)
+    in_episode = sum(value for category, value in episodes.get(episode_id, {}).items() if _channel(category) == "image")
     for hold in budget.get("holds", {}).values():
         spent += hold["fen"]
         if hold["episodeId"] == episode_id:
@@ -85,7 +94,7 @@ def _episode_limit(budget: Mapping[str, Any], episode_id: str) -> int | None:
     return budget.get("episodeLimitsFen", {}).get(episode_id, budget.get("episodeLimitFen"))
 
 
-def _denial(budget: Mapping[str, Any], episode_id: str, amount: int, channel: str) -> str:
+def _denial(budget: Mapping[str, Any], episode_id: str, amount: int) -> str:
     if amount == 0:
         return ""
     total_limit, episode_limit = budget.get("limitFen"), _episode_limit(budget, episode_id)
@@ -94,9 +103,9 @@ def _denial(budget: Mapping[str, Any], episode_id: str, amount: int, channel: st
         return "全剧预算余额不足"
     if episode_limit is not None and in_episode + amount > episode_limit:
         return "本集预算余额不足"
-    channel_limit = budget.get("channelLimitFen", {}).get(channel)
-    if channel_limit is not None and _channel_spent(budget, channel) + amount > channel_limit:
-        return f"全剧 {channel} 预算余额不足"
+    channel_limit = budget.get("channelLimitFen", {}).get("image")
+    if channel_limit is not None and spent + amount > channel_limit:
+        return "全剧图片预算余额不足"
     return ""
 
 
@@ -124,14 +133,14 @@ def snapshot(data: Mapping[str, Any]) -> dict:
     limit = budget.get("limitFen")
     channel_spent = {channel: cny(_channel_spent(budget, channel, include_holds=False))
                      for channel in sorted(CHANNELS)}
-    return {"enabled": budget.get("enabled", True), "scope": budget.get("scope", "images"),
+    return {"enabled": budget.get("enabled", True), "scope": "images",
             "limitCny": cny(limit), "episodeLimitCny": cny(budget.get("episodeLimitFen")),
             "episodeLimitsCny": {key: cny(value) for key, value in budget.get("episodeLimitsFen", {}).items()},
-            "channelLimitsCny": {key: cny(value) for key, value in budget.get("channelLimitFen", {}).items()},
-            "requestMaxCny": {key: cny(value) for key, value in budget.get("requestMaxFen", {}).items()},
+            "channelLimitsCny": {key: cny(value) for key, value in budget.get("channelLimitFen", {}).items() if key == "image"},
+            "requestMaxCny": {key: cny(value) for key, value in _image_rates(budget.get("requestMaxFen", {})).items()},
             "byChannelCny": channel_spent,
             "spentCny": cny(spent), "reservedCny": cny(reserved),
-            "remainingCny": cny(limit - spent - reserved) if limit is not None else None,
+            "remainingCny": cny(limit - _balances(budget, "")[0]) if limit is not None else None,
             "tier3SeriesMax": budget.get("tier3Max"), "tier3Used": len(keys),
             "tier3SceneKeys": sorted(keys),
             "episodes": {ep: episode_row(ep) for ep in sorted(
@@ -149,6 +158,8 @@ def configure(base: str | Path, *, limit_cny: str | None = None,
                              "channelLimitsCny", "requestMaxCny"}
     if unknown:
         raise ValueError(f"未知预算字段：{', '.join(sorted(unknown))}")
+    if config.get("scope") == "all":
+        config = {key: config[key] for key in ("tier3SeriesMax",) if key in config}
     limit_cny = config.get("limitCny") if limit_cny is None else limit_cny
     episode_limit_cny = config.get("episodeLimitCny") if episode_limit_cny is None else episode_limit_cny
     tier3_max = config.get("tier3SeriesMax") if tier3_max is None else tier3_max
@@ -172,12 +183,18 @@ def configure(base: str | Path, *, limit_cny: str | None = None,
                 raise ValueError(f"{public} 的键须为服务类别或 类别:模型，金额须为非负数")
             if public == "channelLimitsCny" and (set(amounts) - CHANNELS):
                 raise ValueError("分类上限以服务类别为键")
-            updates[storage] = {key: _fen(value) for key, value in amounts.items()}
+            if public != "episodeLimitsCny":
+                amounts = _image_rates(amounts)
+            if amounts:
+                updates[storage] = {key: _fen(value) for key, value in amounts.items()}
     if not updates:
         return snapshot(series_bible.load(base, strict=True))
 
     def mutate(data):
         budget = _policy(data)
+        old = data.get("budget", {})
+        if old.get("scope") == "all" and old.get("enabled", True) and "enabled" not in updates:
+            budget["enabled"] = True
         data["budget"] = budget
         for key, value in updates.items():
             if isinstance(value, dict):
@@ -191,9 +208,9 @@ def configure(base: str | Path, *, limit_cny: str | None = None,
             limit = _episode_limit(budget, episode_id)
             if limit is not None and _balances(budget, episode_id)[1] > limit:
                 raise ValueError(f"剧集 {episode_id} 的预算不能低于已用和预留金额")
-        for channel, limit in budget.get("channelLimitFen", {}).items():
-            if _channel_spent(budget, channel) > limit:
-                raise ValueError(f"分类 {channel} 的上限不能低于已用和预留金额")
+        image_limit = budget.get("channelLimitFen", {}).get("image")
+        if image_limit is not None and _channel_spent(budget, "image") > image_limit:
+            raise ValueError("图片上限不能低于已用和预留金额")
         if tier3_max is not None and report["tier3Used"] > tier3_max:
             raise ValueError(f"Tier3 上限不能低于已占用的 {report['tier3Used']} 场")
 
@@ -241,7 +258,8 @@ class SeriesBudget:
         def mutate(data):
             if "budget" not in data:
                 raise ValueError("系列运行期间预算配置缺失")
-            operation(data, _policy(data))
+            data["budget"] = _policy(data)
+            operation(data, data["budget"])
 
         series_bible.locked_merge(self.base, mutate, strict=True)
 
@@ -252,7 +270,7 @@ class SeriesBudget:
     def charge(self, category: str, amount: int = IMAGE_FEN) -> None:
         """每次新请求在提交前扣除一张的估算费用。"""
         def debit(_data, budget):
-            reason = _denial(budget, self.episode_id, amount, _channel(category))
+            reason = _denial(budget, self.episode_id, amount)
             if reason:
                 raise BudgetExceeded(reason)
             self._record(budget, category, amount)
@@ -261,22 +279,21 @@ class SeriesBudget:
 
     def authorize_render(self, category: str, model: str) -> None:
         if model not in PRICED_MODELS:
-            self._charge_quoted(category, model)
+            self._charge_image(category, model)
             return
         self.charge(category)
 
-    def _charge_quoted(self, category: str, model: str, units: int = 1) -> None:
-        channel = _channel(category)
-
+    def _charge_image(self, category: str, model: str, units: int = 1) -> None:
         def debit(_data, budget):
-            if budget.get("scope", "images") == "images" and channel != "image":
-                return
             tariffs = budget.get("requestMaxFen", {})
-            rate = tariffs.get(f"{channel}:{model}", tariffs.get(channel))
+            rate = tariffs.get(f"image:{model}", tariffs.get("image"))
             if rate is None:
-                raise BudgetExceeded(f"未配置 {channel} 请求 {model or '未知模型'} 的费用上界")
+                limits = (budget.get("limitFen"), _episode_limit(budget, self.episode_id), budget.get("channelLimitFen", {}).get("image"))
+                if any(value is not None for value in limits):
+                    raise BudgetExceeded(f"未配置出图模型 {model or '未知模型'} 的费用上界")
+                return
             amount = rate * units
-            reason = _denial(budget, self.episode_id, amount, channel)
+            reason = _denial(budget, self.episode_id, amount)
             if reason:
                 raise BudgetExceeded(reason)
             self._record(budget, category, amount)
@@ -287,6 +304,9 @@ class SeriesBudget:
         from little_crew.config import env_value, local_gen_endpoint
 
         url = urlsplit(request.full_url)
+        path = url.path.lower()
+        if "/images/" not in path and "image-synthesis" not in path:
+            return
         host = url.hostname or ""
         if host in {"localhost", "host.docker.internal"} or not host:
             return
@@ -300,7 +320,6 @@ class SeriesBudget:
         if url.netloc in (urlsplit(endpoint).netloc for endpoint in external_local_services if endpoint):
             return
         body = request.data or b""
-        path = url.path.lower()
         try:
             obj = json.loads(body)
             if not isinstance(obj, dict):
@@ -315,19 +334,10 @@ class SeriesBudget:
             count = re.search(rb'name="n"\r\n\r\n([0-9]+)', body)
             units = int(count[1]) if count else 1
         units = units if type(units) is int and units > 0 else 1
-        if "/images/" in path or "image-synthesis" in path:
-            if host == "api.sudorelay.com" and model in PRICED_MODELS:
-                self.charge("image", units * IMAGE_FEN)
-            else:
-                self._charge_quoted("image", model, units)
-        elif "/chat/" in path or path.endswith("/responses"):
-            self._charge_quoted("text", model)
-        elif "/video" in path or "video-synthesis" in path or model.startswith(("wan", "minimax-h3")):
-            self._charge_quoted("video", model)
-        elif "/audio" in path or "/tts" in path or "speech-synthesis" in path:
-            self._charge_quoted("audio", model)
+        if host == "api.sudorelay.com" and model in PRICED_MODELS:
+            self.charge("image", units * IMAGE_FEN)
         else:
-            self._charge_quoted("other", model or f"{host}{path}")
+            self._charge_image("image", model, units)
 
     def allocate_scene(self, key: str, candidates: Sequence[tuple[int, int]]) -> SceneAllocation:
         """从高到低选择档位，锁内同时保留场景额度与全部首轮图片费用。"""
@@ -341,7 +351,7 @@ class SeriesBudget:
                 if tier >= 3 and cap is not None and key not in existing and len(existing) >= cap:
                     reasons.append("全剧 Tier3 场景额度已满")
                     continue
-                denial = _denial(budget, self.episode_id, images * IMAGE_FEN, "image")
+                denial = _denial(budget, self.episode_id, images * IMAGE_FEN)
                 if denial:
                     if denial not in reasons:
                         reasons.append(denial)

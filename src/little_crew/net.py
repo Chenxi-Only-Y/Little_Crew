@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import os
 import ssl
+import sys
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
@@ -67,15 +68,17 @@ def ssl_context() -> ssl.SSLContext | None:
     bundle = str(os.environ.get(ENV_CA_BUNDLE) or "").strip()
     if bundle:
         try:
-            return ssl.create_default_context(cafile=bundle)
+            context = ssl.create_default_context()
+            context.load_verify_locations(cafile=bundle)
+            return context
         except Exception as exc:                              # noqa: BLE001
             print(f"  ⚠️ {ENV_CA_BUNDLE} 加载失败（退回严格校验）："
-                  f"{type(exc).__name__}: {exc}")
+                  f"{type(exc).__name__}: {exc}", file=sys.stderr)
             return None
     if _truthy(os.environ.get(ENV_NO_VERIFY) or ""):
         if not _warned:
             print(f"  ⚠️ 已关闭 TLS 证书校验（{ENV_NO_VERIFY}=1）—— "
-                  f"仅在你确认端点可信时使用；生产环境请改用 {ENV_CA_BUNDLE}")
+                  f"仅在你确认端点可信时使用；生产环境请改用 {ENV_CA_BUNDLE}", file=sys.stderr)
             _warned = True
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
@@ -89,7 +92,7 @@ def insecure_context() -> ssl.SSLContext:
     global _warned
     if not _warned:
         print("  \u26a0\ufe0f 该供应商已声明 insecureTls：不校验证书"
-              "（原因通常是其证书链缺中间证书）。仅对该供应商生效。")
+              "（原因通常是其证书链缺中间证书）。仅对该供应商生效。", file=sys.stderr)
         _warned = True
     ctx = ssl.create_default_context()
     ctx.check_hostname = False

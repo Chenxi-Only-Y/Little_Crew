@@ -478,8 +478,10 @@ def cmd_episode(args: Any) -> int:
     from little_crew.runtime import crew_profile as _cp
 
     requested_roles = [role for enabled, role in (
-        (voice, "audio_engineer"), (qc, "continuity_supervisor"),
-        (getattr(args, "llm_previs", False), "previs")) if enabled]
+        # 2026-11-24 职业合并：功能联动按**合并后的职位**。
+        # （场记归审片、白模预演归分镜师；旧 id 不是职位，会被编制判为未知。）
+        (voice, "audio_engineer"), (qc, "review_board"),
+        (getattr(args, "llm_previs", False), "storyboard_artist")) if enabled]
     _crew = _cp.resolve(
         feature_roles=requested_roles,
         profile=str(getattr(args, "crew_profile", "standard") or "standard"),
@@ -701,18 +703,18 @@ def _http_json(url: str, *, method: str = "GET",
 
 
 def cmd_serve(args: Any) -> int:
-    from little_crew.api.server import ApiServer, serve
+    from little_crew.api.server import serve
 
     import threading as _th
 
     web = str(getattr(args, "web", "") or "")
-    httpd = serve(host=args.host, port=args.port, api=ApiServer(
-        host=args.host, port=args.port, web_root=web or None))
-    print(f"  启动 API：http://{args.host}:{args.port}")
+    httpd = serve(host=args.host, port=args.port, web_root=web or None)
+    address = f"http://{args.host}:{httpd.server_port}"
+    print(f"  启动 API：{address}")
     print("  端点：POST /v1/episode · GET /v1/runs/{id} · "
           "GET /v1/runs/{id}/artifacts · GET /v1/capabilities")
     if web:
-        print(f"  工作台：http://{args.host}:{args.port}/   （静态目录 {web}）")
+        print(f"  工作台：{address}/   （静态目录 {web}）")
     else:
         print("  工作台：未托管（前端请 `npm run dev`，或用 --web frontend/dist）")
     print("  Ctrl-C 退出")
@@ -723,10 +725,8 @@ def cmd_serve(args: Any) -> int:
     except KeyboardInterrupt:
         print("  收到 Ctrl-C，关闭服务")
     finally:
-        try:
-            httpd.shutdown()
-        except Exception:                                     # noqa: BLE001
-            pass
+        httpd.shutdown()
+        httpd.server_close()
     return 0
 
 

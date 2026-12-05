@@ -30,10 +30,10 @@ def main() -> int:
 
     print(); print("A. 能力清单")
     st, cap = srv.route("GET", "/v1/capabilities", {})
-    check("A1 ★★★ 200 且带名册规模", st == 200 and cap.get("roster") == 17,
+    check("A1 ★★★ 200 且带名册规模", st == 200 and cap.get("roster") == 14,
           f"{st} {cap.get('roster')}")
     check("A2 ★★★ 给出「在链路」数量（不许只给名册数）",
-          cap.get("inChain") == 9, str(cap.get("inChain")))
+          cap.get("inChain") == 14, str(cap.get("inChain")))
     check("A3 ★★ 列出任务→模型（4 类）",
           len(cap.get("modelsByTask") or {}) == 4, str(cap.get("modelsByTask")))
     check("A4 ★★ 列出端点与 API 清单",
@@ -192,7 +192,7 @@ def main() -> int:
     st_g, live = srv.route("GET", f"/v1/runs/{run.run_id}/graph", {})
     check("I4 ★★★ GET /v1/runs/{id}/graph -> 实时图（含证据状态）",
           st_g == 200 and live.get("graph", {}).get("kind") == "pipeline.graph"
-          and live.get("graph", {}).get("summary", {}).get("positions") == 17,
+          and live.get("graph", {}).get("summary", {}).get("positions") == 14,
           f"{st_g} {live.get('graph', {}).get('summary')}")
     st_p, paused = srv.route("POST", f"/v1/runs/{run.run_id}/pause", {})
     check("I5 ★★★ 暂停请求与已生效分开（没有 runner 时只是请求）",
@@ -388,11 +388,9 @@ def main() -> int:
     try:
         st_rw7, rw7 = srv.route("POST", f"/v1/runs/{old7.run_id}/rework",
                                 {"artifacts": ["shot.image"], "shots": ["SH-9"]})
-        _tw.sleep(0.4)   # 新运行的 handler 在后台线程里，等它被调用
     finally:
         _os_sfc.environ.pop("LITTLE_CREW_REWORK_WAIT", None)
         srv.handlers.episode = _orig_ep7
-    _sent = (seen7[-1].get("rework") or {}) if seen7 else {}
 
     print(); print("K. A/B 双计划对比 + 双运行编排（2026-11-24）")
     st21, diff21 = srv.route("POST", "/v1/compare", {
@@ -440,6 +438,17 @@ def main() -> int:
           f"{st25} {promoted}")
     _ = (wd / "PAUSE").unlink(missing_ok=True) if False else None
 
+    expected_runs = [rw3.get("runId"), rw4.get("runId"), rw6.get("runId"), rw7.get("runId"),
+                     _rid17, _runs.get("a"), _runs.get("b")]
+    checked_runs = [srv.runs.get(run_id) for run_id in expected_runs if run_id]
+    deadline = _tw3.monotonic() + 5
+    while any(run and run.state not in RunState.TERMINAL for run in checked_runs) and _tw3.monotonic() < deadline:
+        _tw3.sleep(0.02)
+    check("K4 ★★★ 后台路由任务全部进入终态且使用测试处理器",
+          len(checked_runs) == len(expected_runs) and all(run and run.state in RunState.TERMINAL
+                                                         and run.result == _stub for run in checked_runs))
+
+    _sent = (seen7[-1].get("rework") or {}) if seen7 else {}
     check("I20 ★★★ 镜头级打回：shots 传给重开运行",
           st_rw7 == 200 and _sent.get("shots") == ["SH-9"]
           and (rw7.get("shots") or []) == ["SH-9"], f"{st_rw7} {_sent}")

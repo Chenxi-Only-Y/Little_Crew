@@ -1,5 +1,11 @@
 export type RoleLlmSettings = { model?: string; prompt?: string; temperature?: number; timeout?: number; retries?: number };
-export type ImageServiceChoice = { id: `http-image:${string}`; title: string };
+export type CanvasModelChoice = { id: string; title: string; provider?: string; menuTitle?: string; configured?: boolean; videoModes?: string[];
+  directorDefaults?: string[] };
+export type ImageServiceChoice = CanvasModelChoice & { id: `http-image:${string}` };
+export type CanvasImageChoice = CanvasModelChoice & { roles?: string[]; sceneReferenceEdits?: boolean };
+export type CanvasMediaModels = Partial<Record<"videoModel" | "voiceModel" | "musicModel", CanvasModelChoice[]>>;
+export const modelCatalogRevisionKey = "lc-model-catalog-revision";
+export type CanvasVisionModels = Partial<Record<"referencePrompt" | "sceneReferencePrompt" | "propReferencePrompt" | "review" | "verdict" | "previs", CanvasModelChoice[]>>;
 
 export type RunState = "pending" | "running" | "succeeded" | "failed" | "unknown";
 
@@ -276,43 +282,160 @@ export type PrevisCamera = {
   shot_size: string; camera_movement: string; lens_mm: number;
   azimuth_deg: number; angle_deg: number; duration_sec: number;
 };
-export type PrevisEdit = { shot?: Partial<PrevisCamera>; subjects?: PrevisSubject[] };
+export type PrevisPlacement = { azimuth_deg: number; distance: number };
+export type PrevisProp = {
+  label: string; x: number; z: number; w: number; d: number; h: number;
+  elevation_m?: number; rotation_deg?: number;
+};
+export type PrevisEdit = {
+  shot?: Partial<PrevisCamera>; subjects?: PrevisSubject[]; set?: PrevisProp[];
+  placement?: PrevisPlacement; referenceImage?: string;
+};
 export type PrevisLayout = {
+  referenceLayout?: { model: string; summary: string; objectCount: number };
   shotId: string; shot: PrevisCamera; subjects: PrevisSubject[]; reason?: string;
-  set?: { label: string; x: number; z: number; w: number; d: number; h: number }[];
+  referenceImage?: string;
+  set?: PrevisProp[];
+  placement?: PrevisPlacement;
+  motion?: { tracks: { who: string; heading?: number; color?: [number, number, number] }[]; aimHeight?: number };
 };
 export type PrevisMedia = { shotId: string; image: string; video: string; frames: number; warnings: string[] };
 export type NodeWorkflowRequest = {
   nodes: Array<{ id: string; output: string; role?: string; text?: string; scene?: number; frame?: string; seconds?: number;
-    fps?: number; params?: WorkflowParams; previsEdits?: Record<string, PrevisEdit> }>;
+    fps?: number; params?: WorkflowParams; previsEdits?: Record<string, PrevisEdit>; textRevision?: string }>;
   edges: Array<{ from: string; to: string }>;
 };
 
 export type NodeWorkflowResult = {
-  nodes: Record<string, { status: "ready" | "failed" | "blocked"; type?: string; value?: unknown; error?: string }>;
+  nodes: Record<string, { status: "ready" | "failed" | "blocked" | "awaiting_confirmation"; type?: string; value?: unknown; error?: string }>;
 };
 
-export const runNodeWorkflow = (workflow: NodeWorkflowRequest, target?: string, downstream?: boolean) => readJson<NodeWorkflowResult>("/v1/workflow", {
-  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...workflow, target, downstream }),
+export type AssetSource = { seriesKey: string; episode: string };
+
+export const runNodeWorkflow = (workflow: NodeWorkflowRequest, target?: string, downstream?: boolean,
+  source?: { boardId: string; episode: string; seriesKey?: string }) => readJson<NodeWorkflowResult>("/v1/workflow", {
+  method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...workflow, ...source, target, downstream }),
 });
 
-export function renderPrevisPreview(layout: PrevisLayout) {
+export function renderPrevisPreview(layout: PrevisLayout, source?: AssetSource) {
   return readJson<PrevisMedia>("/v1/previs/preview", {
     method: "POST", headers: { "Content-Type": "application/json", "X-Little-Crew-Previs": "1" },
-    body: JSON.stringify({ layout }),
+    body: JSON.stringify({ layout, ...source }),
+  });
+}
+
+export function createPrevisProject(layouts: PrevisLayout[], source?: AssetSource) {
+  return readJson<{ path: string; opened: boolean }>("/v1/previs/project", {
+    method: "POST", headers: { "Content-Type": "application/json", "X-Little-Crew-Previs": "1" },
+    body: JSON.stringify({ layouts, ...source }),
+  });
+}
+
+function workflowUploadData(file: File) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(",", 2)[1]);
+    reader.onerror = () => reject(new Error("无法读取素材。"));
+    reader.readAsDataURL(file);
   });
 }
 
 export async function uploadWorkflowFrame(file: File) {
   if (!file.size || file.size > 6 * 1024 * 1024) throw new Error("请选择不超过 6 MB 的图片。");
-  const image = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(",", 2)[1]);
-    reader.onerror = () => reject(new Error("无法读取首帧。"));
-    reader.readAsDataURL(file);
-  });
+  const image = await workflowUploadData(file);
   return readJson<{ frame: string }>("/v1/workflow-frames", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ image }),
+  });
+}
+
+export type WebReferenceResult = { title: string; url: string; image: string; description: string };
+export type WebReferenceKind = "web" | "image";
+
+export function searchWebReferences(query: string, kind: WebReferenceKind, signal?: AbortSignal) {
+  return readJson<{ provider: "brave" | "wikimedia"; results: WebReferenceResult[] }>("/v1/reference-search", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query, kind }), signal,
+  });
+}
+
+export function importWebReference(image: string) {
+  return readJson<{ frame: string }>("/v1/reference-search/image", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ image }),
+  });
+}
+
+export type ReferencePromptDetails = {
+  model: string; details: string; mode?: "vision" | "text"; optimizedPrompt?: string; fallbackReason?: string;
+  evidence?: Array<{ image: number; details: string }>;
+};
+
+export type CharacterReference = {
+  image: string;
+  sourceAssetId?: string;
+  referencePrompt?: ReferencePromptDetails;
+  sheet: { name: string; characterId?: string; aliases?: string[]; appearance?: Record<string, string>; promptFragment?: string };
+};
+export type SeriesCharacter = CharacterReference & {
+  id: string; episode: string; label: string; version: number; preferred: boolean;
+};
+
+export function listSeriesCharacters(seriesKey: string, includeRemoved = false) {
+  return readJson<{ assets: SeriesCharacter[] }>("/v1/series-characters/" + encodeURIComponent(seriesKey) + (includeRemoved ? "/references" : ""));
+}
+
+export type AssetKind = "image" | "video" | "audio" | "document";
+export type SeriesAsset = {
+  id: string; kind: AssetKind; title: string; type: string; episode: string; createdAt: number;
+  url?: string; poster?: string; format?: "blend";
+};
+export type AssetEntry = Pick<SeriesAsset, "type" | "title"> & { value: unknown };
+export const seriesAssetsKey = (key: string) => ["series-assets", key];
+export const seriesCharactersKey = (key: string) => ["series-characters", key];
+export const seriesAssetsUrl = (key: string) => "/v1/series-assets/" + encodeURIComponent(key);
+
+export function listSeriesAssets(key: string) {
+  return readJson<{ assets: SeriesAsset[]; characters: SeriesCharacter[] }>(seriesAssetsUrl(key));
+}
+
+export function updateSeriesAssets(body: { seriesKey: string; removeId: string } | (AssetSource & { entries: AssetEntry[] })) {
+  return readJson<{ ok: boolean }>("/v1/series-assets", {
+    method: "POST", headers: { "Content-Type": "application/json", "X-Little-Crew-Assets": "1" }, body: JSON.stringify(body),
+  });
+}
+
+export function saveSeriesCharacter(seriesKey: string, entry: CharacterReference & { episode: string; label?: string }) {
+  return readJson<{ asset: SeriesCharacter }>("/v1/series-characters", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...entry, seriesKey }),
+  });
+}
+
+export function preferSeriesCharacter(seriesKey: string, preferredId: string) {
+  return readJson<{ ok: boolean }>("/v1/series-characters", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ seriesKey, preferredId }),
+  });
+}
+
+export async function uploadWorkflowVideo(file: File) {
+  if (!file.size || file.size > 24 * 1024 * 1024) throw new Error("请选择不超过 24 MB 的视频。");
+  const video = await workflowUploadData(file);
+  return readJson<{ video: string }>("/v1/workflow-videos", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ video }),
+  });
+}
+
+export async function uploadWorkflowAudio(file: File) {
+  if (!file.size || file.size > 16 * 1024 * 1024) throw new Error("请选择不超过 16 MB 的 WAV 音频。");
+  const audio = await workflowUploadData(file);
+  return readJson<{ audio: string }>("/v1/workflow-audio", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ audio }),
+  });
+}
+
+export async function uploadTimelineMedia(file: File, kind: "video" | "audio") {
+  const limit = kind === "video" ? 24 : 16;
+  if (!file.size || file.size > limit * 1024 * 1024) throw new Error(`请选择不超过 ${limit} MB 的素材。`);
+  const data = await workflowUploadData(file);
+  return readJson<{ video?: string; audio?: string; seconds: number }>(kind === "video" ? "/v1/workflow-videos" : "/v1/workflow-audio", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ [kind]: data, timeline: true }),
   });
 }
 
@@ -389,11 +512,15 @@ export function runGraph(runId: string) {
 }
 
 export function pauseRun(runId: string) {
-  return readJson<{ ok: boolean; paused: boolean; pauseRequested?: boolean }>(`/v1/runs/${encodeURIComponent(runId)}/pause`, { method: "POST" });
+  return readJson<{ ok: boolean; paused: boolean; pauseRequested?: boolean }>(`/v1/runs/${encodeURIComponent(runId)}/pause`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+  });
 }
 
 export function resumeRun(runId: string) {
-  return readJson<{ ok: boolean; paused: boolean; pauseRequested?: boolean }>(`/v1/runs/${encodeURIComponent(runId)}/resume`, { method: "POST" });
+  return readJson<{ ok: boolean; paused: boolean; pauseRequested?: boolean }>(`/v1/runs/${encodeURIComponent(runId)}/resume`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+  });
 }
 
 // 人工打回：仅在 run 已暂停时可用；成功返回同一工作目录里重开的新 runId。
@@ -403,10 +530,12 @@ export function reworkRun(runId: string, body: ReworkRequest) {
   });
 }
 
-export async function generateCanvasImage(shotId: string, prompt: string, model: string, settings: { width: number; height: number; steps: number; seed: number; negativePrompt: string }) {
+export async function generateCanvasImage(shotId: string, prompt: string, model: string, settings: {
+  width: number; height: number; steps: number; seed: number; negativePrompt: string;
+}, source?: AssetSource & { assetTitle: string }) {
   const result = await readJson<{ rendered: boolean; image?: string; reason?: string }>("/v1/shot", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ render: true, saveImage: true, shotId, prompt, model, ...settings }),
+    body: JSON.stringify({ render: true, saveImage: true, shotId, prompt, model, ...settings, ...source }),
   });
   if (!result.rendered || !result.image) throw new Error(result.reason || "渲染没有返回图片");
   return result.image;

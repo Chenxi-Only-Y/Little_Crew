@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 from little_crew.agent.crew_spec import AgentSpec, Department, ExecutionKind, Stage
+from little_crew.agent.shot_direction import sound_cues
 
 #: 响度目标（与成片阶段的 EBU R128 两遍归一一致）
 TARGET_LUFS = -16.0
@@ -55,6 +56,10 @@ def build_plan(payload: Mapping[str, Any]) -> dict[str, Any]:
     script = payload.get("script.final")
     script_text = str(getattr(script, "text", None) or script or "")
     native_audio = bool(payload.get("nativeAudio", False))
+    rows = [s.as_dict() if hasattr(s, "as_dict") else s for s in shots]
+    directions = [s["direction"] for s in rows if isinstance(s, Mapping) and s.get("direction")]
+    music = not directions or bool(payload.get("shot.music")) or any(d.get("music") for d in directions)
+    cues = [cue for shot in rows if isinstance(shot, Mapping) for cue in sound_cues(shot)]
 
     # 转场：按相邻镜头的场次是否变化决定
     seq = []
@@ -78,12 +83,14 @@ def build_plan(payload: Mapping[str, Any]) -> dict[str, Any]:
 
     return {
         "kind": "post.plan",
-        "audioStrategy": "native" if native_audio else "tts+bgm",
+        "audioStrategy": "native" if native_audio else "tts+bgm" if music else "tts",
         "audioNativeNote": ("视频模型自带音轨（H3 FL2VA），不再叠加 TTS；"
                             "仍做响度归一" if native_audio else
-                            "静帧路径：TTS 对白 + BGM，无环境音（H3 才有原生音效）"),
+                            "静帧路径：TTS 对白 + BGM，无环境音（H3 才有原生音效）" if music else
+                            "TTS 对白。环境音与动作声参见分镜声音标记，用于后期同步。"),
         "subtitle": {**SUB_SPEC, "estimatedCount": est_subtitles},
         "bgm": dict(BGM_SPEC),
+        **({"soundCues": cues} if cues else {}),
         "transitions": {"rules": dict(TRANSITIONS), "sequence": seq,
                         "counts": {k: sum(1 for x in seq if x["type"] == k)
                                    for k in set(x["type"] for x in seq)} if seq else {}},

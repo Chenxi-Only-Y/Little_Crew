@@ -664,7 +664,7 @@ def check_no_self_signoff(
 _REVIEWERS_BY_ARTIFACT: dict[str, tuple[str, ...]] = {
     "script.draft": ("dramaturge", "story_editor"),
     "shot.list": ("dramaturge",),
-    "shot.image": ("continuity_supervisor", "review_board"),
+    "shot.image": ("review_board",),
 }
 
 #: 审查职位 -> 它把 ``ReviewFeedback`` 放在哪个黑板键下。
@@ -676,6 +676,8 @@ _REVIEWERS_BY_ARTIFACT: dict[str, tuple[str, ...]] = {
 _REVIEW_FEEDBACK_KEY: dict[str, str] = {
     "dramaturge": "script.critique",
     "story_editor": "style.guard",
+    # 隐藏 provider（2026-11-24 场记并入选片）：职位口径归 review_board，
+    # 但旧执行 id 仍可能被顾问批评家/旧调用路径使用 —— 保留映射，不删。
     "continuity_supervisor": "continuity.report",
     "compliance_officer": "compliance.report",
     "review_board": "review.verdict",
@@ -928,9 +930,16 @@ class CrewOrchestrator:
         return (res, _t.perf_counter() - t0)
 
     def _spec(self, agent_id: str) -> AgentSpec | None:
+        from little_crew.agent.roles.core_crew import provider_spec
         from little_crew.agent.roster import DEFAULT_ROSTER
         from little_crew.agent.roles.core_crew import SCRIPT_REVIEWERS
 
+        # 隐藏 provider（2026-11-24 职业合并）：旧执行 id 用**它自己**的 SPEC，
+        # `run_stage` 才能把它的产物写进黑板（只写 `spec.produces` 里的键）。
+        # 职位口径（名册/画布/编制）不含它 —— 报告按合并职位归属。
+        hidden = provider_spec(agent_id)
+        if hidden is not None:
+            return hidden
         if agent_id in SCRIPT_REVIEWERS:
             return SCRIPT_REVIEWERS[agent_id].SPEC
         for a in DEFAULT_ROSTER:

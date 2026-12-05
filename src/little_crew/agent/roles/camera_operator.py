@@ -30,6 +30,7 @@ from typing import Any, Callable
 
 from little_crew.agent.protocol import CallResult
 from little_crew.agent.crew_spec import AgentSpec, Department, ExecutionKind, Stage
+from little_crew.agent.shot_direction import video_prompt
 
 
 class CameraOperatorAgent:
@@ -66,9 +67,13 @@ class CameraOperatorAgent:
                 failed.append({"shotId": sid, "error": "没有图片"})
                 continue
             out = out_dir / f"{sid}.mp4"
+            extra = {}
+            if backend == "h3" and hasattr(s, "as_dict"):
+                spec = s.as_dict()
+                extra["prompt"] = video_prompt(spec.get("description", ""), spec, seconds=secs, native_audio=True)
             r = self.render_clip(img, out, duration=secs, size=self.size,
                           fps=self.fps, backend=backend,
-                          ffmpeg=self.ffmpeg)
+                          ffmpeg=self.ffmpeg, **extra)
             if r.get("ok"):
                 clips.append({"shotId": sid, "path": str(out),
                               "seconds": float(r.get("seconds") or secs),

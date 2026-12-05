@@ -308,6 +308,10 @@ def shot_to_ir(
         parts.append(style_suffix.strip())
     sep = "，" if lang is PromptLanguage.ZH else ", "
     prompt_text = sep.join(p for p in parts if p)
+    if getattr(shot, "direction", None):
+        from little_crew.agent.shot_direction import first_frame_prompt
+
+        prompt_text = first_frame_prompt(prompt_text, shot.direction)
 
     w, h = int(resolution[0]), int(resolution[1])
 

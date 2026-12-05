@@ -48,7 +48,7 @@ def main() -> int:
     print(); print("B. 拓扑顺序")
     order = PO.order_positions()
     rank = {p: i for i, p in enumerate(order)}
-    check("B1 ★★★ 顺序覆盖 17 职位", len(order) == 17 and len(set(order)) == 17, str(len(order)))
+    check("B1 ★★★ 顺序覆盖 14 职位", len(order) == 14 and len(set(order)) == 14, str(len(order)))
     check("B2 ★★★ 编剧在导演前", rank["screenwriter"] < rank["producer"], "")
     check("B3 ★★★ 导演在分镜前", rank["producer"] < rank["storyboard_artist"], "")
     check("B4 ★★★ 分镜在摄影前", rank["storyboard_artist"] < rank["camera_operator"], "")
@@ -77,8 +77,8 @@ def main() -> int:
         plugin_counts = (len(_positions()), len(PO.order_positions()))
     finally:
         get_registry().unload("series_showrunner")
-    check("C5 ★★★ 插件职位不挤占默认顺序（positions=18 时 order 仍 17）",
-          plugin_counts == (18, 17), str(plugin_counts))
+    check("C5 ★★★ 插件职位不挤占默认顺序（positions=15 时 order 仍 14）",
+          plugin_counts == (15, 14), str(plugin_counts))
 
     print(); print("D. 环 / 描述")
     cyc = [_Spec("A", produces=["x"], requires=["y"]),
@@ -91,16 +91,16 @@ def main() -> int:
     check("D1 ★★★ 产物互相依赖成环 -> F-ORDER-CYCLE", cyc_ok, "")
     d = PO.describe()
     check("D2 ★★ describe 含职位数/边数/必需职业",
-          d["positions"] == 17 and d["edges"] >= 8
+          d["positions"] == 14 and d["edges"] >= 8
           and "screenwriter" in d["mandatory"], str(d))
     check("D3 ★★ describe.order 是拓扑序",
-          len(d["order"]) == 17 and d["order"].index("screenwriter")
+          len(d["order"]) == 14 and d["order"].index("screenwriter")
           < d["order"].index("producer"), "")
     check("D4 ★★★ describe 标 source=registry（默认名册来自插件注册表）",
           d.get("source") == "registry", str(d.get("source")))
     d2 = PO.describe(list(DEFAULT_ROSTER))
     check("D5 ★★ 显式传 roster -> source=explicit（既有键全部保留）",
-          d2.get("source") == "explicit" and d2["positions"] == 17
+          d2.get("source") == "explicit" and d2["positions"] == 14
           and {"positions", "edges", "mandatory", "order"} <= set(d2), str(d2.get("source")))
     from little_crew.runtime.crew_profile import MANDATORY as _MAND
     check("D6 ★★ 必需性口径与编制同源（describe.mandatory = crew_profile.MANDATORY）",
@@ -119,3 +119,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

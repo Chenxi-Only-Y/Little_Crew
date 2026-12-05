@@ -1,13 +1,61 @@
 # 交接与续跑
 
-当前工作树的应用版本为 **0.9.0**。项目由同仓库的 Python 后端和 React 工作台组成。运行指南见 [README](README.md)，验证结果和待办见 [状态与待办](docs/20-待办清单.md)。
+交接日期为 **2026-12-05**。当前应用版本为 **0.9.0**，由 Python 后端和 React 工作台组成。工作台通过引擎和产物创建节点，后端按职业执行。小导负责对话、编排和调度，预演台和剪辑台有各自的页面。
+
+**当前适合 Windows 单机定向内测。** 正式发布仍需完成桌面包重建、供应商视频通道复核，以及一次独立审片通过后的实际成片交付。当前工作树有已暂存和未暂存改动，最新 Git 提交为 `3b1117e`，从该提交重新检出无法复现本轮成果。接手前先看 `git status --short`，保留现有改动。 [运行指南](README.md) · [变更记录](CHANGELOG.md#未发布) · [上线验收底稿](outputs/_release-audit-20261205/上线验收报告.md)
+
+## 本轮已落地
+
+| 范围 | 当前行为 |
+| --- | --- |
+| 首页 | 五个分页点保留。滚轮或点击圆点时，下一屏从下方覆盖当前屏。系统开启减少动态效果时使用较短的翻页过渡。 |
+| TLS 与 CLI | 内置 GLM 恢复 TLS 证书校验。可用 `LITTLE_CREW_SSL_CA_BUNDLE` 补充受信任的 CA。同名模型和 TLS 告警输出到 stderr，`probe --json` 的 stdout 供机器读取。 |
+| 运行恢复 | 新启动的画布任务保存续跑范围和输入签名。服务重启后工作台显示「确认续跑」，重用仍有效的缓存。计划或参数变化时要求重新确认当前计划。同一中断任务仅接受一次续跑提交。 |
+| 工作台迁移 | 设置页可导出完整 ZIP，含画布、工作台媒体、系列资产、白模工程、节点缓存、运行记录和小导数据库。恢复到独立目录后导入画布清单，并重新配置模型连接。 |
+| 剪辑交付 | 剪辑台有「导出草稿」和「导出交付 MP4」。交付出口使用独立的合成前检查，并核对所用视频的内容摘要。节点有失败或阻塞时，运行会显示失败并保留已完成的结果。 |
+| 道具连续性 | 固定镜头数的计划识别剧本中唯一明确声明的道具，保持既有节点 ID，按命名身份复用系列资产。分镜驱动模式仍按镜头表中的道具身份编排。 |
+
+小导继续使用与画布相同的引擎运行接口。付费调度、计划版本校验和独立审片在本轮仍是实际执行条件。此前取消的系列全渠道预算与文本单次费用上限不属于本轮修复。 [部署与迁移](docs/21-部署与外部服务.md#工作台备份与恢复)
+
+## 两集实测
+
+实际使用 DeepSeek Flash 分镜、GPT Image 2.6 生图及本机 FFmpeg 生成可审的镜头片段。采用虚构剧本并独立保存，原有项目未参与测试。
+
+| 检查 | 结果与运行记录 |
+| --- | --- |
+| E01 | `a36606f5cea7` 产出 5 秒和 3 秒两镜，峰值 3 节点并发。分镜模型额外返回了镜头条目，固定计划实际执行两镜。首次 VLM 调用失败，交付被拦截。 |
+| E02 | `ecca6a4d6b3b` 产出两个 5 秒镜头，实际复用了 E01 的角色和场景。旧固定分支重新出了道具图，本轮已修复该分支，跨集道具复用已通过离线回归。 |
+| 定向返工与复审 | `01552ab0b08a` 仅重新生成 E01 第一镜的首帧，并与 E02 的工作重叠。E01 紧接返工的仅复用审片仍因上游缓存不匹配受阻。E02 的 MiMo 复审 `570f0b1ce58a` 实际抽检了 4 个画面，结果为需修改，未取得正式成片。 |
+| H3 图生视频 | `ac75ec39ba6b` 路由到 88api，参考图预上传返回 HTTP 403，未走到生成提交。 |
+| H3 文生视频 | `50cb4e749e53` 已提交且收到供应商完成状态，成片下载返回 HTTP 403，本机无交付件。重新测试前先查原任务和下载权限，原供应商任务引用留在测试目录的 `outputs/_workflow_media/_88api_jobs/`。 |
+
+当前工作台配置显示 Seedance 2.0、2.0 Fast、2.0 Mini、Seedance 2.5、Magi-2 和 MiniMax H3 均支持图片输入。Seedance 2.0 和 2.5 也支持参考视频。上述能力来自可选模型目录，其他 88api 模型尚未实测本次出错的参考图上传接口。 [隔离运行目录](outputs/_release-fixes-20261205/cloud-8e9823ea/)
+
+## 验证与发布物
+
+- 当前源码 **219 项 pytest、77 项 CLI 自检、55 项 HTTP 接口自检通过**。架构守卫、TypeScript 和 Vite 生产构建也已通过。 [pytest](outputs/_release-fixes-20261205/verified-pytest.log) · [CLI](outputs/_release-fixes-20261205/cli-recheck.log) · [HTTP](outputs/_release-fixes-20261205/api-surface-handoff.log) · [架构](outputs/_release-fixes-20261205/architecture-final.log)
+- 迁移演练把约 53 MB 的完整 ZIP 恢复到新目录，找回 4 段 MP4、系列资产和 5 条运行记录。回归另外验证了 SQLite、恢复后路径重定位、续跑去重和审片门禁。 [迁移演示包](outputs/_release-fixes-20261205/migration-smoke.zip) · [迁移演示目录](outputs/_release-fixes-20261205/migration-smoke-restored/)
+- npm 生产依赖扫描未报告漏洞。桌面构建环境的 pip 由 25.0.1 更新到 26.3，OSV 复扫 25 个已安装 Python 包未返回告警。该升级发生在本机打包环境，新机器建虚拟环境后仍需核对 pip 版本。 [Python 复扫记录](outputs/_release-fixes-20261205/python-dependency-audit-upgraded.json)
+- 最近生成的 Windows x64 ZIP 是 `20261205-172212-8c4d8c7b`，时间早于最后的固定镜数道具修复。上一轮便携包通过解包冷启动，这个 ZIP 的冷启动与恢复演练尚未单独记录。发给测试人员前应从当前源码重新构建，并用独立目录复测。 [最近的便携包](outputs/desktop/20261205-172212-8c4d8c7b/LittleCrew-Windows-x64.zip) · [构建日志](outputs/_release-fixes-20261205/windows-build.log)
+
+## 接手顺序
+
+1. 用当前工作树重建 Windows x64 包，验证冷启动、从 ZIP 恢复、浏览器画布导入和正式导出门禁。构建机可用仓库现有 wheelhouse。发布版从可追溯提交重建并签名。
+2. 在 88api 查 H3 原任务和素材访问权限。优先验证已有成片能否下载，再确认是否有必要发起新的付费生成。先用短镜头复测图生视频上传到下载的完整链路。
+3. 保留两集样本，复核 E01 局部重拍后上游缓存的复用问题，确认 E02 的需修改项得到处理。下一轮实际验收包括修订后复审、正式交付下载，以及真实云端固定镜数道具复用。
+4. 完整自检的最近一次全套记录仍是修复前基线。个别套件已重新通过，正式发布前需要在统一环境再跑完整自检。Docker 默认命令、对外鉴权和多人隔离仍有独立验收项。 [修复前全套记录](outputs/_release-audit-20261205/selfchecks.log) · [部署资料](docs/21-部署与外部服务.md)
+
+## 维护位置
 
 | 修改范围 | 维护位置 |
 | --- | --- |
 | 单集职业声明与执行入口 | `src/little_crew/agent/roles/`、`agent/roster.py` |
-| 画布可连线的产物及执行 | `contracts/workflow_contracts.json`、`node_workflow.py`、`node_workflow_roles.py` |
+| 引擎计划与分镜展开 | `contracts/engines.json`、`runtime/engine_canvas.py`、`frontend/src/features/canvas/ShowrunnerDialog.tsx` |
+| 画布连线、执行、产物缓存 | `contracts/workflow_contracts.json`、`runtime/node_workflow.py`、`runtime/node_workflow_roles.py` |
 | 既有整集任务及报告 | `runtime/episode.py`、`runtime/report_html.py`、`api/server.py` |
-| 外置程序启动、设置与凭据 | `api/local_services.py`、`api/settings.py`、`config.py` |
+| 外置程序、供应商与可选模型 | `api/local_services.py`、`api/provider_settings.py`、`runtime/canvas_models.py`、`config.py` |
+| 白模、视频、剪辑 | `runtime/blender/`、`runtime/video_operator.py`、`runtime/edit_timeline.py` 和对应制作台组件 |
+| 网页搜索与跨集素材 | `runtime/reference_search.py`、`runtime/series_assets.py`、`runtime/series_characters.py` |
 | 系列运行、场景资产与费用 | `tools/series_run.py`、`runtime/series_bible.py`、`runtime/series_budget.py` |
 | 页面、交互、媒体呈现 | `frontend/src/app/`、`frontend/src/features/`、`frontend/src/shared/` |
 

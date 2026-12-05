@@ -65,7 +65,7 @@ ARTIFACT_TITLES: dict[str, str] = {
     "episode.plan": "拍摄方案", "production.schedule": "排期",
     "script.draft": "剧本草稿", "script.final": "终稿剧本",
     "script.planning": "策划意见", "art.bible": "美术方案",
-    "scene.library": "场景设定", "scene.image": "场景概念图",
+    "scene.library": "场景设定", "scene.image": "场景参考图",
     "character.sheet": "角色设定", "character.anchor_set": "角色参考",
     "continuity.report": "场记报告", "continuity.sheet": "场记设定",
     "qc.report": "质检报告", "previs.layouts": "白模布局",

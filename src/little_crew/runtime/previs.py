@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory, mkdtemp
 from typing import Any, Mapping
 
 __all__ = [
@@ -65,7 +66,7 @@ def layout_to_spec(layout: Mapping[str, Any], *,
                    out_dir: str,
                    resolution: tuple[int, int] = DEFAULT_RESOLUTION,
                    fps: int = 24,
-                   form: str = "marker") -> tuple[dict[str, Any], list[str]]:
+                   form: str = "articulated") -> tuple[dict[str, Any], list[str]]:
     """布局 → Blender spec。返回 `(spec, warnings)`。
 
     **警告必须被调用方看到** —— 丢掉的角色、被忽略的字段都进 `warnings`。
@@ -74,7 +75,6 @@ def layout_to_spec(layout: Mapping[str, Any], *,
     shot = dict(layout.get("shot") or {})
     subs = list(layout.get("subjects") or ())
 
-    # ---- 角色：只保留一个，其余记下来 ----
     primary = subs[0] if subs else {}
     char = dict(_DEFAULT_CHARACTER)
     h = float(primary.get("height_cm") or 0) or 168.0
@@ -86,13 +86,9 @@ def layout_to_spec(layout: Mapping[str, Any], *,
                  "height_cm": float(s.get("height_cm") or 168.0),
                  **{key: float(s[key]) for key in ("elevation_m", "rotation_deg") if key in s}}
                 for i, s in enumerate(subs)]
-    if not subj_out:
+    if not subj_out and not layout.get("set"):
         warns.append("布局里没有 subjects —— 渲染器会拒绝")
 
-    # ---- 站位：既有脚本不能摆位置 ----
-    # 站位由 `subjects` 表达（`render_previs_simple.py` 按 x/z 摆人）
-
-    # ---- 运动：新范围不走路，只保留机位运动 ----
     move = str(shot.get("camera_movement") or "static")
     spec = {
         "outDir": str(out_dir),
@@ -105,7 +101,7 @@ def layout_to_spec(layout: Mapping[str, Any], *,
             "azimuth_deg": float(shot.get("azimuth_deg") or 0.0),
             "duration_sec": float(shot.get("duration_sec") or 3.0),
             "camera_movement": move,
-            # 新范围：不做角色路径（不需要姿态/走位细节）
+            # 旧脚本从 shot 读取 path，关节人偶从 motion 读取角色轨迹。
             "path": "stand",
         },
         "fps": int(fps),
@@ -116,7 +112,16 @@ def layout_to_spec(layout: Mapping[str, Any], *,
         # **场景道具**：地面由渲染器无条件画，这里只放剧本里的空间物件。
         # 与 subjects 共用同一套坐标（x = 左右，z = 离相机多远）。
         "set": list(layout.get("set") or ()),
+        **{key: layout[key] for key in ("placement", "referencePath") if key in layout},
     }
+    if layout.get("motion") is not None:
+        from little_crew.agent.roles.previs import PrevisReconstructionAgent
+
+        motion = PrevisReconstructionAgent.normalize_motion(layout["motion"], subj_out)
+        if form == "articulated":
+            spec["motion"] = motion
+        elif "aimHeight" in motion:
+            spec["aimHeight"] = motion["aimHeight"]
     return spec, warns
 
 
@@ -223,8 +228,11 @@ def render_layout(layout: Mapping[str, Any], *, blender: str,
         resolution = resolution or DEFAULT_RESOLUTION
         fps = fps or 24
 
-    spec, warns = layout_to_spec(layout, out_dir=str(out_dir),
-                                 resolution=resolution, fps=fps)
+    try:
+        spec, warns = layout_to_spec(layout, out_dir=str(out_dir),
+                                     resolution=resolution, fps=fps)
+    except (TypeError, ValueError) as exc:
+        return {"ok": False, "warnings": [], "reason": f"白模布局无效：{exc}"[:300]}
     if profile is not None:
         shot = spec.setdefault("shot", {})
         wanted = float(shot.get("duration_sec") or 0.0) or \
@@ -251,16 +259,14 @@ def render_layout(layout: Mapping[str, Any], *, blender: str,
     script_path = Path(script) if script else default_blender_script()
 
     try:
-        r = subprocess.run(
-            [blender, "--background", "--factory-startup",
-             "--python", str(script_path), "--", str(spec_path)],
-            capture_output=True, text=True, timeout=1800)
+        r = _run_blender(blender, script_path, spec_path, timeout=1800)
     except Exception as e:                                    # noqa: BLE001
         return {"ok": False, "warnings": warns,
                 "reason": f"Blender 调用失败：{type(e).__name__}: {e}"[:300]}
     if r.returncode != 0:
+        detail = (r.stderr or r.stdout or "").strip()[-300:]
         return {"ok": False, "warnings": warns,
-                "reason": f"Blender 失败（{r.returncode}）：{r.stderr[-300:]}"}
+                "reason": f"Blender 失败（{r.returncode}）：{detail}"}
     if "RENDER_DONE" not in (r.stdout or ""):
         return {"ok": False, "warnings": warns,
                 "reason": "Blender 没输出 RENDER_DONE —— 可能没渲出帧"}
@@ -280,24 +286,57 @@ def render_layout(layout: Mapping[str, Any], *, blender: str,
                               "warnings": warns, "reason": "", "frames": n,
                               "profile": prof_dict}
 
-    # ---- 第二遍：**给模型**的控制图（简化人形）----
-    #
-    # **为什么两遍**：A/B 实测（`alpha.107`）发现圆柱当 ControlNet 输入会把
-    # 人体压成"柱子形状的涂抹"。所以：
-    #   · 给人看 -> 圆柱（`previs.mp4` / `previs_first.png`）
-    #   · 给模型 -> 简化人形（`previs_control.png`）
-    # 同一份布局、同一个机位，**只换形体** —— 不引入新的不一致。
+    # 给 ControlNet 单独输出简化人形的控制图。
     if with_control:
         try:
             result["control"] = _render_control(
                 layout, blender=blender, out_dir=out_dir, script=script_path,
                 resolution=resolution, fps=fps)
         except Exception as e:                                # noqa: BLE001
-            warn = (f"控制图渲染失败（{type(e).__name__}: {e}）—— "
-                    f"仍可用圆柱首帧，但画质会差（见 SUMMARY.md）")
+            warn = f"控制图渲染失败（{type(e).__name__}: {e}），可用白模首帧作为参考。"
             result["warnings"] = list(warns) + [warn]
             result["control"] = ""
     return result
+
+
+def _run_blender(blender: str, script: Path, spec: Path, *, timeout: int) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [blender, "--background", "--factory-startup", "--python-exit-code", "1",
+         "--python", str(script), "--", str(spec)],
+        capture_output=True, encoding="utf-8", errors="replace", timeout=timeout)
+
+
+def save_blender_project(layouts: list[dict], *, blender: str, output_root: Path,
+                         resolution: tuple[int, int] = DEFAULT_RESOLUTION) -> Path:
+    """Save one editable Blender scene per shot, including reconstruction tracks when supplied."""
+    output_root.mkdir(parents=True, exist_ok=True)
+    name = f"layout-{layouts[0]['shotId']}.blend"
+    with TemporaryDirectory(dir=output_root) as staging:
+        directory = Path(staging)
+        project = directory / name
+        shots = []
+        for layout in layouts:
+            spec, _ = layout_to_spec(layout, out_dir="", resolution=resolution)
+            shots.append({**spec, "shotId": layout["shotId"]})
+        spec_path = directory / "project.json"
+        spec_path.write_text(json.dumps({"blendPath": str(project), "shots": shots}, ensure_ascii=False),
+                             encoding="utf-8")
+        try:
+            result = _run_blender(blender, default_blender_script(), spec_path, timeout=120)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValueError(f"无法创建 Blender 工程：{exc}") from exc
+        if result.returncode or not project.is_file() or not project.stat().st_size:
+            detail = (result.stderr or result.stdout or "Blender 未写入工程文件").strip()[-400:]
+            raise ValueError(f"无法创建 Blender 工程：{detail}")
+        destination = Path(mkdtemp(prefix="previs-", dir=output_root)) / name
+        project.replace(destination)
+    return destination
+
+
+def open_blender_project(project: Path, *, blender: str) -> None:
+    """Hand the saved file to a foreground Blender instance."""
+    subprocess.Popen([blender, "--disable-autoexec", str(project)], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def _render_control(layout: Mapping[str, Any], *, blender: str, out_dir: Path,
@@ -311,12 +350,10 @@ def _render_control(layout: Mapping[str, Any], *, blender: str, out_dir: Path,
     spec_path = cdir / "shot.json"
     spec_path.write_text(json.dumps(spec, ensure_ascii=False, indent=2),
                          encoding="utf-8")
-    r = subprocess.run(
-        [blender, "--background", "--factory-startup",
-         "--python", str(script), "--", str(spec_path)],
-        capture_output=True, text=True, timeout=900)
+    r = _run_blender(blender, script, spec_path, timeout=900)
     if r.returncode != 0 or "RENDER_DONE" not in (r.stdout or ""):
-        raise RuntimeError(f"Blender 失败：{r.stderr[-200:]}")
+        detail = (r.stderr or r.stdout or "").strip()[-200:]
+        raise RuntimeError(f"Blender 失败：{detail}")
     d = cdir / "gray"
     fs = sorted(d.glob(FRAME_GLOB))
     if not fs:

@@ -7,8 +7,9 @@
 | 目录 | 放什么 |
 | --- | --- |
 | `src/little_crew/` | **后端**：Python 包，包含职业、模型、编译、审查、运行时、CLI 和 API。 |
+| `src/little_crew/desktop/` 与 `tools/desktop/` | Windows 窗口、本机服务生命周期和便携包构建。静态产物通过托管入口加载。 |
 | `frontend/` | **前端**：单独构建的 React 应用。源码在 `src/`，公开演示素材在 `public/`，依赖和构建输出按忽略规则管理。 |
-| `contracts/` | **前后端唯一共享面**：`workflow_contracts.json`（职业 → 可接产物）。后端运行期、前端构建期各读一次，**不存副本**。 |
+| `contracts/` | **前后端共享契约**。`engines.json` 定义引擎、产物及模型预设，`workflow_contracts.json` 定义职业产物和连线，`role_params.json` 定义整集角色参数。以仓库契约为唯一维护源。 |
 | `config/` | 项目参数、供应商示例、模板与本机非敏感配置。 |
 | `assets/` | 产品运行、样例或交付所需素材（角色库 `assets/characters/`、画布演示帧 `assets/demo/`）。 |
 | `tests/` | 自动测试、架构守卫和全量套件入口。 |
@@ -30,8 +31,10 @@
 | 模型目录与自定义供应商 | Python 中的模型规格及 `config/providers.custom.json`。 |
 | 本机外置服务 | 设置页写入非敏感配置，路径按后端所在机器填写。部署的服务端点也可由环境配置提供。 |
 | 单集状态与产物 | 工作目录下的 `delivery/`、`report/` 等。API 任务索引默认在 `outputs/.api-runs`。 |
+| 工作台媒体与缓存 | 输出根下的 `_workflow_media/`、`_engine_cache/`。白模渲染媒体与工程位于各自的布局或任务目录。 |
+| 工作台系列资产 | 默认在输出根的 `frontend-series/<seriesKey>/` 维护系列记录，媒体可位于工作台媒体目录。 |
 | 系列运行 | 系列目录中维护 `series.json`、分集工作目录和运行汇总。 |
-| 工作台项目和画布 | 当前浏览器持久化项目与单集索引、草稿和布局。后端保存实际生成的媒体。 |
+| 工作台项目和画布 | 浏览器或桌面 WebView 配置目录持久化项目与单集索引、草稿和布局。两端可通过「工作台备份」迁移。后端保存生成媒体。 |
 
 本机建议使用一份项目虚拟环境。安装、启动和验证见 [README](README.md)。Windows 路径与端口发现见 [部署与外部服务](docs/21-部署与外部服务.md)。
 

@@ -54,7 +54,7 @@ def validate_image_profile(profile: object) -> dict[str, str]:
         raise ValueError("鉴权值前缀须使用 ASCII 字符。")
     render_body_template(result["bodyTemplate"], {
         "model": result["model"], "prompt": "测试提示", "negative_prompt": "", "width": 768,
-        "height": 1024, "size": "768x1024", "steps": 8, "seed": 1,
+        "height": 1024, "size": "768x1024", "steps": 8, "seed": 1, "reference_image": None, "reference_images": [],
     })
     return result
 
@@ -93,8 +93,10 @@ def image_service_choices() -> list[dict[str, str]]:
     for item in image_services()["items"]:
         service = f"http-image:{item['id']}"
         name, model = item["profile"]["name"], item["profile"]["model"]
-        choices.append({"id": service, "title": f"{name} · {model}" if model else name})
-        choices.extend({"id": f"{service}:{entry['id']}", "title": f"{name} · {entry['model']}"}
+        choices.append({"id": service, "title": f"{name} · {model}" if model else name,
+                        "provider": name, "menuTitle": model or name})
+        choices.extend({"id": f"{service}:{entry['id']}", "title": f"{name} · {entry['model']}",
+                        "provider": name, "menuTitle": entry["model"]}
                        for entry in item.get("models", []))
     return choices
 
@@ -120,3 +122,12 @@ def local_image_backend(service_id: str = "", model_id: str = "") -> Backend:
                    request_model=profile["model"], body_template=profile["bodyTemplate"],
                    response_path=profile["responsePath"], response_b64_path=profile["responseB64Path"],
                    is_local_by_default=True, notes=profile["name"])
+
+
+def select_image_backend(model: object) -> Backend:
+    selection = re.fullmatch(IMAGE_SELECTION, model) if isinstance(model, str) else None
+    if selection:
+        return local_image_backend(selection[1], selection[2] or "")
+    if model not in (None, "", "z-image-turbo"):
+        raise ValueError("请选择设置中登记的出图模型。")
+    return local_image_backend()

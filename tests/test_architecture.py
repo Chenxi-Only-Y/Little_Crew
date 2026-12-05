@@ -72,6 +72,7 @@ LAYER_ORDER: list[str] = [
     "runtime",      # 4 执行层：通道实现、队列、缓存、检查点、GPU 调度
     "api",          # 5 对外接口
     "cli",          # 5 命令行
+    "desktop",      # 6 Windows 桌面宿主
 ]
 
 #: 未分层的顶层文件（包根的直接成员）。它们不属于任何"层"，

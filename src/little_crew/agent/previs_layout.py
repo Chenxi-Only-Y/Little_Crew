@@ -61,6 +61,7 @@ SHOT_COVER: dict[str, float] = {
 
 #: 视线落点高度比例（相对主体身高）。与 Blender 侧一致。
 FOCUS_RATIO: float = 0.55
+FOCUS_BY_SIZE = {"medium": .75, "medium_close": .82, "close": .89, "extreme_close": .91}
 
 #: 默认主体身高（m）。缺 `height_cm` 时用它 —— 但**用了就要在 issue 里说明**。
 DEFAULT_HEIGHT_M: float = 1.68
@@ -134,7 +135,7 @@ def camera_from_shot(shot: Mapping[str, Any], *,
     dist = (cover / 2) / math.tan(fov_v / 2)
     ang = math.radians(float(shot.get("angle_deg") or 0.0))
     azim = math.radians(float(shot.get("azimuth_deg") or 0.0))
-    focus = (0.0, 0.0, FOCUS_RATIO * float(subject_h))
+    focus = (0.0, 0.0, FOCUS_BY_SIZE.get(size, FOCUS_RATIO) * float(subject_h))
     pos = (focus[0] + math.sin(azim) * dist,
            focus[1] - math.cos(azim) * dist,
            focus[2] + math.sin(ang) * dist)
@@ -211,7 +212,8 @@ def validate_layout(layout: Mapping[str, Any], *,
                             "没有镜头参数（shot）—— 无法推算取景",
                             "补 shot_size / lens_mm / angle_deg / azimuth_deg"))
         return LayoutCheck(Verdict.ESCALATE, tuple(issues))
-    if not subjects:
+    placement = layout.get("placement")
+    if not subjects and not (placement and layout.get("set")):
         issues.append(Issue("no-subject", "blocker", sid,
                             "没有任何角色 —— 白模无法表达位置",
                             "至少给一个 subjects 条目"))
@@ -227,9 +229,10 @@ def validate_layout(layout: Mapping[str, Any], *,
     heights = [float(s.get("height_cm") or 0) / 100.0 for s in subjects]
     known_h = [h for h in heights if h > 0]
     if not known_h:
-        issues.append(Issue("no-height", "major", sid,
-                            "所有角色都没给身高 —— 取景按默认算，可能偏",
-                            "补 height_cm"))
+        if subjects:
+            issues.append(Issue("no-height", "major", sid,
+                                "所有角色都没给身高 —— 取景按默认算，可能偏",
+                                "补 height_cm"))
         subject_h = DEFAULT_HEIGHT_M
     else:
         subject_h = max(known_h)
@@ -245,6 +248,12 @@ def validate_layout(layout: Mapping[str, Any], *,
     dist = cam["distance"]
     for s in subjects:
         z = float(s.get("z") or dist)
+        x = float(s.get("x") or 0)
+        if placement:
+            basis_distance = placement["distance"]
+            yaw = math.radians(placement["azimuth_deg"] - float(shot.get("azimuth_deg") or 0))
+            world_depth = float(s.get("z") or basis_distance) - basis_distance
+            x, z = x * math.cos(yaw) - world_depth * math.sin(yaw), dist + x * math.sin(yaw) + world_depth * math.cos(yaw)
         who = str(s.get("who") or "?")
         if z <= 0:
             issues.append(Issue("behind-camera", "blocker", who,
@@ -257,7 +266,7 @@ def validate_layout(layout: Mapping[str, Any], *,
                                 f"{dist:.1f}m —— 会小得像远景",
                                 f"把 z 收到 {dist*0.7:.1f}~{dist*1.3:.1f}m，"
                                 f"或改用更大的景别"))
-        p = project_subject(dict(s, z=z), cam, aspect=aspect)
+        p = project_subject(dict(s, x=x, z=z), cam, aspect=aspect)
         if "error" in p:
             issues.append(Issue("project-failed", "blocker", who,
                                 str(p["error"]), "检查 z 与相机参数"))

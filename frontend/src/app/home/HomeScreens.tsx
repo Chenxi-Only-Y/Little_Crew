@@ -1,7 +1,8 @@
-import { ArrowUpRight, Clapperboard, FileText, Film, Layers3, ListChecks, MapPin, Play, Workflow } from "lucide-react";
+import { ArrowUpRight, Clapperboard, FileText, Film, Layers3, ListChecks, MapPin, Workflow } from "lucide-react";
 import { useState } from "react";
 import { roles } from "../../features/crew/roles";
 import { Button } from "../../shared/ui/primitives";
+import { openWorkspaceLocation, useWorkspaceLocation, withOpenDirector } from "../AppNavigation";
 
 const featuredRoles = [
   { id: "screenwriter", icon: FileText, preview: "/demo/scene-2.jpg", alt: "深夜长椅的场景参考" },
@@ -12,12 +13,13 @@ const featuredRoles = [
 
 const productionSteps = [
   { icon: FileText, title: "导入剧本", description: "粘贴或上传剧本，为这一集设置集号。" },
-  { icon: Workflow, title: "安排职业", description: "按需把职业插件拖进本集画布。" },
+  { icon: Workflow, title: "编排引擎", description: "从剧本自动编排，或在画布上新建和连接节点。" },
   { icon: Layers3, title: "跟进制作", description: "运行本集，查看任务进度与交付产物。" },
   { icon: Film, title: "检查交付", description: "在画布内播放成片，需要时下载。" },
 ];
 
 export function HomeScreens() {
+  const workspaceHref = withOpenDirector("/workspace", useWorkspaceLocation());
   const [activeRole, setActiveRole] = useState(featuredRoles[1]);
 
   return <>
@@ -50,7 +52,7 @@ export function HomeScreens() {
       <div className="home-screen-inner">
         <header className="home-screen-heading" data-home-reveal="section">
           <h2 id="crew-title">按这一集的需要组队</h2>
-          <p>每个职业都是独立节点。点选查看职责，进入工作台即可把职业拖入画布。</p>
+          <p>点选查看编剧、场景、分镜和审片的职责。工作台用引擎节点把它们的产物串起来。</p>
         </header>
         <div className="home-crew-layout">
           <div className="home-crew-list" role="group" aria-label="示例职业">
@@ -90,14 +92,17 @@ export function HomeScreens() {
     </section>
 
     <section id="try" className="home-screen home-finale" aria-labelledby="try-title" tabIndex={-1} data-home-screen>
-      <img className="home-finale-art" src="/demo/scene-2.jpg" alt="《最后一班》中雨后的长椅与路灯" loading="lazy" />
-      <div className="home-screen-inner home-finale-copy">
-        <header data-home-reveal="section">
-          <p className="home-finale-label"><Play size={14} aria-hidden="true" />示例剧集</p>
+      <div className="home-screen-inner">
+        <header className="home-screen-heading" data-home-reveal="section">
           <h2 id="try-title">最后一班</h2>
-          <p>打开一集已经完成的示例，移动一个职业节点，再从画布里播放成片。</p>
+          <p>打开一集已经完成的示例，从画布里查看制作产物和播放成片。</p>
+          <Button asChild variant="primary" className="home-action-primary"><a href={workspaceHref} onClick={event => {
+            if (workspaceHref === "/workspace" || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+            event.preventDefault();
+            openWorkspaceLocation(workspaceHref);
+          }}>打开工作台 <ArrowUpRight size={16} /></a></Button>
         </header>
-        <Button asChild variant="primary"><a href="/workspace?sample=demo-last-train">打开示例画布 <ArrowUpRight size={17} /></a></Button>
+        <img className="home-finale-art" src="/demo/scene-2.jpg" alt="《最后一班》中雨后的长椅与路灯" loading="lazy" />
       </div>
     </section>
   </>;

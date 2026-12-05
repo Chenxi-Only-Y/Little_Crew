@@ -10,15 +10,26 @@
     "preview": "vite preview --host 127.0.0.1"
   },
   "dependencies": {
+    "@aora-bot/react": "0.3.0",
+    "@fortawesome/fontawesome-svg-core": "^6.7.2",
+    "@fortawesome/free-solid-svg-icons": "^6.7.2",
+    "@fortawesome/react-fontawesome": "^0.2.6",
     "@radix-ui/react-dialog": "^1.1.15",
+    "@radix-ui/react-slider": "^1.4.7",
     "@radix-ui/react-slot": "^1.2.3",
     "@radix-ui/react-tabs": "^1.1.13",
     "@tanstack/react-query": "^5.88.0",
     "@xyflow/react": "^12.8.4",
+    "clsx": "^2.1.1",
+    "deep-agent-base-ui": "npm:@base-ui/react@^1.8.0",
+    "deep-agent-lucide": "npm:lucide-react@^1.43.0",
+    "gsap": "^3.12.7",
     "lucide-react": "^0.511.0",
-    "react": "^19.1.1",
-    "react-dom": "^19.1.1",
-    "react-resizable-panels": "^3.0.6"
+    "react": "^19.3.1",
+    "react-circular-progressbar": "^2.2.0",
+    "react-dom": "^19.3.1",
+    "react-resizable-panels": "^3.0.6",
+    "tailwind-merge": "^3.7.1"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.13",

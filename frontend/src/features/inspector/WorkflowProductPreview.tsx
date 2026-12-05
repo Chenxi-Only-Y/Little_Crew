@@ -1,9 +1,10 @@
-import { Download, FileText } from "lucide-react";
+import { useId, useState } from "react";
+import { Download, FileText, ZoomIn, ZoomOut } from "lucide-react";
 import type { NodeWorkflowResult } from "../../shared/api/client";
 import { MediaPreview } from "../../shared/media/MediaPreview";
 import type { BoardItem } from "../../shared/workspace";
 import { statusLabel } from "../../shared/workspace";
-import { workflowArtifact } from "../canvas/workflowArtifact";
+import { workflowArtifact, type WorkflowArtifactView } from "../canvas/workflowArtifact";
 import { workflowClip } from "../canvas/nodeWorkflow";
 import { firstFrameDesigner } from "../canvas/workflowContracts";
 
@@ -11,11 +12,44 @@ const frameSources: Record<string, string> = {
   sample: "采用示例图", linked: "采用上游图片", uploaded: "采用上传图片", generated: "由出图服务生成",
 };
 
-export function WorkflowProductPreview({ item, result, full = false }: {
-  item: BoardItem; result?: NodeWorkflowResult["nodes"][string]; full?: boolean;
+export type TextEditField = { id: string; label: string; value: string };
+type TextDraft = {
+  fields: TextEditField[];
+  changes: Record<string, string>;
+  disabled: boolean;
+  onChange: (field: TextEditField, value: string) => void;
+};
+
+const rowPaths: Record<string, string[]> = {
+  "script.draft": ["scenes"], "script.final": ["scenes"], "script.planning": ["sections"],
+  "scene.library": ["scenes"], "art.bible": ["scenes"], "episode.plan": ["scenes"], "lighting.plan": ["scenes"],
+  "shot.list": ["shots"], "character.sheet": ["sheets"], "production.schedule": ["riskShots"],
+  "post.plan": ["transitions", "sequence"],
+};
+
+function groupTextFields(fields: TextEditField[], rowPath: string[] | undefined, rowCount: number) {
+  const rows = new Map<number, TextEditField[]>();
+  const document: TextEditField[] = [];
+  for (const field of fields) {
+    const path = JSON.parse(field.id) as Array<string | number>;
+    const index = rowPath && path[rowPath.length];
+    if (rowPath && typeof index === "number" && index < rowCount && rowPath.every((part, i) => path[i] === part)) {
+      const group = rows.get(index) ?? [];
+      group.push(field);
+      rows.set(index, group);
+    } else {
+      document.push(field);
+    }
+  }
+  return { rows, document };
+}
+
+export function WorkflowProductPreview({ item, result, full = false, mediaOnCanvas = false, editor }: {
+  item: BoardItem; result?: NodeWorkflowResult["nodes"][string]; full?: boolean; mediaOnCanvas?: boolean; editor?: TextDraft;
 }) {
   const clip = workflowClip(result);
   const view = workflowArtifact(result);
+  const [zoom, setZoom] = useState(1);
   const imageMeta = result?.value as { scene?: { space?: string }; sheet?: { name?: string; promptFragment?: string };
     shot?: { description?: string; shotId?: string }; frameSource?: string; shotNumber?: number } | undefined;
   const mediaUrl = item.media?.video || item.media?.image || item.workflowAudio;
@@ -26,12 +60,27 @@ export function WorkflowProductPreview({ item, result, full = false }: {
         : item.workflowFrame?.startsWith("demo:") ? "示例图片" : item.workflowFrame ? "上传图片" : undefined].filter(Boolean).join(" · ")
     : undefined;
   if (mediaUrl) return <div className={`workflow-media-preview${full ? " workflow-media-preview--full" : ""}`}>
-    {item.media ? <MediaPreview key={mediaUrl} media={item.media} eager={full} />
-      : <audio key={mediaUrl} src={mediaUrl} controls preload="metadata" aria-label={item.title} />}
+    {!mediaOnCanvas && (item.media ? full && item.media.image && !item.media.video ? <>
+      <div className="workflow-image-stage" tabIndex={0} aria-label="图片预览，可滚动查看放大的图片">
+        <img src={item.media.image} alt={item.media.alt} style={zoom > 1 ? { width: `${zoom * 100}%` } : undefined}
+          onDoubleClick={() => setZoom(value => value > 1 ? 1 : 2)} draggable={false} />
+      </div>
+      <div className="workflow-image-zoom" role="group" aria-label="图片缩放">
+        <button type="button" className="button button--ghost icon-button" aria-label="缩小图片" disabled={zoom <= 1}
+          onClick={() => setZoom(value => Math.max(1, value - .5))}><ZoomOut size={16} /></button>
+        <button type="button" className="button button--ghost" aria-label="重置图片缩放" onClick={() => setZoom(1)}>
+          {zoom === 1 ? "适应窗口" : `${zoom * 100}%`}
+        </button>
+        <button type="button" className="button button--ghost icon-button" aria-label="放大图片" disabled={zoom >= 3}
+          onClick={() => setZoom(value => Math.min(3, value + .5))}><ZoomIn size={16} /></button>
+      </div>
+    </> : <MediaPreview key={mediaUrl} media={item.media} eager={full} />
+      : <audio key={mediaUrl} src={mediaUrl} controls preload="metadata" aria-label={item.title} />)}
     <div className="workflow-media-caption">
-      <span>{clip ? [clip.shotNumber && `镜头 ${clip.shotNumber}`, `${clip.seconds.toFixed(2)} 秒`, `${clip.fps} FPS`].filter(Boolean).join(" · ")
+      <span>{clip ? [clip.shotNumber && `镜头 ${clip.shotNumber}`, `${clip.seconds.toFixed(2)} 秒`, `${clip.fps} FPS`,
+        clip.previsReference && "已采用白模运镜"].filter(Boolean).join(" · ")
         : frameDetails || imageMeta?.sheet?.name || item.label}</span>
-      <a className="button button--ghost" download href={mediaUrl} aria-label="下载产物"><Download size={14} />下载</a>
+      {!mediaOnCanvas && <a className="button button--ghost" download href={mediaUrl} aria-label="下载产物"><Download size={14} />下载</a>}
     </div>
     {(imageMeta?.scene?.space || imageMeta?.shot?.description || imageMeta?.sheet?.promptFragment) && <p>
       {imageMeta.scene?.space || imageMeta.shot?.description || imageMeta.sheet?.promptFragment}
@@ -48,19 +97,31 @@ export function WorkflowProductPreview({ item, result, full = false }: {
     {full && result?.value != null && <RawResult value={result.value} />}
   </div>;
 
+  const type = result?.type || item.artifactType || "";
+  const isScript = type === "script.final" || type === "script.draft";
+  const editFields = editor && groupTextFields(editor.fields, rowPaths[type], view?.rows.length || (isScript ? Infinity : 0));
+  if (full && isScript && (view?.rows.length || editFields?.rows.size)) {
+    return <ScriptReader rows={view?.rows.length ? view.rows : Array.from(editFields?.rows.keys() ?? [], index => ({
+      title: `第 ${index + 1} 场 · 场景`,
+    }))} editor={editor} fields={editFields} />;
+  }
   if (view) {
     const largest = Math.max(1, ...view.rows.map(row => row.seconds ?? 0));
     return <div className="workflow-product-view">
       {!!view.metrics.length && <dl className="workflow-result-metrics">{view.metrics.map(({ value, label }) =>
         <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>}
       {view.note && <p className="workflow-result-note">{view.note}</p>}
-      {!!view.rows.length && <ol className="workflow-result-rows">{view.rows.map((row, i) =>
-        <li key={i} data-tone={row.tone}>
+      {editor && editFields && <InlineFields editor={editor} fields={editFields.document} />}
+      {!!view.rows.length && <ol className="workflow-result-rows">{view.rows.map((row, i) => {
+        const fields = editFields?.rows.get(i);
+        return <li key={i} data-tone={row.tone}>
           <div className="workflow-result-row-heading">
             <strong>{row.title}</strong>
             {row.seconds !== undefined && <span>{row.seconds} 秒</span>}
           </div>
-          {row.detail && <p>{row.detail}</p>}
+          {editor && fields?.length ? <InlineFields editor={editor} fields={fields} />
+            : row.detail && (full ? <div className="workflow-result-paragraphs">{row.detail.split(/\n+/).filter(part => part.trim()).map((part, index) =>
+            <p key={index}>{part}</p>)}</div> : <p>{row.detail}</p>)}
           {!!row.positions?.length && <div className="workflow-blocking-layout" aria-label="预演站位">
             {row.positions.map((point, index) => <span key={index} title={point.name} style={{ left: `${point.x}%`, top: `${point.y}%` }}>
               {point.name}
@@ -70,15 +131,79 @@ export function WorkflowProductPreview({ item, result, full = false }: {
           {row.seconds !== undefined && <div className="workflow-shot-duration" aria-hidden="true">
             <i style={{ width: `${row.seconds / largest * 100}%` }} />
           </div>}
-        </li>)}</ol>}
+        </li>;
+      })}</ol>}
       <RawResult value={result?.value} />
     </div>;
   }
+  if (editor && editFields?.document.length) return <div className="workflow-product-view">
+    <InlineFields editor={editor} fields={editFields.document} />
+  </div>;
+  if (typeof result?.value === "string" && result.value.trim()) return <p className="workflow-text-preview">{result.value}</p>;
   if (item.document?.trim()) return <p className="workflow-text-preview">{item.document}</p>;
   return <div className="workflow-empty-result"><FileText size={23} />
     <strong>{result?.error ? statusLabel[item.status] : "产物将在运行后显示"}</strong>
     {result?.error && <p>{result.error}</p>}
   </div>;
+}
+
+const scenePrefix = /^第\s*\d+\s*场\s*·\s*/;
+
+function ScriptReader({ rows, editor, fields }: {
+  rows: WorkflowArtifactView["rows"]; editor?: TextDraft; fields?: ReturnType<typeof groupTextFields>;
+}) {
+  const readerId = useId();
+  const indexed = rows.length > 1;
+  const scenes = rows.map((row, index) => {
+    const sceneFields = fields?.rows.get(index) ?? [];
+    const heading = sceneFields.find(field => field.id === JSON.stringify(["scenes", index, "heading"]));
+    const body = sceneFields.find(field => field.id === JSON.stringify(["scenes", index, "text"]));
+    const name = (heading && (editor?.changes[heading.id] ?? heading.value).trim()) || row.title.replace(scenePrefix, "");
+    return { row, heading, body, name, extras: sceneFields.filter(field => field !== heading && field !== body) };
+  });
+  return <div className={indexed ? "workflow-script" : "workflow-script workflow-script--single"}>
+    {indexed && <nav aria-label="剧本场次" className="workflow-script-index">
+      <span>{rows.length} 场</span>
+      {scenes.map(({ row, name }, index) => <button key={index} type="button" title={name} aria-label={(row.title.match(scenePrefix)?.[0] ?? "") + name}
+        onClick={() => document.getElementById(`${readerId}-${index}`)?.scrollIntoView({ block: "start" })}>
+        <span aria-hidden="true">{String(index + 1).padStart(2, "0")}</span>
+        <span aria-hidden="true">{name}</span>
+      </button>)}
+    </nav>}
+    <div className="workflow-script-pages">
+      {editor && fields && <InlineFields editor={editor} fields={fields.document} />}
+      {scenes.map(({ row, heading, body, name, extras }, index) => <section className="workflow-script-scene" key={index} id={`${readerId}-${index}`}>
+        {editor && heading ? <h3 className="workflow-script-edit-heading">
+          <span>{row.title.match(scenePrefix)?.[0]}</span>
+          <input className="workflow-inline-text" type="text" aria-label={heading.label} placeholder={name} maxLength={300}
+            value={editor.changes[heading.id] ?? heading.value} disabled={editor.disabled}
+            onChange={event => editor.onChange(heading, event.currentTarget.value)} />
+        </h3> : <h3>{row.title}</h3>}
+        {editor && body ? <InlineField editor={editor} field={body} showLabel={false} />
+          : row.detail?.split(/\n+/).filter(part => part.trim()).map((part, number) => <p key={number}>{part}</p>)}
+        {editor && <InlineFields editor={editor} fields={extras} />}
+        {!!row.tags?.length && <ul aria-label="场景标签" className="workflow-result-tags">
+          {row.tags.map((tag, number) => <li key={number}>{tag}</li>)}
+        </ul>}
+      </section>)}
+    </div>
+  </div>;
+}
+
+function InlineFields({ editor, fields }: { editor: TextDraft; fields: TextEditField[] }) {
+  return fields.length > 0 && <div className="workflow-inline-fields">
+    {fields.map(field => <InlineField key={field.id} editor={editor} field={field} />)}
+  </div>;
+}
+
+function InlineField({ editor, field, showLabel = true }: { editor: TextDraft; field: TextEditField; showLabel?: boolean }) {
+  const value = editor.changes[field.id] ?? field.value;
+  return <label className="workflow-inline-field">
+    {showLabel && <span>{field.label}</span>}
+    <textarea className="workflow-inline-text" aria-label={field.label}
+      value={value} rows={Math.min(14, Math.max(2, value.split("\n").length + Math.floor(value.length / 42)))}
+      maxLength={12000} disabled={editor.disabled} onChange={event => editor.onChange(field, event.currentTarget.value)} />
+  </label>;
 }
 
 function RawResult({ value }: { value: unknown }) {

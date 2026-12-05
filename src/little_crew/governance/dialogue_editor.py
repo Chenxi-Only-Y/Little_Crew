@@ -71,7 +71,7 @@ TAIL_PAUSE = 0.18
 LONG_LINE = 12
 
 
-def segments(line: str, *, long_line: int = LONG_LINE) -> list[dict]:
+def segments(line: str, *, long_line: int = LONG_LINE, max_length: int | None = None) -> list[dict]:
     """把一句台词切成**可分的语段**，每段带"后面停多久"。
 
     返回 `[{"text": "...", "pause": 0.35}, ...]` —— 最后一段 `pause=0`。
@@ -83,11 +83,8 @@ def segments(line: str, *, long_line: int = LONG_LINE) -> list[dict]:
     buf = ""
     for ch in text:
         buf += ch
-        if ch in _BREAKS:
-            # 逗号/顿号只在"这一句已经够长"时才切，否则继续攒
-            if ch in "，、：":
-                if len(buf) < long_line:
-                    continue
+        clause = ch in _BREAKS and (ch not in "，、：" or len(buf) >= long_line)
+        if clause or (max_length and len(buf) >= max_length):
             out.append(buf.strip())
             buf = ""
     if buf.strip():
@@ -162,9 +159,9 @@ def advise(line: str, shot_seconds: float, *, tolerance: float = 0.5) -> dict:
             "shotSeconds": round(shot, 2), "delta": diff, "advice": adv}
 
 
-def speech_plan(line: str, shot_seconds: float = 0.0) -> dict:
+def speech_plan(line: str, shot_seconds: float = 0.0, *, max_length: int | None = None) -> dict:
     """给合成层的完整计划：几段、每段文字、每段后停多久。"""
-    segs = segments(line)
+    segs = segments(line, max_length=max_length)
     tail = TAIL_PAUSE if segs else 0.0
     return {"kind": "dialogue.plan", "segments": segs,
             "totalPause": round(sum(s["pause"] for s in segs), 2),

@@ -3,19 +3,21 @@ from __future__ import annotations
 
 import math
 import re
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Mapping
 
 from little_crew.agent.previs_layout import SHOT_COVER, validate_layout
-from little_crew.runtime.node_workflow_media import publish_media
+from little_crew.ir.shot_lexicon import CAMERA_MOVES
+from little_crew.runtime.node_workflow_media import FRAME_ID, media_path, publish_media
 
 _SHOT_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
 _CAMERA_FIELDS = {
     "lens_mm": (12, 300), "azimuth_deg": (-180, 180),
     "angle_deg": (-80, 80), "duration_sec": (0.1, 30),
 }
-_MOVES = {"static", "dolly_in", "push_in", "dolly_out", "truck_left", "truck_right"}
+_MOVES = {*CAMERA_MOVES, "dolly_in", "dolly_out"}
 
 
 def _number(value: Any, low: float, high: float, field: str) -> float:
@@ -24,9 +26,24 @@ def _number(value: Any, low: float, high: float, field: str) -> float:
     return float(value)
 
 
+def _props(items: Any) -> list[dict]:
+    if not isinstance(items, list) or len(items) > 64 or not all(isinstance(item, dict) for item in items):
+        raise ValueError("每镜最多可摆放 64 个场景物件")
+    return [{
+        "label": str(item.get("label") or "道具")[:80],
+        "x": _number(item.get("x", 0), -60, 60, "道具左右位置"),
+        "z": _number(item.get("z", 0), 0, 120, "道具进深"),
+        **{key: _number(item.get(key, default), 0.01, 60, "道具尺寸")
+           for key, default in (("w", 0.5), ("d", 0.3), ("h", 1))},
+        **{key: _number(item[key], low, high, label) for key, low, high, label in (
+            ("elevation_m", -20, 40, "道具高度"), ("rotation_deg", -180, 180, "道具朝向"),
+        ) if key in item},
+    } for item in items]
+
+
 def edit_layout(source: Mapping[str, Any], edit: Mapping[str, Any]) -> dict:
     """Apply only the fields the canvas editor owns."""
-    if not isinstance(edit, dict) or not set(edit) <= {"shot", "subjects"}:
+    if not isinstance(edit, dict) or not set(edit) <= {"shot", "subjects", "set", "placement", "referenceImage"}:
         raise ValueError("白模编辑参数无效")
     shot = dict(source["shot"])
     patch = edit.get("shot", {})
@@ -55,37 +72,77 @@ def edit_layout(source: Mapping[str, Any], edit: Mapping[str, Any]) -> dict:
                 ) if key in actor},
             })
     layout = {**source, "shot": shot, "subjects": subjects}
+    if "set" in edit:
+        layout["set"] = _props(edit["set"])
+    if "placement" in edit:
+        placement = edit["placement"]
+        if not isinstance(placement, dict) or set(placement) != {"azimuth_deg", "distance"}:
+            raise ValueError("场景基准无效")
+        layout["placement"] = {
+            "azimuth_deg": _number(placement["azimuth_deg"], -180, 180, "场景基准方位"),
+            "distance": _number(placement["distance"], 0.01, 500, "场景基准距离"),
+        }
+    if "referenceImage" in edit:
+        reference = edit["referenceImage"]
+        if not isinstance(reference, str) or reference and (
+                not reference.startswith("/v1/workflow-media/") or
+                not FRAME_ID.fullmatch(reference.removeprefix("/v1/workflow-media/"))):
+            raise ValueError("请选择当前工作台可用的场景参考图")
+        layout["referenceImage"] = reference
     return {**layout, **validate_layout(layout).as_dict()}
+
+
+def _canvas_layout(source: Any) -> dict:
+    if not isinstance(source, dict) or not isinstance(source.get("shotId"), str) or not _SHOT_ID.fullmatch(source["shotId"]):
+        raise ValueError("请选择有效的白模镜头")
+    shot = source.get("shot")
+    if not isinstance(shot, dict):
+        raise ValueError("镜头缺少机位参数")
+    camera = {key: shot[key] for key in (*_CAMERA_FIELDS, "shot_size", "camera_movement") if key in shot}
+    if isinstance(camera.get("camera_movement"), str) and camera["camera_movement"] not in _MOVES:
+        camera["camera_movement"] = "static"
+    return edit_layout(
+        {"shotId": source["shotId"], "shot": {}, "reason": str(source.get("reason") or "")[:1000],
+         **({"motion": source["motion"]} if "motion" in source else {})},
+        {"shot": camera, "subjects": source.get("subjects", []), "set": source.get("set") or [],
+         **{key: source[key] for key in ("placement", "referenceImage") if key in source}},
+    )
+
+
+def create_and_open_project(body: Mapping[str, Any], output_root: Path) -> dict:
+    from little_crew.config import blender_executable
+    from little_crew.runtime.previs import open_blender_project, save_blender_project
+    from little_crew.runtime.previs_http import blender_ready
+
+    raw_layouts = body.get("layouts")
+    if not isinstance(raw_layouts, list) or not 1 <= len(raw_layouts) <= 128:
+        raise ValueError("请选择 1–128 个白模镜头")
+    layouts = [_canvas_layout(layout) for layout in raw_layouts]
+    for layout in layouts:
+        if reference := layout.get("referenceImage"):
+            media_root = (output_root.parent / "_workflow_media").resolve()
+            try:
+                layout["referencePath"] = str(media_path(media_root, reference))
+            except ValueError:
+                pass  # Stale reference files should not block exporting the geometry.
+    if len({layout["shotId"] for layout in layouts}) != len(layouts):
+        raise ValueError("白模工程中的镜头编号须唯一")
+    blender = blender_executable() or shutil.which("blender") or ""
+    if not blender_ready(blender):
+        raise ValueError("请先在「设置 → 外置服务」中配置本机 Blender，然后从现有布局创建工程。")
+    project = save_blender_project(layouts, blender=blender, output_root=output_root)
+    try:
+        open_blender_project(project, blender=blender)
+    except OSError:
+        return {"path": str(project), "opened": False}
+    return {"path": str(project), "opened": True}
 
 
 def render_preview(body: Mapping[str, Any], media_root: Path) -> dict:
     from little_crew.config import blender_endpoint, blender_executable
     from little_crew.runtime.previs import render_layout
 
-    source = body.get("layout")
-    if not isinstance(source, dict) or not isinstance(source.get("shotId"), str) or not _SHOT_ID.fullmatch(source["shotId"]):
-        raise ValueError("请选择有效的白模镜头")
-    shot = source.get("shot")
-    if not isinstance(shot, dict):
-        raise ValueError("镜头缺少机位参数")
-    props = source.get("set") or []
-    if not isinstance(props, list) or len(props) > 64 or not all(isinstance(item, dict) for item in props):
-        raise ValueError("白模道具布局无效")
-    clean_props = [{
-        "label": str(item.get("label") or "道具")[:80],
-        "x": _number(item.get("x", 0), -60, 60, "道具左右位置"),
-        "z": _number(item.get("z", 0), 0, 120, "道具离机位距离"),
-        **{key: _number(item.get(key, default), 0.01, 60, "道具尺寸")
-           for key, default in (("w", 0.5), ("d", 0.3), ("h", 1))},
-    } for item in props]
-    camera = {key: shot[key] for key in (*_CAMERA_FIELDS, "shot_size", "camera_movement") if key in shot}
-    if isinstance(camera.get("camera_movement"), str) and camera["camera_movement"] not in _MOVES:
-        camera["camera_movement"] = "static"
-    layout = edit_layout(
-        {"shotId": source["shotId"], "shot": {}, "reason": str(source.get("reason") or "")[:1000],
-         "set": clean_props},
-        {"shot": camera, "subjects": source.get("subjects", [])},
-    )
+    layout = _canvas_layout(body.get("layout"))
     blockers = [i for i in layout.get("issues", []) if i.get("severity") == "blocker"]
     if blockers:
         message = blockers[0].get("message") or blockers[0].get("detail") or "白模布局未通过检查"

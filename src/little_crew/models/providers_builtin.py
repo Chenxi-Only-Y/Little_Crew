@@ -24,6 +24,30 @@ VENDORS["zai"] = Vendor(id="zai", display_name="智谱 AI (Z.AI)",
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
+
+
+def api_88_origin(base_url: str) -> str | None:
+    url = urlsplit(base_url)
+    if (url.scheme != "https" or url.path.rstrip("/") not in ("", "/v1")
+            or url.query or url.fragment):
+        return None
+    if url.netloc in {"88api.ai", "www.88api.ai", "api.88api.ai"}:
+        return "https://api.88api.ai"
+    if url.netloc == "us.88api.ai":
+        return "https://us.88api.ai"
+    return None
+
+
+def provider_base_url(base_url: str, protocol: str) -> str:
+    origin = api_88_origin(base_url)
+    if origin is None:
+        return base_url
+    if protocol in {"openai.chat", "openai.images"}:
+        return origin + "/v1"
+    if protocol in {"anthropic.messages", "gemini.generate"}:
+        return origin
+    return base_url
 
 #: 支持的协议（决定请求路径 / 请求体 / 响应取值）
 PROTOCOLS: dict[str, dict[str, str]] = {
@@ -54,6 +78,11 @@ PROTOCOLS: dict[str, dict[str, str]] = {
         "task": "text",
     },
     #: Gemini 生成接口（路径带模型名，通道层需支持）
+    #: 通用自定义请求（2026-11-25）：图像/视频/音频厂商协议各异时，
+    #: 由模型条目里的 path/bodyTemplate/responsePath 提供真实请求形状。
+    "custom.request": {
+        "path": "", "body": "", "response": "", "artifact": "", "task": "",
+    },
     "gemini.generate": {
         "path": "/v1beta/models/{model}:generateContent",
         "body": '{"contents": [{"parts": [{"text": "{prompt}"}]}]}',
@@ -78,6 +107,11 @@ class Vendor:
     notes: str = ""
     #: 已知模型（可选）：只是"目录提示"，不保证可用
     models: tuple[str, ...] = field(default_factory=tuple)
+    #: 分类（2026-11-25）：official=第三方/官方供应商（进第三方下拉）；
+    #: relay=中转/聚合站、local=本机推理服务（放进"自定义模型 API"的快速模板）
+    category: str = "official"
+    #: 模型类型（2026-11-25）：text / image / video / audio（界面用标签展示）
+    model_type: str = "text"
 
 
 #: 内置供应商目录。**新增一家只需要在这里加一行。**
@@ -116,7 +150,7 @@ VENDORS: dict[str, Vendor] = {
         base_url="https://api.deepseek.com",
         protocol="openai.chat",
         key_env="DEEPSEEK_API_KEY",
-        notes="本项目长结构任务的主力（deepseek-flash）。无图像/视频。",
+        notes="DeepSeek Flash 支持文本对话和多图理解。",
         models=("deepseek-flash", "deepseek-chat"),
     ),
     "moonshot": Vendor(
@@ -196,4 +230,207 @@ def describe_vendors() -> list[dict]:
         "keyEnv": v.key_env,
         "models": list(v.models),
         "notes": v.notes,
+        "category": v.category,
+        "modelType": v.model_type,
     } for v in VENDORS.values()]
+
+
+#: 第二批供应商目录（2026-11-25）：覆盖主流 OpenAI 兼容厂商与本地推理服务。
+#: 只登记默认基址/协议/凭据变量名，不内置任何 key；未知字段不做猜测。
+VENDORS.update({
+    "azure-openai": Vendor(
+        id="azure-openai", display_name="Azure OpenAI",
+        base_url="", protocol="openai.chat", key_env="AZURE_OPENAI_API_KEY",
+        notes="请填写部署地址（含 /openai/deployments/<deployment>）；API 版本用查询参数，见自定义设置。",
+        models=("gpt-4o-mini",),
+    ),
+    "amazon-bedrock": Vendor(
+        id="amazon-bedrock", display_name="Amazon Bedrock",
+        base_url="", protocol="openai.chat", key_env="AWS_BEARER_TOKEN_BEDROCK",
+        notes="原生 Bedrock 使用 SigV4，本项目未实现；请填写 OpenAI 兼容网关地址（如 Bedrock Access Gateway）。",
+        models=(),
+    ),
+    "groq": Vendor(
+        id="groq", display_name="Groq",
+        base_url="https://api.groq.com/openai/v1", protocol="openai.chat",
+        key_env="GROQ_API_KEY", notes="高速 OpenAI 兼容推理。",
+        models=("llama-3.3-70b-versatile",),
+    ),
+    "together": Vendor(
+        id="together", display_name="Together AI",
+        base_url="https://api.together.xyz/v1", protocol="openai.chat",
+        key_env="TOGETHER_API_KEY", notes="OpenAI 兼容，含开源图像模型。",
+        models=("meta-llama/Llama-3.3-70B-Instruct-Turbo",),
+    ),
+    "openrouter": Vendor(
+        id="openrouter", display_name="OpenRouter",
+        base_url="https://openrouter.ai/api/v1", protocol="openai.chat",
+        key_env="OPENROUTER_API_KEY", notes="聚合网关，模型名带厂商前缀。",
+        models=("openai/gpt-4o-mini", "anthropic/claude-3.5-sonnet"),
+    ),
+    "mistral": Vendor(
+        id="mistral", display_name="Mistral AI",
+        base_url="https://api.mistral.ai/v1", protocol="openai.chat",
+        key_env="MISTRAL_API_KEY", notes="OpenAI 兼容对话。",
+        models=("mistral-large-latest",),
+    ),
+    "xai": Vendor(
+        id="xai", display_name="xAI Grok",
+        base_url="https://api.x.ai/v1", protocol="openai.chat",
+        key_env="XAI_API_KEY", notes="OpenAI 兼容对话。",
+        models=("grok-4",),
+    ),
+    "siliconflow": Vendor(
+        id="siliconflow", display_name="SiliconFlow 硅基流动",
+        base_url="https://api.siliconflow.cn/v1", protocol="openai.chat",
+        key_env="SILICONFLOW_API_KEY", notes="国内 OpenAI 兼容聚合。",
+        models=("deepseek-ai/DeepSeek-V3",),
+    ),
+    "minimax": Vendor(
+        id="minimax", display_name="MiniMax",
+        base_url="https://api.minimax.chat/v1", protocol="openai.chat",
+        key_env="MINIMAX_API_KEY", notes="对话/语音；视频走各自路径。",
+        models=("MiniMax-Text-01",),
+    ),
+    "baidu-qianfan": Vendor(
+        id="baidu-qianfan", display_name="百度千帆",
+        base_url="https://qianfan.baidubce.com/v2", protocol="openai.chat",
+        key_env="QIANFAN_API_KEY", notes="OpenAI 兼容网关（v2）。",
+        models=("ernie-4.5-turbo-128k",),
+    ),
+    "cohere": Vendor(
+        id="cohere", display_name="Cohere",
+        base_url="https://api.cohere.com/v2", protocol="openai.chat",
+        key_env="COHERE_API_KEY", notes="Chat API 兼容 OpenAI 形态（部分字段不同）。",
+        models=("command-r-plus",),
+    ),
+    "perplexity": Vendor(
+        id="perplexity", display_name="Perplexity",
+        base_url="https://api.perplexity.ai", protocol="openai.chat",
+        key_env="PERPLEXITY_API_KEY", notes="OpenAI 兼容对话。",
+        models=("sonar-pro",),
+    ),
+    "fireworks": Vendor(
+        id="fireworks", display_name="Fireworks AI",
+        base_url="https://api.fireworks.ai/inference/v1", protocol="openai.chat",
+        key_env="FIREWORKS_API_KEY", notes="OpenAI 兼容推理。",
+        models=("accounts/fireworks/models/llama-v3p3-70b-instruct",),
+    ),
+    "cerebras": Vendor(
+        id="cerebras", display_name="Cerebras",
+        base_url="https://api.cerebras.ai/v1", protocol="openai.chat",
+        key_env="CEREBRAS_API_KEY", notes="OpenAI 兼容推理。",
+        models=("llama-3.3-70b",),
+    ),
+    "nebius": Vendor(
+        id="nebius", display_name="Nebius AI Studio",
+        base_url="https://api.studio.nebius.com/v1", protocol="openai.chat",
+        key_env="NEBIUS_API_KEY", notes="OpenAI 兼容推理。",
+        models=(),
+    ),
+    "sambanova": Vendor(
+        id="sambanova", display_name="SambaNova",
+        base_url="https://api.sambanova.ai/v1", protocol="openai.chat",
+        key_env="SAMBANOVA_API_KEY", notes="OpenAI 兼容推理。",
+        models=(),
+    ),
+    "deepinfra": Vendor(
+        id="deepinfra", display_name="DeepInfra",
+        base_url="https://api.deepinfra.com/v1/openai", protocol="openai.chat",
+        key_env="DEEPINFRA_API_KEY", notes="OpenAI 兼容推理。",
+        models=(),
+    ),
+    "ollama": Vendor(
+        id="ollama", display_name="本机 Ollama",
+        base_url="http://127.0.0.1:11434/v1", protocol="openai.chat",
+        key_env="OLLAMA_API_KEY", notes="本机 OpenAI 兼容服务；key 可留空。",
+        models=("qwen2.5:7b",),
+    ),
+    "lmstudio": Vendor(
+        id="lmstudio", display_name="本机 LM Studio",
+        base_url="http://127.0.0.1:1234/v1", protocol="openai.chat",
+        key_env="LMSTUDIO_API_KEY", notes="本机 OpenAI 兼容服务；key 可留空。",
+        models=(),
+    ),
+    "vllm": Vendor(
+        id="vllm", display_name="本机 vLLM",
+        base_url="http://127.0.0.1:8000/v1", protocol="openai.chat",
+        key_env="VLLM_API_KEY", notes="本机 OpenAI 兼容服务；key 可留空。",
+        models=(),
+    ),
+})
+
+
+#: 分类修正（2026-11-25）：中转/聚合站与本机推理服务不属于"官方供应商"，
+#: 它们不占第三方下拉，只作为"自定义模型 API"的快速模板。
+from dataclasses import replace as _replace
+
+for _vid in ("sudorelay", "openrouter", "siliconflow"):
+    if _vid in VENDORS:
+        VENDORS[_vid] = _replace(VENDORS[_vid], category="relay")
+for _vid in ("local-gen", "ollama", "lmstudio", "vllm"):
+    if _vid in VENDORS:
+        VENDORS[_vid] = _replace(VENDORS[_vid], category="local")
+
+
+#: 图像 / 视频 / 音频第三方厂商入口（2026-11-25）：
+#: 这些厂商协议各不相同，进第三方下拉；模型级端口由设置页填写，
+#: 协议预置为 custom.request，用户按厂商文档填写模型级端口
+#: （path/bodyTemplate/responsePath/artifactKind；异步任务再填 asyncTask/statusPath）。
+IMAGE_VIDEO_AUDIO_PRESETS = {
+    # 图片模型
+    "stability": ("Stability AI", "https://api.stability.ai", "STABILITY_API_KEY", ("stable-image-core",)),
+    "black-forest-labs": ("Black Forest Labs（黑森林 FLUX）", "https://api.bfl.ai", "BFL_API_KEY", ("flux-1.1-pro",)),
+    "ideogram": ("Ideogram", "https://api.ideogram.ai", "IDEOGRAM_API_KEY", ("ideogram-v3",)),
+    "recraft": ("Recraft", "https://external.api.recraft.ai", "RECRAFT_API_KEY", ("recraft-v3",)),
+    "fal": ("Fal.ai（模型聚合）", "https://fal.run", "FAL_KEY", ("fal-ai/flux-pro",)),
+    "replicate": ("Replicate（模型聚合）", "https://api.replicate.com/v1", "REPLICATE_API_TOKEN", ("black-forest-labs/flux-1.1-pro",)),
+    "seedream": ("ByteDance Seedream（字节 Seedream）", "https://ark.cn-beijing.volces.com/api/v3", "ARK_API_KEY", ("doubao-seedream-3-0-t2i",)),
+    "wanx": ("Alibaba Wanx（阿里通义万相）", "https://dashscope.aliyuncs.com", "DASHSCOPE_API_KEY", ("wanx2.1-t2i-turbo",)),
+    # 视频模型
+    "runway": ("Runway", "https://api.dev.runwayml.com/v1", "RUNWAY_API_KEY", ("gen4_turbo",)),
+    "kling": ("Kling AI（快手可灵）", "https://api.klingai.com", "KLING_API_KEY", ("kling-v2",)),
+    "luma": ("Luma AI（Dream Machine）", "https://api.lumalabs.ai/dream-machine/v1", "LUMA_API_KEY", ("ray-2",)),
+    "pika": ("Pika", "https://api.pika.art", "PIKA_API_KEY", ("pika-2.2",)),
+    "hailuo": ("MiniMax Hailuo（海螺视频）", "https://api.minimax.chat/v1", "MINIMAX_API_KEY", ("MiniMax-Hailuo-02",)),
+    "seedance": ("ByteDance Seedance（字节 Seedance）", "https://ark.cn-beijing.volces.com/api/v3", "ARK_API_KEY", ("doubao-seedance-1-0-pro",)),
+    "vidu": ("Vidu（生数科技）", "https://api.vidu.cn", "VIDU_API_KEY", ("vidu2.0",)),
+    "wan-video": ("Alibaba Wan（阿里万相视频）", "https://dashscope.aliyuncs.com", "DASHSCOPE_API_KEY", ("wan2.2-t2v-plus",)),
+    # 音频模型
+    "elevenlabs": ("ElevenLabs", "https://api.elevenlabs.io/v1", "ELEVENLABS_API_KEY", ("eleven_multilingual_v2",)),
+    "openai-audio": ("OpenAI Audio（OpenAI 语音）", "https://api.openai.com/v1", "OPENAI_API_KEY", ("gpt-4o-mini-tts",)),
+    "azure-speech": ("Azure Speech（Azure 语音）", "https://eastasia.tts.speech.microsoft.com", "AZURE_SPEECH_KEY", ("zh-CN-XiaoxiaoNeural",)),
+    "fish-audio": ("Fish Audio（渔声）", "https://api.fish.audio", "FISH_API_KEY", ("fish-speech-1.5",)),
+    "volcengine-tts": ("Volcengine TTS（火山引擎语音）", "https://openspeech.bytedance.com", "VOLC_TTS_TOKEN", ("zh_female_shuangkuaisisi",)),
+    "cosyvoice": ("Alibaba CosyVoice（阿里语音）", "https://dashscope.aliyuncs.com", "DASHSCOPE_API_KEY", ("cosyvoice-v2",)),
+    "breeze-tts": ("Local Breeze TTS（本机 Breeze）", "http://127.0.0.1:8090/v1", "BREEZE_TTS_API_KEY", ("breeze-tts",)),
+}
+for _vid, (_name, _base, _key, _models) in IMAGE_VIDEO_AUDIO_PRESETS.items():
+    _category = ("image" if _vid in ("stability", "black-forest-labs", "ideogram", "recraft",
+                                    "fal", "replicate", "seedream", "wanx")
+                 else "video" if _vid in ("runway", "kling", "luma", "pika", "hailuo",
+                                          "seedance", "vidu", "wan-video")
+                 else "audio")
+    VENDORS[_vid] = Vendor(
+        id=_vid, display_name=_name, base_url=_base, protocol="custom.request",
+        key_env=_key, notes="图像/视频/音频厂商协议各异：在模型条目里填写端口（path/bodyTemplate/responsePath/artifactKind；异步再填 asyncTask/statusPath）。",
+        models=_models, category="official", model_type=_category,
+    )
+
+
+#: 中国厂商展示名统一规则（2026-11-25 用户定）：
+#: **英文在前、中文备注在后**（下拉按 A-Z 排，中文名不参与排序前缀）。
+_DISPLAY_NAMES = {
+    "zai": "Z.AI（智谱 BigModel）",
+    "dashscope": "Alibaba DashScope（阿里云百炼）",
+    "deepseek": "DeepSeek（深度求索）",
+    "moonshot": "Moonshot AI（月之暗面 Kimi）",
+    "xiaomi": "Xiaomi MiMo（小米）",
+    "minimax": "MiniMax（稀宇科技）",
+    "baidu-qianfan": "Baidu Qianfan（百度千帆）",
+    "siliconflow": "SiliconFlow（硅基流动）",
+    "local-gen": "local-gen（本机零成本）",
+}
+for _vid, _display in _DISPLAY_NAMES.items():
+    if _vid in VENDORS:
+        VENDORS[_vid] = _replace(VENDORS[_vid], display_name=_display)

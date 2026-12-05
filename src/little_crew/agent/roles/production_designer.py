@@ -29,6 +29,7 @@ from typing import Any, Mapping
 from little_crew.agent.llm import LLMError, LlmClient
 from little_crew.agent.protocol import Budget, CallEnvelope, CallResult
 from little_crew.agent.crew_spec import AgentSpec, Department, ExecutionKind, Stage
+from little_crew.agent.shot_direction import ART_RULES
 
 __all__ = [
     "ERA_LEVELS",
@@ -83,7 +84,7 @@ class ProductionDesignerLlm:
             "  · `props` 只写**剧情用得到**的，不要堆砌\n"
             "  · **不要打光、不要写分镜、不要改剧情**"
         )
-        return prompt, _SYSTEM
+        return prompt, _SYSTEM + "\n\n" + ART_RULES
 
     def __call__(self, *, envelope: CallEnvelope,
                  runtime: Any = None) -> CallResult:

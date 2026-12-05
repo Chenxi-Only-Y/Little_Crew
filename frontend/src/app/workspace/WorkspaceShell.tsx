@@ -1,10 +1,9 @@
-import type { ReactNode, Ref } from "react";
+import type { ReactNode } from "react";
 
-export function WorkspaceShell({ header, children, shellRef }: {
-  header: ReactNode; children: ReactNode; shellRef: Ref<HTMLElement>;
+export function WorkspaceShell({ children, editing, hidden }: {
+  children: ReactNode; editing?: boolean; hidden?: boolean;
 }) {
-  return <main className="workspace-shell" ref={shellRef}>
-    {header}
-    <div className="workspace-stage">{children}</div>
+  return <main className={editing ? "timeline-page" : "workspace-shell"} hidden={hidden}>
+    <div className={editing ? undefined : "workspace-stage"}>{children}</div>
   </main>;
 }

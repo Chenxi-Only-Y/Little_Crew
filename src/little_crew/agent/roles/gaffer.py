@@ -27,6 +27,7 @@ from typing import Any, Mapping
 from little_crew.agent.llm import LLMError, LlmClient
 from little_crew.agent.protocol import Budget, CallEnvelope, CallResult
 from little_crew.agent.crew_spec import AgentSpec, Department, ExecutionKind, Stage
+from little_crew.agent.shot_direction import LIGHT_RULES
 
 __all__ = [
     "CONTRAST_LEVELS",
@@ -91,7 +92,7 @@ class GafferLlm:
             "写「压住她的犹豫，只照亮手里的信」而不是「营造氛围」\n"
             "  · **不要写分镜、不要写景别、不要改剧情**"
         )
-        return prompt, _SYSTEM
+        return prompt, _SYSTEM + "\n\n" + LIGHT_RULES
 
     # ---- 调用 ----------------------------------------------------------
 

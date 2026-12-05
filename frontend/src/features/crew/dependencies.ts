@@ -7,12 +7,12 @@ export type InputDependency = { type: string; optional?: boolean; status: "linke
 const labels: Record<string, string> = {
   "source.novel": "原始故事", "script.final": "终稿剧本", "script.draft": "剧本草稿", "script.critique": "剧本审读",
   "script.planning": "剧本策划意见",
-  "scene.library": "场景设定", "scene.image": "场景概念图", "character.anchor_set": "角色参考", "character.sheet": "角色设定", "art.bible": "美术设定",
+  "scene.library": "场景设定", "scene.image": "场景参考图", "character.anchor_set": "角色参考", "character.sheet": "角色设定", "art.bible": "美术设定",
   "shot.list": "镜头表", "shot.breakdown": "分镜细化", "shot.image": "镜头首帧", "shot.video": "镜头视频",
   "shot.voice": "对白音轨", "shot.music": "音乐音轨", "episode.master": "单集成片", "episode.plan": "单集计划",
   "dialogue.plan": "对白计划",
   "lighting.plan": "灯光方案", "previs.layouts": "预演布局", "post.plan": "后期方案", "production.schedule": "制作排期",
-  "review.verdict": "审片意见", "continuity.report": "连续性报告", "continuity.sheet": "场记表", "qc.report": "质检报告",
+  "review.precompose": "合成前检查", "review.verdict": "审片意见", "continuity.report": "连续性报告", "continuity.sheet": "场记表", "qc.report": "质检报告",
   "cover.image": "封面图", "compliance.report": "合规报告", "style.guard": "文风约束",
   "episode.brief": "本集简报", "delivery.evidence": "交付证据", "delivery.meta": "交付元数据",
   "camera.parameters": "相机参数", "outfits.selection": "造型版本", "shot.ir": "镜头施工单",
@@ -33,7 +33,7 @@ const hints: Record<string, string> = {
   "script.planning": "结构与文风审读合成的一份策划意见。",
   "art.bible": "整体视觉风格与色彩基调。",
   "scene.library": "每场戏的空间、材质、道具设定。",
-  "scene.image": "场景概念图（逐场终稿概念图）。",
+  "scene.image": "逐场参考图，可供下游镜头使用。",
   "character.sheet": "角色外貌、服装、造型设定。",
   "character.anchor_set": "角色参考图（锁人物一致性）。",
   "shot.list": "本集镜头表：景别、动作、运镜、时长。",
@@ -56,7 +56,8 @@ export function itemOutputs(item: BoardItem, roles: CrewRole[]): string[] {
   if (item.kind === "scene") return ["scene.library"];
   if (item.kind === "film") return ["episode.master"];
   if (item.kind === "shot") {
-    if (item.ownerId === "crew:cover_designer") return ["cover.image"];
+    // 2026-11-24 第一批合并：封面设计师并入后期统筹，它的封面节点不再是
+    // "shot" 卡片（item.artifactType 已能直接给出 cover.image）。
     if (item.ownerId === "crew:character_designer") return ["character.anchor_set"];
     return item.media?.video ? ["shot.video"] : ["shot.image"];
   }

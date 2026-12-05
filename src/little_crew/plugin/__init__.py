@@ -75,6 +75,9 @@ class PluginManifest:
     default_roster: bool = False
     #: 职位执行入口：agent_id -> 实现名 -> 可调用对象。
     implementations: Mapping[str, Mapping[str, Callable[..., Any]]] = field(default_factory=dict)
+    #: **隐藏 provider**（2026-11-24）：不占职位、不进画布/名册，
+    #: 只作为合并职位的内部执行实现（如白模预演/封面/场记被合并后）。
+    providers: Mapping[str, Mapping[str, Callable[..., Any]]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not str(self.name).strip():
@@ -121,6 +124,14 @@ class PluginManifest:
             for variant, impl in variants.items():
                 if not isinstance(variant, str) or not variant.strip() or not callable(impl):
                     raise PluginError(f"职位 {agent_id} 的实现 {variant!r} 无效")
+        if not isinstance(self.providers, Mapping):
+            raise PluginError(f"插件 {self.name} 的 providers 必须是 Mapping")
+        for agent_id, variants in self.providers.items():
+            if not isinstance(variants, Mapping) or not variants:
+                raise PluginError(f"隐藏 provider {agent_id} 的实现清单必须是非空 Mapping")
+            for variant, impl in variants.items():
+                if not isinstance(variant, str) or not variant.strip() or not callable(impl):
+                    raise PluginError(f"隐藏 provider {agent_id} 的实现 {variant!r} 无效")
 
 
 class PluginRegistry:
@@ -209,10 +220,14 @@ class PluginRegistry:
         return self._position_owners.get(str(agent_id), "")
 
     def role_implementation(self, agent_id: str, variant: str) -> Callable[..., Any]:
-        """按职位归属查找指定执行入口。卸载插件后入口随职位一起消失。"""
+        """按职位归属查找执行入口；找不到时回退到**隐藏 provider**。"""
         owner = self.get(self.position_owner(agent_id))
         if owner is not None:
             impl = owner.implementations.get(agent_id, {}).get(variant)
+            if impl is not None:
+                return impl
+        for manifest in self._plugins.values():
+            impl = (manifest.providers or {}).get(agent_id, {}).get(variant)
             if impl is not None:
                 return impl
         raise PluginError(f"职位 {agent_id!r} 没有已注册的 {variant!r} 实现")

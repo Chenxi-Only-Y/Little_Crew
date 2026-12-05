@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import hashlib
 from typing import Any, Mapping
+from little_crew.agent.shot_direction import CHARACTER_RULES
 
 #: 通用骨架：构图 + 一致性句（模板 §一，一个字都别随便删）
 _LAYOUT = (
@@ -414,6 +415,7 @@ def build_prompt(sheet: Any, *, style: str = "",
         f"【灯光质感】{s['风格光照']}；脚下仅有浅淡接触阴影；低饱和、克制配色；"
         f"材质细节可辨；无文字、无水印、无标签、无边框、无信息栏。\n"
         f"【场景光】{s['场景光']}。\n"
+        f"{CHARACTER_RULES}\n"
         f"{negative_words(style_negative=s.get('风格负面', ''),
                           proportion=s.get('比例档', 'adult'))}"
     )

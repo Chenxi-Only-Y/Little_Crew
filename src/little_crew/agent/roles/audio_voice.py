@@ -66,7 +66,7 @@ class DialogueEditorAgent:
                 if not text:
                     continue
                 who = str((d or {}).get("character") or "").strip()
-                plan = speech_plan(text[: self.max_line])
+                plan = speech_plan(text, max_length=self.max_line)
                 segs = list(plan.get("segments") or ())
                 lines.append({
                     "sceneId": sid,

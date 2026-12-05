@@ -1,7 +1,9 @@
-import { Cable, KeyRound, Plus, RefreshCw } from "lucide-react";
+import { Cable, KeyRound, PackageOpen, Plus, RefreshCw } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
-import { Button } from "../../shared/ui/primitives";
+import { Button, WrappingInput } from "../../shared/ui/primitives";
 import { readJson } from "../../shared/api/client";
+import { WorkspaceArchiveSettings } from "./WorkspaceArchiveSettings";
+import { ModelApiSettings } from "./ModelApiSettings";
 import "./settings.css";
 
 type Source = "env" | "file" | "secrets" | "unset" | "default";
@@ -29,7 +31,6 @@ const newId = () => crypto.randomUUID().replaceAll("-", "");
 const blankProfile: ImageProfile = {
   name: "", path: "", model: "", bodyTemplate: "", responsePath: "", responseB64Path: "", authHeader: "", authPrefix: "",
 };
-const isServiceKey = (key: string) => /^(LOCAL_GEN|BLENDER|LOCAL_IMAGE_[A-F0-9]{32})_API_KEY$/.test(key);
 const keyLocked = (key: Credential) => key.source === "env" || key.source === "file";
 
 function post<T>(url: string, body: object) {
@@ -68,7 +69,7 @@ function ConnectionFields({ draft, disabled, defaultLocked, onChange }: {
   return <fieldset className="settings-connection-fields" disabled={disabled}>
     <div className="settings-profile-fields">
       {draft.kind === "image" && <label>服务名称
-        <input value={profile.name} maxLength={256} onChange={event => setProfile("name", event.target.value)} required />
+        <WrappingInput value={profile.name} maxLength={256} onValueChange={name => setProfile("name", name)} required />
       </label>}
       <label>{draft.kind === "comfy" ? "程序或安装目录" : "程序路径"}
         <input value={draft.programPath ?? ""} maxLength={4096} required disabled={draft.programLocked}
@@ -120,7 +121,7 @@ function ConnectionFields({ draft, disabled, defaultLocked, onChange }: {
           <label className="settings-profile-template">JSON 请求体
             <textarea value={profile.bodyTemplate} rows={5} maxLength={12000} spellCheck={false}
               onChange={event => setProfile("bodyTemplate", event.target.value)} />
-            <span className="settings-muted">用 {"{model}"} 引用所选模型。也可使用 {"{prompt} {negative_prompt} {width} {height} {size} {steps} {seed}"}。</span>
+            <span className="settings-muted">用 {"{model}"} 引用所选模型。支持参考图的服务可使用 {"{reference_image}"} 接收单张图片，或用 {"{reference_images}"} 接收 PNG Data URL 数组。其他变量包括 {"{prompt} {negative_prompt} {width} {height} {size} {steps} {seed}"}。</span>
           </label>
           {field("authHeader", "鉴权请求头", "留空关闭鉴权")}
           {field("authPrefix", "鉴权前缀", "例如 Bearer 后跟空格")}
@@ -131,7 +132,7 @@ function ConnectionFields({ draft, disabled, defaultLocked, onChange }: {
 }
 
 export function Settings() {
-  const [tab, setTab] = useState<"connections" | "credentials">("connections");
+  const [tab, setTab] = useState<"connections" | "providers" | "workspace">("connections");
   const [data, setData] = useState<SettingsData>();
   const [revision, setRevision] = useState(0);
   const [draft, setDraft] = useState<Connection>();
@@ -225,9 +226,11 @@ export function Settings() {
       <h1>设置</h1>
       <nav className="settings-tabs" aria-label="设置分类">
         <button type="button" aria-pressed={tab === "connections"} disabled={busy} onClick={() => { setTab("connections"); setNotice(undefined); }}><Cable size={16} />外置服务</button>
-        <button type="button" aria-pressed={tab === "credentials"} disabled={busy} onClick={() => { setTab("credentials"); setNotice(undefined); }}><KeyRound size={16} />API 服务</button>
+        <button type="button" aria-pressed={tab === "providers"} disabled={busy} onClick={() => { setTab("providers"); setNotice(undefined); }}><KeyRound size={16} />模型 API</button>
+        <button type="button" aria-pressed={tab === "workspace"} disabled={busy} onClick={() => setTab("workspace")}><PackageOpen size={16} />工作台备份</button>
       </nav>
-      {!data && <div className="settings-banner">
+      {tab === "workspace" && <WorkspaceArchiveSettings />}
+      {tab !== "workspace" && !data && <div className="settings-banner">
         {notice ? <><Message notice={notice} /><Button type="button" onClick={() => setRevision(revision + 1)}><RefreshCw size={14} />重试</Button></> : "正在读取配置…"}
       </div>}
       {data && tab === "connections" && <section className="settings-form">
@@ -281,12 +284,7 @@ export function Settings() {
         </section>}
         <Message notice={notice} />
       </section>}
-      {data && tab === "credentials" && <form className="settings-form" onSubmit={saveKeys}>
-        <div className="settings-section-heading"><h2>供应商密钥</h2><p>密钥保存在仓库外的本机凭据文件。</p></div>
-        <div className="settings-list">{data.credentials.filter(item => !isServiceKey(item.key)).map(item =>
-          <CredentialField key={item.key} item={item} disabled={busy} />)}</div>
-        <footer className="settings-footer"><Message notice={notice} /><Button type="submit" variant="primary" disabled={busy}>保存密钥</Button></footer>
-      </form>}
+      {data && tab === "providers" && <ModelApiSettings />}
     </div>
   </main>;
 }

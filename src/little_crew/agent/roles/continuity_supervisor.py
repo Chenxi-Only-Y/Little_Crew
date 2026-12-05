@@ -46,6 +46,7 @@ from typing import Any, Callable, Mapping
 
 from little_crew.agent.protocol import CallResult
 from little_crew.agent.crew_spec import AgentSpec, Department, ExecutionKind, Stage
+from little_crew.agent.shot_direction import CROSS_SHOT_RULES
 
 #: 默认抽检多少镜（成本可控；与 `vision_review.DEFAULT_MAX_SHOTS` 一致）
 DEFAULT_MAX_SHOTS = 12
@@ -139,10 +140,18 @@ def cross_shot_audit(shots, images, *, client, max_pairs: int = CROSS_PAIR_MAX,
     """
     descs = dict(descs or {})
     order = []
+    by_id = {}
     for s in (shots or ()):
-        sid = str(getattr(s, "shot_id", "") or "")
+        if isinstance(s, Mapping):
+            shot = s
+        elif hasattr(s, "as_dict"):
+            shot = s.as_dict()
+        else:
+            shot = {"shotId": getattr(s, "shot_id", ""), "sceneId": getattr(s, "scene_id", "")}
+        sid = str(shot.get("shotId") or "")
         if sid:
             order.append(sid)
+            by_id[sid] = shot
     pairs: list[dict] = []
     issues: list[dict] = []
     skipped: list[dict] = []
@@ -163,8 +172,14 @@ def cross_shot_audit(shots, images, *, client, max_pairs: int = CROSS_PAIR_MAX,
             skipped.append({"pair": [a, b], "why": "无法拼图（缺 Pillow）"})
             continue
         desc = f"{descs.get(a, '')[:60]} / {descs.get(b, '')[:60]}"
+        left, right = by_id[a], by_id[b]
+        desc += f"\n场次（左 / 右）：{left.get('sceneId', '')} / {right.get('sceneId', '')}"
+        for label, shot, field in (("上镜结束", left, "endState"), ("当前开始", right, "startState"),
+                                   ("切镜依据", left, "cutReason")):
+            if state := (shot.get("direction") or {}).get(field):
+                desc += f"\n{label}：{state}"
         try:
-            reply = client.chat_image(_CROSS_PROMPT.replace("{desc}", desc),
+            reply = client.chat_image(_CROSS_PROMPT.format(desc=desc) + "\n" + CROSS_SHOT_RULES,
                                      data, what="跨镜一致性审计",
                                      max_tokens=400)
             text = reply if isinstance(reply, str) else getattr(reply, "text", "")

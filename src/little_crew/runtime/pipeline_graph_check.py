@@ -1,7 +1,7 @@
 """无限画布后端自检（2026-11-16）：把一次跑批转成可渲染的依赖图。
 
 锁住五件事：
-1 **节点**：17 个职位 + 通道节点（渲染/合成/证据）+ 外部来源（小说）
+1 **节点**：14 个职位 + 通道节点（渲染/合成/证据）+ 外部来源（小说）
 2 **边**：按名册 `produces/requires` 的产物连边（如场景设计师 -> 分镜师·scene.library）
 3 **状态**：只按**证据文件是否存在**推断 done/pending；未启用 = skipped（不冒充完成）
 4 **费用**：只汇总能对账的（image_calls / lipsync），不估算
@@ -9,7 +9,7 @@
 
 2026-11-18（B1 全职业插件化）：不传 `roster` 时图读**插件注册表**
 （`agent.roster.positions()`）；节点带 `plugin`/`inDefaultRoster`，
-加载 showrunner 插件后默认图自动变 18 节点。
+加载 showrunner 插件后默认图自动变 15 节点。
 """
 from __future__ import annotations
 
@@ -50,11 +50,12 @@ def main() -> int:
         g = PG.build_graph(roster=DEFAULT_ROSTER, crew=full, workdir=wd,
                            episode_id="E1")
         nodes = {n["id"]: n for n in g["nodes"]}
-        check("A1 ★★★ 包含全部 17 个职位节点",
-              sum(1 for n in g["nodes"] if n["type"] == "position") == 17, "")
-        check("A2 ★★★ 首帧设计师负责出图，通道负责合成和证据链",
-              {"first_frame_designer", "code:episode.master", "code:delivery.evidence"} <= set(nodes)
-              and "code:shot.image" not in nodes,
+        check("A1 ★★★ 包含全部 14 个职位节点",
+              sum(1 for n in g["nodes"] if n["type"] == "position") == 14, "")
+        check("A2 ★★★ 首帧设计师负责出图，后期统筹负责合成，通道只留证据链",
+              {"first_frame_designer", "code:delivery.evidence"} <= set(nodes)
+              and "code:shot.image" not in nodes
+              and "code:episode.master" not in nodes,
               str(sorted(k for k in nodes if k.startswith("code:"))))
         check("A3 ★★ 含外部来源（源小说）",
               any(s["artifact"] == "source.novel" for s in g["sources"]), "")
@@ -64,8 +65,8 @@ def main() -> int:
 
         gr = PG.build_graph()
         pos_nodes = [n for n in gr["nodes"] if n["type"] == "position"]
-        check("A4 ★★★ 不传 roster -> 读注册表（17 职位，节点带插件来源）",
-              gr["summary"]["positions"] == 17
+        check("A4 ★★★ 不传 roster -> 读注册表（14 职位，节点带插件来源）",
+              gr["summary"]["positions"] == 14
               and all(n.get("plugin") == "core_crew"
                       and n.get("inDefaultRoster") is True for n in pos_nodes)
               and gr["summary"]["fromRegistry"] is True
@@ -73,15 +74,15 @@ def main() -> int:
               json.dumps(gr["summary"], ensure_ascii=False))
         load_plugin("little_crew.plugins.series_showrunner")
         try:
-            g18 = PG.build_graph()
-            sr = next((n for n in g18["nodes"] if n["id"] == "showrunner"), {})
-            twenty = (g18["summary"]["positions"] == 18
-                      and sr.get("plugin") == "series_showrunner"
-                      and sr.get("inDefaultRoster") is False)
+            g15 = PG.build_graph()
+            sr = next((n for n in g15["nodes"] if n["id"] == "showrunner"), {})
+            fifteen = (g15["summary"]["positions"] == 15
+                       and sr.get("plugin") == "series_showrunner"
+                       and sr.get("inDefaultRoster") is False)
         finally:
             get_registry().unload("series_showrunner")
-        check("A5 ★★★ 加载 showrunner -> 默认图 18 节点（插件职位自动出现）",
-              twenty and PG.build_graph()["summary"]["positions"] == 17, "")
+        check("A5 ★★★ 加载 showrunner -> 默认图 15 节点（插件职位自动出现）",
+              fifteen and PG.build_graph()["summary"]["positions"] == 14, "")
         check("A6 ★★★ 显式传 roster=DEFAULT_ROSTER -> fromRegistry=False（稳定口径）",
               g["summary"]["fromRegistry"] is False
               and g["summary"]["plugins"] == ["core_crew"], "")
@@ -116,7 +117,7 @@ def main() -> int:
         check("D2 ★★★ 未启用的边不画（图与真实执行一致）",
               not any(e["to"] == "gaffer" for e in g2["edges"]), "")
         check("D3 ★★ 图摘要带 active/done/skipped 计数",
-              g["summary"]["active"] == 17 and g["summary"]["edges"] > 0,
+              g["summary"]["active"] == 14 and g["summary"]["edges"] > 0,
               json.dumps(g["summary"], ensure_ascii=False))
 
         # ---- 回归：run.report.json 不能证明"某个阶段跑过" ----
@@ -161,3 +162,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

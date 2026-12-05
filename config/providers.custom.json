@@ -13,22 +13,18 @@
     {
       "id": "sudorelay-image",
       "displayName": "Sudorelay gpt-image-2.6（角色设定板）",
-      "vendor": "sudorelay",
+      "baseUrl": "https://api.sudorelay.com/v1",
+      "protocol": "openai.images",
       "apiKeyEnv": "SUDORELAY_API_KEY",
       "allowedAgents": [
         "character_designer",
         "render"
       ],
-      "license": {
-        "id": "openai-gpt-image",
-        "commercialUse": true,
-        "verified": false
-      },
       "models": [
         {
           "id": "gpt-image-2.6-sunburst",
           "task": "image.t2i",
-          "size": "1536x1024",
+          "bodyTemplate": "{\"model\": \"{model}\", \"prompt\": \"{prompt}\", \"size\": \"1536x1024\", \"n\": 1}",
           "capability": {
             "max_resolution": [
               2048,
@@ -36,12 +32,12 @@
             ],
             "chinese_text_score": 0.85
           },
-          "bodyTemplate": "{\"model\": \"{model}\", \"prompt\": \"{prompt}\", \"size\": \"1536x1024\", \"n\": 1}"
+          "size": "1536x1024"
         },
         {
           "id": "gpt-image-2.5-sunburst",
           "task": "image.t2i",
-          "size": "1536x1024",
+          "bodyTemplate": "{\"model\": \"{model}\", \"prompt\": \"{prompt}\", \"size\": \"1536x1024\", \"n\": 1}",
           "capability": {
             "max_resolution": [
               2048,
@@ -49,12 +45,12 @@
             ],
             "chinese_text_score": 0.85
           },
-          "bodyTemplate": "{\"model\": \"{model}\", \"prompt\": \"{prompt}\", \"size\": \"1536x1024\", \"n\": 1}"
+          "size": "1536x1024"
         },
         {
           "id": "gpt-image-2",
           "task": "image.t2i",
-          "size": "1536x1024",
+          "bodyTemplate": "{\"model\": \"{model}\", \"prompt\": \"{prompt}\", \"size\": \"1536x1024\", \"n\": 1}",
           "capability": {
             "max_resolution": [
               2048,
@@ -62,12 +58,18 @@
             ],
             "chinese_text_score": 0.8
           },
-          "bodyTemplate": "{\"model\": \"{model}\", \"prompt\": \"{prompt}\", \"size\": \"1536x1024\", \"n\": 1}"
+          "size": "1536x1024"
         }
       ],
+      "vendor": "sudorelay",
       "notes": "OpenAI 兼容中转；1536x1024 横版，适合角色设定板（左侧留白/文字栏）。 主链路（render）也允许：用于「用云端跑整集」的关键镜/整集渲染。",
       "userAgent": "OpenAI/Python 1.0",
-      "responseB64Path": "data.0.b64_json"
+      "responseB64Path": "data.0.b64_json",
+      "license": {
+        "id": "openai-gpt-image",
+        "commercialUse": true,
+        "verified": false
+      }
     },
     {
       "id": "zai-image",
@@ -112,6 +114,79 @@
       ],
       "notes": "仅用于角色定妆图（三视图）。主链路渲染禁止走这里。 ⚠️ 该厂商证书链缺中间证书（Python 侧间歇性校验失败），故按供应商声明 insecureTls；只对它生效。",
       "insecureTls": true
+    },
+    {
+      "id": "88api",
+      "displayName": "88api",
+      "baseUrl": "https://api.88api.ai",
+      "protocol": "anthropic.messages",
+      "apiKeyEnv": "CUSTOM_88API_API_KEY",
+      "allowedAgents": [],
+      "models": [
+        {
+          "id": "doubao-seedance-2.0",
+          "task": "video.t2v",
+          "capability": {
+            "video_modes": [
+              "video.t2v",
+              "video.i2v",
+              "video.r2v"
+            ]
+          }
+        },
+        {
+          "id": "doubao-seedance-2.0-fast",
+          "task": "video.t2v",
+          "capability": {
+            "video_modes": [
+              "video.t2v",
+              "video.i2v"
+            ]
+          }
+        },
+        {
+          "id": "doubao-seedance-2.0-mini",
+          "task": "video.t2v",
+          "capability": {
+            "video_modes": [
+              "video.t2v",
+              "video.i2v"
+            ]
+          }
+        },
+        {
+          "id": "magi-2",
+          "task": "video.t2v",
+          "capability": {
+            "video_modes": [
+              "video.t2v",
+              "video.i2v"
+            ]
+          }
+        },
+        {
+          "id": "minimax-h3",
+          "task": "video.t2v",
+          "capability": {
+            "video_modes": [
+              "video.t2v",
+              "video.i2v",
+              "video.r2v"
+            ]
+          }
+        },
+        {
+          "id": "doubao-seedance-2.5",
+          "task": "video.t2v",
+          "capability": {
+            "video_modes": [
+              "video.t2v",
+              "video.i2v",
+              "video.r2v"
+            ]
+          }
+        }
+      ]
     }
   ]
 }

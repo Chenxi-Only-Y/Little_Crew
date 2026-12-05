@@ -31,6 +31,8 @@ import hashlib
 import re
 from typing import Any, Mapping, Sequence
 
+from little_crew.agent.shot_direction import PROP_DECLARATION, blocking_action, blocking_camera, declared_props, prop_refs_in_description
+
 from little_crew.agent.messages import (
     MAX_SHOT_SECONDS,
     COMPLETENESS_PENALTY_PER_SCENE,
@@ -573,24 +575,49 @@ class StoryboardArtistRules:
             sid = str(sc.get("id", "SC-000-000"))
             text = str(sc.get("text", "")).strip()
             chars = _characters_of(sc)
+            storyboard_driven = p.get("workflow.storyboardDriven") is True
+            scene_props = []
+            if storyboard_driven:
+                scene_props = declared_props(text)
+                text = re.sub(PROP_DECLARATION, "", text).strip()
             # 按句号/问号/叹号切句 → 每句一镜；至少 2 镜
             sentences = [s for s in re.split(r"[。！？!?]\s*", text) if s.strip()]
-            k = max(2, min(len(sentences), 4))
-            per = min(MAX_SHOT_SECONDS, 6.0)
+            requested = (p.get("workflow.shotCounts") or {}).get(sid)
+            if storyboard_driven:
+                sentences = [sentence for sentence in sentences if re.search(r"\w", sentence)]
+            natural_count = len(sentences) if storyboard_driven else min(len(sentences), 4)
+            k = requested if type(requested) is int and 2 <= requested <= 32 else max(2, natural_count)
+            pace = p.get("workflow.storyboardPace")
 
             for j in range(k):
-                idx = len(shots) + 1
+                sequence = j if storyboard_driven else len(shots)
                 desc = (sentences[j] if j < len(sentences) else text[:40]) or text[:40]
+                size = self.SIZE_CYCLE[sequence % len(self.SIZE_CYCLE)]
+                move = self.MOVE_CYCLE[sequence % len(self.MOVE_CYCLE)]
+                action = "walk" if (chars and j == 0) else "stand"
+                seconds = 6.0
+                if storyboard_driven:
+                    action = blocking_action(desc)
+                    if action in {"walk", "run"}:
+                        size, move = "medium_full", "follow"
+                    elif pace == "fast" and j > 0:
+                        size, move = "medium_close", "static"
+                    elif pace == "slow":
+                        size, move = "full", "pull_out" if j == 0 else "push_in"
+                    move = blocking_camera(desc) or move
+                    characters = re.sub(r"[@\s，、。！？：；「」]", "", desc)
+                    seconds = round(min(MAX_SHOT_SECONDS, max(2.5, 1.5 + len(characters) / 5)), 1)
                 shots.append(Shot(
                     frm="storyboard_artist", to="cinematographer", stage="storyboard",
                     shot_id=f"SH-{draft.episode_id}-{sid[-3:]}-{j + 1:03d}",
                     scene_id=sid,
-                    shot_size=self.SIZE_CYCLE[(idx - 1) % len(self.SIZE_CYCLE)],
-                    camera_movement=self.MOVE_CYCLE[(idx - 1) % len(self.MOVE_CYCLE)],
-                    action="walk" if (chars and j == 0) else "stand",
-                    duration_sec=per,
+                    shot_size=size,
+                    camera_movement=move,
+                    action=action,
+                    duration_sec=seconds,
                     characters=chars,
                     description=desc.strip()[:120],
+                    direction={"propRefs": props} if (props := prop_refs_in_description(scene_props, desc)) else {},
                 ))
 
         total = round(sum(s.duration_sec for s in shots), 2)

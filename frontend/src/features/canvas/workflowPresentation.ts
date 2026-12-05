@@ -58,7 +58,8 @@ type DisplayEdge = BoardEdge & { producedMembers?: string[] };
 const groups: Group[] = [
   { title: producerTitle, slots: [{ type: "producer", label: producerTitle }, { type: "episode.brief", label: "系列交接" }] },
   { title: "角色资产", slots: [{ type: "character.anchor_set", label: "参考图" }, { type: "character.sheet", label: "角色设定" }] },
-  { title: "场记质检", slots: [{ type: "qc.report", label: "单镜问题" }, { type: "continuity.report", label: "跨镜问题" }] },
+  // 2026-11-24 合并：场记并入审片，质检/连续性报告都归"审片质检"。
+  { title: "审片质检", slots: [{ type: "qc.report", label: "单镜问题" }, { type: "continuity.report", label: "跨镜问题" }] },
   { title: "场景资产", slots: [{ type: "scene.image", label: "参考图" }, { type: "scene.library", label: "场景设定" }] },
 ];
 

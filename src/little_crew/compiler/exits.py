@@ -134,7 +134,8 @@ class HttpImageCompiler:
     }
 
     def compile(self, ir: Mapping[str, Any], backend: Any = None,
-                *, seed: int | None = None) -> CompileOutput:
+                *, seed: int | None = None, reference_image: str | None = None,
+                reference_images: list[str] | None = None) -> CompileOutput:
         prompt = str(_node_params(ir, "prompt.text").get("text") or "").strip()
         if not prompt:
             return CompileOutput(False, self.kind,
@@ -142,9 +143,14 @@ class HttpImageCompiler:
         negative = str(_node_params(ir, "prompt.negative").get("text") or "")
         latent = _node_params(ir, "latent.empty")
         sampler = _node_params(ir, "sample.ksampler")
-        width = int(latent.get("width") or 768)
-        height = int(latent.get("height") or 1024)
-        steps = int(sampler.get("steps") or 8)
+        from little_crew.ir.image_request import image_request_number
+
+        try:
+            width = image_request_number(latent.get("width"), "width", 768, 8192)
+            height = image_request_number(latent.get("height"), "height", 1024, 8192)
+            steps = image_request_number(sampler.get("steps"), "steps", 8, 150)
+        except ValueError as exc:
+            return CompileOutput(False, self.kind, error=str(exc))
         _seed = int(seed) if seed is not None else _derive_seed(ir)
 
         notices: list[str] = []
@@ -165,6 +171,10 @@ class HttpImageCompiler:
                   "seed": _seed, "cfg": float(sampler.get("cfg") or 4.0),
                   "sampler": str(sampler.get("sampler") or "euler"),
                   "scheduler": str(sampler.get("scheduler") or "simple")}
+        if "{reference_image}" in (getattr(backend, "body_template", None) or ""):
+            values["reference_image"] = reference_image
+        if "{reference_images}" in (getattr(backend, "body_template", None) or ""):
+            values["reference_images"] = reference_images or []
         # 没有 backend（比如只取参数供通道填模板）时，**用参数本身当请求体**
         body, err = _fill(backend, values, default_body=values)
         if err:

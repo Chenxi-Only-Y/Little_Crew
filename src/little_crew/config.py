@@ -42,6 +42,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import Iterable, Mapping
 
@@ -99,6 +100,8 @@ def repo_root(start: Path | None = None) -> Path:
     **不抛异常**：本项目可能被以 zip/单文件方式使用，
     那时没有"项目根"这个概念，配置走默认值即可。
     """
+    if start is None and getattr(sys, "frozen", False):
+        return Path(sys._MEIPASS).resolve()
     here = (start or Path(__file__)).resolve()
     for d in (here, *here.parents):
         if any((d / m).is_file() for m in _ROOT_MARKERS):
@@ -112,6 +115,8 @@ def env_path(repo_root_: Path | None = None) -> Path:
     参数名带下划线是为了不与上面的 `repo_root()` 函数撞名 ——
     同名参数会**遮蔽**模块级函数，而那种 bug 很难看出来。
     """
+    if repo_root_ is None and (directory := os.environ.get("LITTLE_CREW_CONFIG_DIR")):
+        return Path(directory).expanduser() / ".env"
     root = repo_root_ or repo_root()
     return root / "config" / ".env"
 

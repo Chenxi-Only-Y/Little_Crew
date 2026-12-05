@@ -24,6 +24,8 @@
 
 from __future__ import annotations
 
+import json
+from math import isfinite
 from typing import Any, Mapping, Sequence
 
 from little_crew.agent.llm import LLMError, LlmClient
@@ -33,6 +35,9 @@ from little_crew.agent.messages import (
     ShotList,
 )
 from little_crew.agent.crew_spec import AgentSpec, Department, ExecutionKind, Stage
+from little_crew.agent.shot_direction import (
+    STORYBOARD_PACE, STORYBOARD_RULES, disambiguate_prop_ids, normalize_direction, remap_direction_props,
+)
 from .script_rules import StoryboardArtistRules
 
 __all__ = ["StoryboardArtistLlm", "STORYBOARD_SYSTEM", "LEGAL_VOCAB"]
@@ -70,6 +75,26 @@ def _legal_vocab() -> dict[str, tuple[str, ...]]:
 
 
 LEGAL_VOCAB = _legal_vocab()
+_SHOT_FIELDS = {
+    "sceneId": {"type": "string"},
+    **{key: {"type": "string", "enum": list(values)} for key, values in LEGAL_VOCAB.items()},
+    "durationSec": {"type": "number", "exclusiveMinimum": 0, "maximum": MAX_SHOT_SECONDS},
+    "characters": {"type": "array", "items": {"type": "string"}},
+    "description": {"type": "string", "minLength": 1},
+}
+STORYBOARD_SCHEMA = {
+    "type": "object",
+    "required": ["shots"],
+    "properties": {"shots": {"type": "array", "items": {
+        "type": "object", "required": list(_SHOT_FIELDS),
+        "properties": {**_SHOT_FIELDS, "direction": {"type": "object"}},
+    }}},
+}
+_INCOMPLETE_STORYBOARD = {
+    "empty-output": "模型没有返回分镜表",
+    "bad-json": "模型返回的分镜表不是有效 JSON",
+    "output-limit": "模型达到输出上限，分镜表未写完",
+}
 
 
 def _system_prompt() -> str:
@@ -94,14 +119,14 @@ def _system_prompt() -> str:
   空间揭示用 `rise` / `crane_up` / `aerial`。
 · `description` 是**给文生图模型的画面描述**：写清景别、光线、人物动作、
   环境细节。**不要写镜头术语**（那些已经由字段表达了），要写**看得见的东西**。
-· 人物名必须与剧本里出现的一致。
+· 人物名必须与剧本里出现的一致。sceneId 必须逐字使用本次剧本标注的场次 ID。
 
 ## 输出（严格 JSON，不要任何其它内容）
 
 {{
   "shots": [
     {{
-      "sceneId": "S01",
+      "sceneId": "<剧本中的场次 ID>",
       "shotSize": "medium",
       "cameraMovement": "static",
       "action": "stand",
@@ -113,7 +138,7 @@ def _system_prompt() -> str:
 }}"""
 
 
-STORYBOARD_SYSTEM = _system_prompt()
+STORYBOARD_SYSTEM = _system_prompt() + "\n\n" + STORYBOARD_RULES
 
 
 class StoryboardArtistLlm:
@@ -129,10 +154,12 @@ class StoryboardArtistLlm:
                  temperature: float = 1.3, max_shots: int = 40,
                  plan: Mapping[str, Any] | None = None,
                  lighting: Mapping[str, Any] | None = None,
-                 art: Mapping[str, Any] | None = None) -> None:
+                 art: Mapping[str, Any] | None = None, pace: str = "", strict_schema: bool = False) -> None:
         self.client = client or LlmClient("deepseek-flash")
         self.temperature = temperature
         self.max_shots = max_shots
+        self.pace = pace
+        self.strict_schema = strict_schema
         #: **导演方案**（`episode.plan`）。给了就按它的 `shotBudget` 分配镜头。
         #:
         #: 为什么不给也算正常：分镜师可以独立工作。但**给了就要遵守** ——
@@ -177,9 +204,10 @@ class StoryboardArtistLlm:
         prompt = self._build_prompt(
             draft, allowed=_allowed_from_payload, rework_hint=_rework)
         try:
-            data = self.client.chat_json(
-                prompt, system=STORYBOARD_SYSTEM,
-                temperature=self.temperature, what="分镜表")
+            system = STORYBOARD_SYSTEM
+            if self.strict_schema:
+                system += "\n\n输出 JSON Schema：\n" + json.dumps(STORYBOARD_SCHEMA, ensure_ascii=False)
+            data = self._generate_storyboard(prompt, system)
         except LLMError as e:
             return CallResult.fail(f"F-LLM-{e.kind.upper()}",
                                    f"分镜师调用失败：{e}",
@@ -263,6 +291,10 @@ class StoryboardArtistLlm:
             lines += [f"═══ {sid}　{sc.get('heading', '')}",
                       f"人物：{cast or '（未标）'}",
                       str(sc.get("text", "")), ""]
+            dialogue = [f"{line['character']}：「{line['line']}」" for line in (sc.get("dialogue") or ())
+                        if isinstance(line, Mapping) and line.get("character") and line.get("line")]
+            if dialogue:
+                lines.extend(("剧本对白原句，按说话顺序：", *dialogue, ""))
         # ---- 导演预算（若给了）----
         budget_lines: list[str] = []
         budgets = {}
@@ -380,6 +412,8 @@ class StoryboardArtistLlm:
                 lines.append(f"  主色板：{'、'.join(self.lighting['palette'])}")
             lines.append("")
 
+        if rhythm := STORYBOARD_PACE.get(self.pace):
+            lines.append(f"【用户节奏】{rhythm}。按剧情、可见动作和对白安排切镜与镜头长度，并遵守拍摄方案和单镜上限。")
         lines += [
             f"请为以上 {len(draft.scenes)} 场切分镜。总镜头数不超过 "
             f"{self.max_shots}。",
@@ -392,6 +426,28 @@ class StoryboardArtistLlm:
             "输出 JSON，见系统提示给出的结构。",
         ]
         return "\n".join(lines)
+
+    def _generate_storyboard(self, prompt: str, system: str) -> dict[str, Any]:
+        try:
+            return self.client.chat_json(prompt, system=system, temperature=self.temperature, what="分镜表")
+        except LLMError as exc:
+            if not self.strict_schema or exc.kind not in _INCOMPLETE_STORYBOARD:
+                raise
+
+        correction = (
+            "\n\n上一次未返回完整分镜表。请从头直接输出一个完整 JSON 对象。"
+            "保留同一剧本的全部场次、镜头硬约束及必填字段。画面描述用简短句子，"
+            "方向和动作字段只留可执行的信息，不要输出分析、解释或 Markdown。输出前闭合所有括号。"
+        )
+        options = {"reasoning_effort": "none"} if isinstance(self.client, LlmClient) else {}
+        try:
+            return self.client.chat_json(prompt, system=system + correction, temperature=self.temperature,
+                                         what="分镜表", **options)
+        except LLMError as exc:
+            if exc.kind not in _INCOMPLETE_STORYBOARD:
+                raise
+            raise LLMError(exc.kind, "已自动重试 1 次，" + _INCOMPLETE_STORYBOARD[exc.kind],
+                           detail=exc.detail) from exc
 
     def _to_shots(self, data: Mapping[str, Any],
                   draft: Any) -> tuple[list[Shot], list[str]]:
@@ -408,9 +464,22 @@ class StoryboardArtistLlm:
         problems: list[str] = []
         per_scene: dict[str, int] = {}
 
-        for idx, s in enumerate(raw[:self.max_shots], 1):
+        if len(raw) > self.max_shots:
+            return [], [f"镜头表有 {len(raw)} 镜，超出本次可处理的 {self.max_shots} 镜"]
+        prop_ids = disambiguate_prop_ids(raw)
+        for idx, s in enumerate(raw, 1):
             if not isinstance(s, Mapping):
                 problems.append(f"第 {idx} 项不是对象")
+                continue
+            if self.strict_schema and (
+                not _SHOT_FIELDS.keys() <= s.keys()
+                or any(not isinstance(s[key], str) for key in ("sceneId", "shotSize", "cameraMovement", "action", "description"))
+                or type(s["durationSec"]) not in (int, float) or not 0 < s["durationSec"] <= MAX_SHOT_SECONDS
+                or not isinstance(s["characters"], list)
+                or not all(isinstance(name, str) for name in s["characters"])
+                or ("direction" in s and not isinstance(s["direction"], Mapping))
+            ):
+                problems.append(f"第 {idx} 项不符合镜头 JSON Schema")
                 continue
             sid = str(s.get("sceneId") or s.get("scene_id") or "")
             if sid not in known_set:
@@ -436,7 +505,7 @@ class StoryboardArtistLlm:
             except (TypeError, ValueError):
                 problems.append(f"{sid} 第 {idx} 项 durationSec 不是数字")
                 continue
-            if dur <= 0:
+            if not isfinite(dur) or dur <= 0:
                 problems.append(f"{sid} 第 {idx} 项 durationSec={dur} 非正")
                 continue
             if dur > MAX_SHOT_SECONDS:
@@ -453,6 +522,7 @@ class StoryboardArtistLlm:
             if isinstance(chars, str):
                 chars = [c.strip() for c in chars.replace("，", ",").split(",")
                          if c.strip()]
+            characters = tuple(str(c) for c in chars)
 
             per_scene[sid] = per_scene.get(sid, 0) + 1
             n = per_scene[sid]
@@ -466,8 +536,9 @@ class StoryboardArtistLlm:
                 camera_movement=move,
                 action=action,
                 duration_sec=round(dur, 2),
-                characters=tuple(str(c) for c in chars),
+                characters=characters,
                 description=desc[:200],
+                direction=normalize_direction(remap_direction_props(s.get("direction"), prop_ids), round(dur, 2), characters),
             ))
 
         # 场次下限：**逐场检查**，不只看总数

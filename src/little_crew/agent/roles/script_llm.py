@@ -50,6 +50,7 @@ from little_crew.agent.messages import (
     Verdict,
 )
 from little_crew.agent.protocol import CallEnvelope, CallResult, LayerRuntime
+from little_crew.agent.shot_direction import SCREENWRITER_RULES
 
 __all__ = ["ScreenwriterLlm", "DramaturgeLlm", "CREW_PROMPTS", "build_llm_crew"]
 
@@ -91,6 +92,7 @@ _SCREENWRITER_SYSTEM = """你是《小剧组》平台的**编剧**，负责把�
     }
   ]
 }"""
+_SCREENWRITER_SYSTEM += "\n\n" + SCREENWRITER_RULES
 
 
 def _scene_schema_hint() -> str:
@@ -344,7 +346,7 @@ class ScreenwriterLlm:
                     continue
                 if names and who not in names:
                     continue
-                dialogue.append({"character": who, "line": line[:200],
+                dialogue.append({"character": who, "line": line,
                              "emotion": str(d.get("emotion") or "").strip()[:8]})
 
             out.append({

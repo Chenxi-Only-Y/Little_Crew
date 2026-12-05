@@ -4,7 +4,7 @@ import type {
   ComparePlanResponse, CompareRequest, ParamField, ParamValues, ParamsSchema,
 } from "../../shared/api/client";
 import { startCompare, startComparePlan } from "../../shared/api/client";
-import { Button, Modal } from "../../shared/ui/primitives";
+import { Button, Modal, WrappingInput } from "../../shared/ui/primitives";
 import type { CrewRole } from "../crew/roles";
 import {
   compareArtifactLabel, compareRoleLabel, compareSkipLabel, formatParamValue, planDiffSummary, projectParamLabel,
@@ -64,8 +64,8 @@ export function CompareDialog({ open, onClose, script, episodeId, schema, basePa
         value={value === undefined || value === null ? "" : String(value)}
         onChange={event => setBValue(key, event.target.value === "" ? field.default : event.target.valueAsNumber)} />
     );
-    return <input type="text" value={value === undefined || value === null ? "" : String(value)}
-      placeholder={field.help || ""} onChange={event => setBValue(key, event.target.value)} />;
+    return <WrappingInput value={value === undefined || value === null ? "" : String(value)}
+      placeholder={field.help || ""} onValueChange={text => setBValue(key, text)} />;
   };
   const error = planMutation.error || runMutation.error;
   const diff = planResult?.planDiff;

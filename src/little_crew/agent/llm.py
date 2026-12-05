@@ -44,12 +44,13 @@ import os
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 import re
-import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Mapping
+
+from little_crew.models.concurrency import backend_slot
 
 __all__ = ["LLMError", "LLMReply", "LlmClient", "extract_json",
            "resolve_api_key", "model_spec_for", "DEFAULT_MODEL_ID",
@@ -70,41 +71,6 @@ DEFAULT_MODEL_ID = "deepseek-flash"
 QWEN_TOP_P = 0.8
 QWEN_TOP_P_THINKING = 0.95
 
-
-
-#: **同一模型的调用串行化**（2026-10-19 实测）。
-#:
-#: ## 为什么需要
-#:
-#: 编排器是**并行双审** —— `dramaturge` 与 `story_editor` 同时发起。
-#: 接入 GLM 后实测到：
-#:
-#: | | 结果 |
-#: |---|---|
-#: | 并发 2 个 | 253 字 / **0 字**（各 77~79 秒，明显在排队） |
-#: | 串行 2 个 | 231 字 / 209 字（39.6s / 15.0s）**都正常** |
-#:
-#: 也就是说该端点**并发受限**，第二个请求会返回**空内容** ——
-#: 而上层只会看到 `[empty-output]`，很难归因到"并发"。
-#:
-#: ## 为什么按 model_id 分锁，而不是一把全局锁
-#:
-#: 全局锁会把**所有模型**串起来（DeepSeek 与 MiMo 本来能并行，没必要等）。
-#: 按模型分锁只串行"同一个端点的调用"，不同模型之间仍并行。
-#:
-#: 代价：同一模型的并发变成串行 → 双审的总耗时约等于两者之和。
-#: **这是可接受的**：正确性优先于墙钟；且审查本身就是瓶颈之外的环节。
-_MODEL_LOCKS: dict[str, Any] = {}
-_MODEL_LOCKS_GUARD = threading.Lock()
-
-
-def _lock_for(model_id: str) -> Any:
-    with _MODEL_LOCKS_GUARD:
-        got = _MODEL_LOCKS.get(model_id)
-        if got is None:
-            got = threading.RLock()
-            _MODEL_LOCKS[model_id] = got
-        return got
 
 
 class LLMError(RuntimeError):
@@ -353,6 +319,7 @@ class LlmClient:
         self.model_id = model_id
         self.timeout_s = timeout_s
         self.temperature = temperature
+        self.model_parameters: dict[str, Any] = {}
         #: top_p（None = 用模型族默认；Qwen3 非思考 0.8，其它厂商不传）
         self.top_p = top_p
         #: **仅对 `retryable=True` 的失败**重试这么多次（0 = 不重试）。
@@ -413,7 +380,8 @@ class LlmClient:
              temperature: float | None = None,
              top_p: float | None = None,
              timeout_s: int | None = None,
-             json_mode: bool = False) -> LLMReply:
+             json_mode: bool = False,
+             reasoning_effort: str | None = None) -> LLMReply:
         """发一次 chat completion。
 
         `json_mode=True` 时启用厂商的严格 JSON 模式（若该模型声明了
@@ -452,12 +420,11 @@ class LlmClient:
         values = {
             "messages": messages,
             "prompt": prompt,
-            "temperature": (self.temperature if temperature is None
-                            else temperature),
+            "temperature": self.model_parameters.get("temperature", self.temperature if temperature is None else temperature),
             "top_p": (1.0 if resolved_top_p is None else resolved_top_p),
             # 输出上限：不设就吃服务商默认值，而默认值会截断长输出
             # （实测：分镜一次写 6~8 场时 JSON 不闭合 / 后几场 0 镜）
-            "max_tokens": MAX_OUTPUT_TOKENS,
+            "max_tokens": self.model_parameters.get("maxTokens", MAX_OUTPUT_TOKENS),
             "model_name": self.model_id,
         }
 
@@ -480,6 +447,7 @@ class LlmClient:
         except Exception as e:                                  # noqa: BLE001
             raise LLMError("template", f"请求体模板渲染失败: {e}") from e
 
+        self._apply_model_parameters(body, backend.path, reasoning_effort=reasoning_effort)
         url = backend.endpoint.rstrip("/") + backend.path
         reply = self._post_with_retry(url, body, timeout_s or self.timeout_s)
         self.calls += 1
@@ -503,7 +471,7 @@ class LlmClient:
                 model=self.model_id,
                 served_model=str(getattr(reply, "served_model", "") or ""),
                 params={k: _b.get(k) for k in
-                        ("temperature", "max_tokens", "top_p", "seed")
+                        ("temperature", "max_tokens", "max_completion_tokens", "reasoning_effort", "thinking", "enable_thinking", "top_p", "seed")
                         if k in _b},
                 request=f"{system}\n\n{prompt}",
                 response_id=str((getattr(reply, "raw", {}) or {}).get("id", "")),
@@ -512,6 +480,40 @@ class LlmClient:
             pass
 
         return reply
+
+    def _apply_model_parameters(self, body: dict, path: str, *, reasoning_effort: str | None = None) -> None:
+        """Apply workbench settings using the selected model's API dialect."""
+        if not path.endswith("/chat/completions"):
+            return
+        model = str(body.get("model") or self.model_id).lower()
+        limit = self.model_parameters.get("maxTokens")
+        effort = self.model_parameters.get("reasoningEffort")
+        mimo = model == "mimo-v2.6-flash"
+        uses_thinking = model in {"deepseek-flash", "deepseek-v4-pro"} or mimo
+        uses_enable_thinking = "enable_thinking" in body or model.startswith(("qwen3-vl", "qwen3-max"))
+        if limit is not None:
+            token_key = "max_completion_tokens" if mimo or "max_completion_tokens" in body else "max_tokens"
+            if token_key == "max_completion_tokens":
+                body.pop("max_tokens", None)
+            body[token_key] = limit
+        if reasoning_effort and (uses_thinking or uses_enable_thinking):
+            effort = reasoning_effort
+        if not effort:
+            return
+        if uses_thinking:
+            thinking = effort != "none"
+            body["thinking"] = {"type": "enabled" if thinking else "disabled"}
+            if thinking:
+                body.pop("temperature", None)
+                body.pop("top_p", None)
+                if not mimo:
+                    body["reasoning_effort"] = "high" if effort == "medium" else effort
+            else:
+                body.pop("reasoning_effort", None)
+        elif "reasoning_effort" in body and not (uses_enable_thinking and reasoning_effort):
+            body["reasoning_effort"] = effort
+        elif uses_enable_thinking:
+            body["enable_thinking"] = effort != "none"
 
     def _post_with_retry(self, url: str, body: Mapping[str, Any],
                          timeout_s: int) -> "LLMReply":
@@ -524,9 +526,12 @@ class LlmClient:
         不做无限重试：`max_retries` 默认 2，总共最多 3 次尝试。
         """
         attempt = 0
+        backend = self.spec.backends[0]
+        model = str(body.get("model") or self.model_id)
         while True:
             try:
-                return self._post(url, body, timeout_s)
+                with backend_slot(backend, model):
+                    return self._post(url, body, timeout_s)
             except LLMError as e:
                 if not e.retryable or attempt >= self.max_retries:
                     raise
@@ -545,7 +550,8 @@ class LlmClient:
 
     def chat_image(self, prompt: str, image_b64: str, *, mime: str = "image/png",
                    what: str = "看图", temperature: float | None = None,
-                   max_tokens: int = 400) -> str:
+                   max_tokens: int = 400, json_mode: bool = False,
+                   additional_images: tuple[tuple[str, str], ...] = ()) -> str:
         """**带图**的一次调用（多模态）。返回文本。
 
         2026-11-08 实测：`deepseek-flash` 接受 `image_url` 形式的 base64，
@@ -565,24 +571,32 @@ class LlmClient:
         m = re.search(r'"model"\s*:\s*"([^"]+)"', tpl_text)
         if m:
             api_model = m.group(1)
+        images = ((image_b64, mime), *additional_images)
+        content = [{"type": "text", "text": prompt}]
+        for number, (encoded, image_type) in enumerate(images, 1):
+            if additional_images:
+                content.append({"type": "text", "text": f"图片 {number}"})
+            content.append({"type": "image_url", "image_url": {"url": f"data:{image_type};base64,{encoded}"}})
         body = {
             "model": api_model,
             "max_tokens": int(max_tokens),
-            "messages": [{"role": "user", "content": [
-                {"type": "text", "text": prompt},
-                {"type": "image_url",
-                 "image_url": {"url": f"data:{mime};base64,{image_b64}"}},
-            ]}],
+            "messages": [{"role": "user", "content": content}],
         }
+        if json_mode and self.model_id in {"mimo-v2.6-flash", "deepseek-flash"}:
+            if self.model_id == "mimo-v2.6-flash":
+                body["max_completion_tokens"] = body.pop("max_tokens")
+            body["thinking"] = {"type": "disabled"}
+            body["response_format"] = {"type": "json_object"}
         # 温度：显式 > 实例默认（以前这里**完全没发温度**，视觉判定一直用服务端默认值）
-        body["temperature"] = float(self.temperature if temperature is None
-                                    else temperature)
+        body["temperature"] = float(self.model_parameters.get("temperature", self.temperature if temperature is None
+                                                              else temperature))
         # top_p：Qwen3 视觉模型按非思考 0.8；其它族不发
         resolved_top_p = self.top_p
         if resolved_top_p is None and "qwen" in self.model_id.lower():
             resolved_top_p = QWEN_TOP_P
         if resolved_top_p is not None:
             body["top_p"] = float(resolved_top_p)
+        self._apply_model_parameters(body, backend.path)
         reply = self._post_with_retry(url, body, self.timeout_s)
         note_usage(self.model_id, getattr(reply, "usage", {}) or {},
                    f"vision:{what}")
@@ -592,14 +606,13 @@ class LlmClient:
             note_reply(kind=f"vision:{what}",
                        provider=_provider_of(backend), model=self.model_id,
                        served_model=str(getattr(reply, "served_model", "") or ""),
-                       params={"max_tokens": max_tokens,
-                               "temperature": body.get("temperature"),
-                               "top_p": body.get("top_p")},
+                       params={key: body[key] for key in ("max_tokens", "max_completion_tokens", "temperature",
+                               "top_p", "thinking", "enable_thinking", "reasoning_effort") if key in body},
                        request=prompt + "|" + image_b64[:64])
         except Exception:                                       # noqa: BLE001
             pass
         text = str(getattr(reply, "text", "") or "")
-        if not text.strip():
+        if not text.strip() and not (json_mode and self.model_parameters):
             # ⚠️ 实测：`deepseek-flash` 看图时 `content` 可能为空，
             # 真正的内容在 `reasoning_content` 里（2026-11-08 踩到：
             # 6 镜里 5 镜报"模型没给 JSON"，其实答案在另一个字段）。
@@ -613,7 +626,8 @@ class LlmClient:
 
     def chat_json(self, prompt: str, *, system: str = "",
                   temperature: float | None = None,
-                  what: str = "输出") -> dict[str, Any]:
+                  what: str = "输出",
+                  reasoning_effort: str | None = None) -> dict[str, Any]:
         """`chat` + `extract_json`。**启用严格 JSON 模式**。
 
         ⚠️ 严格模式要求提示词里出现 "json" 字样（部分厂商的硬性要求）。
@@ -622,12 +636,20 @@ class LlmClient:
         否则模型会返回一个合法但无用的 `{}`。
         """
         hint = "" if "json" in prompt.lower() else "\n\n请以 JSON 格式输出。"
-        # ⚠️ **同一模型的调用串行化**（见 `_MODEL_LOCKS` 的说明）。
-        # 并发受限的端点会在并发时返回空内容，而上层只会看到 `[empty-output]`。
-        with _lock_for(self.model_id):
-            reply = self.chat(prompt + hint, system=system,
-                              temperature=temperature, json_mode=True)
-        return extract_json(reply.text, what=what)
+        options = {"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}
+        reply = self.chat(prompt + hint, system=system, temperature=temperature, json_mode=True, **options)
+        from little_crew.models.template import extract_path
+
+        stop = extract_path(reply.raw, "choices.0.finish_reason") or reply.raw.get("stop_reason")
+        if stop in ("content_filter", "refusal") or extract_path(reply.raw, "choices.0.message.refusal"):
+            raise LLMError("content-blocked", f"模型服务拦截或拒绝输出{what}")
+        try:
+            return extract_json(reply.text, what=what)
+        except LLMError as exc:
+            if stop in ("length", "max_tokens"):
+                raise LLMError("output-limit", f"模型{what}达到输出上限，未返回完整 JSON",
+                               detail={"finishReason": stop}) from exc
+            raise
 
     # ---- 内部 ----------------------------------------------------------
 
@@ -684,12 +706,16 @@ class LlmClient:
         if text is None:
             # 有些服务把错误放在 200 响应里（配额、内容过滤）
             err = extract_path(obj, "error.message") or extract_path(obj, "error")
-            raise LLMError(
-                "no-content",
-                f"响应里取不到 {self.spec.backends[0].response_path!r}"
-                + (f"（服务端消息：{err}）" if err else ""),
-                detail={"raw": str(obj)[:400]},
-            )
+            has_reply = (extract_path(obj, "choices.0.message") is not None
+                         or extract_path(obj, "choices.0.finish_reason") or extract_path(obj, "stop_reason"))
+            if err or not has_reply:
+                raise LLMError(
+                    "no-content",
+                    f"响应里取不到 {self.spec.backends[0].response_path!r}"
+                    + (f"（服务端消息：{err}）" if err else ""),
+                    detail={"raw": str(obj)[:400]},
+                )
+            text = ""
 
         entry = {
             "modelId": self.model_id,

@@ -220,10 +220,30 @@ def build_registry(roster: Sequence[AgentSpec] = DEFAULT_ROSTER,
 
     ``register_tools=True`` 时同时注册 L3 工具 —— 否则审计会报
     "声明消费的能力无实现者"，因为那些能力其实由工具提供。
+
+    **隐藏 provider**（2026-11-24 职业合并）：被合并职位的原实现仍要能被
+    旧执行路径调用（如 `run_stage("continuity_supervisor", ...)`），
+    所以也注册成 Agent；但它们的**能力标签换成私有 `legacy.*`**，
+    不参与能力路由 —— 否则 `resolve("continuity.check")` 会同时命中
+    合并后的职位与隐藏 provider（歧义 = 运行期随机失败）。
+    报告/画布/编制一律按合并后的职位归属，隐藏 provider 只出现在调用树里。
     """
+    from dataclasses import replace as _replace
+
+    from little_crew.agent.roles.core_crew import PROVIDER_SPECS
+
     reg = CapabilityRegistry()
     for spec in roster:
         reg.register_agent(spec.manifest())
+    declared = {spec.agent_id for spec in roster}
+    for spec in PROVIDER_SPECS:
+        if spec.agent_id in declared:
+            continue
+        reg.register_agent(_replace(
+            spec.manifest(),
+            capabilities=(f"legacy.{spec.agent_id}",),
+            consumes=(),
+        ))
     if any(spec.agent_id == "script_planner" for spec in roster):
         from little_crew.agent.roles.core_crew import SCRIPT_REVIEWERS
 

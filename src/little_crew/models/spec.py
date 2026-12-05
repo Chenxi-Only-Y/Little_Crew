@@ -39,6 +39,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Mapping, Sequence
+from ipaddress import ip_address
+from urllib.parse import urlsplit
 
 __all__ = [
     "TaskKind",
@@ -126,6 +128,7 @@ class Capability:
     supports_reference_image: bool = False
     #: 支持**多张**参考图。H3 的 ref2v 走动态端口可挂任意数量。
     supports_multi_reference: bool = False
+    video_modes: tuple[str, ...] = ()    # Other supported video tasks, e.g. video.i2v.
     native_audio: bool = False          # 原生输出音轨
     supports_lora: bool = False
     supports_controlnet: bool = False
@@ -142,6 +145,7 @@ class Capability:
             "supportsNegativePrompt": self.supports_negative_prompt,
             "supportsReferenceImage": self.supports_reference_image,
             "supportsMultiReference": self.supports_multi_reference,
+            "videoModes": list(self.video_modes),
             "nativeAudio": self.native_audio,
             "supportsLora": self.supports_lora,
             "supportsControlnet": self.supports_controlnet,
@@ -319,6 +323,14 @@ class Backend:
     request_model: str | None = None
     auth_header: str = "Authorization"
     auth_prefix: str = "Bearer "
+    #: 供应商明确限制该模型只接受一个在途请求。
+    serial_only: bool = False
+
+    @property
+    def is_local(self) -> bool:
+        if self.kind in (BackendKind.COMFYUI, BackendKind.PROCESS):
+            return True
+        return _looks_local(self.endpoint) if self.endpoint else self.is_local_by_default
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -332,6 +344,7 @@ class Backend:
             "requestModel": self.request_model,
             "authHeader": self.auth_header,
             "authPrefix": self.auth_prefix,
+            "serialOnly": self.serial_only,
             "requiredKinds": list(self.required_kinds),
             "weightFiles": list(self.weight_files),
             "loraFiles": list(self.lora_files),
@@ -394,6 +407,7 @@ class ModelSpec:
     license_id: str = ""
     maturity: Maturity = Maturity.BETA
     notes: str = ""
+    provider_name: str = ""
 
     # ---- 通道查询 ------------------------------------------------------
 
@@ -420,35 +434,12 @@ class ModelSpec:
         若把留空一律当成"非本地"，就会把一个部署在 ``127.0.0.1:8100`` 的
         本地服务误判为云端 API —— 于是"用户选本地"时它被错误排除。
         """
-        return self._has_http_local() or any(
-            b.kind in (BackendKind.COMFYUI, BackendKind.PROCESS)
-            for b in self.backends
-        )
+        return any(b.is_local for b in self.backends)
 
     @property
     def supports_api(self) -> bool:
         """是否具备远端 API 通道。"""
-        for b in self.backends:
-            if b.kind is not BackendKind.HTTP:
-                continue
-            if _looks_local(b.endpoint):
-                continue
-            # endpoint 留空且默认本地 -> 不算远端 API
-            if not b.endpoint and b.is_local_by_default:
-                continue
-            return True
-        return False
-
-    def _has_http_local(self) -> bool:
-        for b in self.backends:
-            if b.kind is not BackendKind.HTTP:
-                continue
-            if b.endpoint:
-                if _looks_local(b.endpoint):
-                    return True
-            elif b.is_local_by_default:
-                return True
-        return False
+        return any(b.kind is BackendKind.HTTP and not b.is_local for b in self.backends)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -471,9 +462,14 @@ def _looks_local(endpoint: str) -> bool:
     """判定 endpoint 是否指向本机。用于区分"本地 HTTP 服务"与"云端 API"。"""
     if not endpoint:
         return False
-    e = endpoint.lower()
-    return any(h in e for h in ("127.0.0.1", "localhost", "0.0.0.0", "::1",
-                                "192.168.", "10.", "host.docker.internal"))
+    try:
+        host = urlsplit(endpoint if "://" in endpoint else "//" + endpoint).hostname or ""
+        if host in {"localhost", "host.docker.internal"}:
+            return True
+        address = ip_address(host)
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_private or address.is_unspecified
 
 
 # ==========================================================================

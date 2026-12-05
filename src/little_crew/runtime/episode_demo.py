@@ -428,8 +428,10 @@ def main(argv: list[str] | None = None) -> int:
     from little_crew.runtime import crew_profile as _cp
 
     _crew = _cp.resolve(
+        # 2026-11-24 职业合并：feature_roles 用**合并后的职位**——
+        # 白模预演归分镜师、封面归后期统筹（旧 id 不是职位，传进来会报未知职位）。
         feature_roles=[role for enabled, role in (
-            (args.voice, "audio_engineer"), (args.llm_previs, "previs")) if enabled],
+            (args.voice, "audio_engineer"), (args.llm_previs, "storyboard_artist")) if enabled],
         profile=str(getattr(args, "crew_profile", "standard") or "standard"),
         add=[x for x in str(getattr(args, "crew_add", "") or "").split(",")
              if x.strip()],
@@ -448,14 +450,16 @@ def main(argv: list[str] | None = None) -> int:
     # 功能开关与编制联动：职位没选，对应功能也关（不许"偷偷跑"）
     if not _cp.feature_allowed(_crew, "character_designer"):
         args.char_sheets = False
-    if not _cp.feature_allowed(_crew, "cover_designer"):
+    # 2026-11-24 合并：封面归后期统筹（标准编制已含它，--cover 才真正可用）
+    if not _cp.feature_allowed(_crew, "post_production"):
         args.cover = False
     if args.voice and not _cp.feature_allowed(_crew, "audio_engineer"):
         print("运行选项无效：--voice 需要启用 dialogue_editor", file=sys.stderr)
         return 3
     if not _cp.feature_allowed(_crew, "camera_operator"):
         args.video_mode = False
-    if not _cp.feature_allowed(_crew, "previs"):
+    # 2026-11-24 合并：白模预演归分镜师（分镜是核心职位，始终在编制里）
+    if not _cp.feature_allowed(_crew, "storyboard_artist"):
         args.llm_previs = False
 
     from little_crew.runtime.run_options import apply_media_options, media_options
@@ -504,8 +508,10 @@ def main(argv: list[str] | None = None) -> int:
             stubs["producer"] = role_implementation("producer", "llm")(client=writer)
             print("  导演：**真实 LLM**（定基调与每场镜头预算）")
         if args.llm_previs:
+            # 隐藏 provider：白模预演师已并入分镜师（2026-11-24），
+            # 执行入口仍用 `previs/llm`，证据/报告归 storyboard_artist。
             stubs["previs"] = role_implementation("previs", "llm")(client=writer)
-            print("  白模预演师：**真实 LLM**（判断每镜机位与站位，交 Blender 出白模）")
+            print("  分镜师·白模预演：**真实 LLM**（原白模预演师并入；判断每镜机位与站位，交 Blender 出白模）")
         if args.llm_art:
             stubs["production_designer"] = role_implementation("production_designer", "llm")(client=writer)
             print("  美术指导：**真实 LLM**（定总体基调与美术 bible）")
@@ -669,6 +675,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print("  质检员：未绑（没有 LLM 客户端，视觉闸退回直调）")
         if _qc_client is not None:
+            # 隐藏 provider：场记并入审片（2026-11-24），执行入口仍是
+            # `continuity_supervisor/vision`，报告/画布归 review_board。
             stubs["continuity_supervisor"] = role_implementation("continuity_supervisor", "vision")(
                 review_images=review, client=_qc_client,
                 max_shots=media["vision_max_shots"])
@@ -946,6 +954,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  视频模式：**真片段**（{args.video_mode_seconds}s/镜，"
               f"约 331s/镜 —— 请估算总耗时）")
     # 顾问批评家：**不进裁定**，只产意见（见 EpisodeRunner.advisory_critics）
+    # 2026-11-24：场记已并入审片 —— 批评家仍用隐藏 provider id 执行，
+    # 报告里的 `position` 会映射回合并后的职位（review_board）。
     if args.llm_advisory and args.llm:
         runner.advisory_critics = ("continuity_supervisor",
                                    "compliance_officer")

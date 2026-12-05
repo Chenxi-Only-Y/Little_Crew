@@ -1,0 +1,304 @@
+{
+  "version": "engine-canvas/v17",
+  "videoRenderProfiles": {
+    "kenburns": {"fps": 24},
+    "h3": {"fps": 24}
+  },
+  "videoOutputResolutions": {
+    "480p": [854, 480],
+    "720p": [1280, 720],
+    "1080p": [1920, 1080],
+    "4K": [3840, 2160]
+  },
+  "modelPresets": {
+    "text": {"temperature": 0.7, "temperatureOptions": [0.5, 0.7, 0.9], "effort": "medium", "maxTokens": 8192},
+    "vision": {"temperature": 0.2, "temperatureOptions": [0.1, 0.2, 0.3], "effort": "high", "maxTokens": 8192},
+    "creative": {"temperature": 0.8, "temperatureOptions": [0.7, 0.8, 0.9], "effort": "low", "maxTokens": 4096},
+    "script": {"temperature": 0.9, "temperatureOptions": [0.8, 0.9, 1.0], "effort": "medium", "maxTokens": 16384},
+    "storyboard": {"temperature": 0.6, "temperatureOptions": [0.4, 0.5, 0.6, 0.7], "effort": "high", "maxTokens": 16384},
+    "previs": {"temperature": 0.3, "temperatureOptions": [0.2, 0.3, 0.4, 0.5], "effort": "high", "maxTokens": 8192}
+  },
+  "textModelPresets": {
+    "script.draft": "script",
+    "script.final": "script",
+    "shot.list": "storyboard",
+    "previs.layouts": "previs"
+  },
+  "engines": {
+    "text": {
+      "title": "文本",
+      "products": {
+        "script.draft": {
+          "controls": ["model", "prompt", "temperature"],
+          "title": "剧本草稿",
+          "provider": "screenwriter",
+          "scope": "episode"
+        },
+        "script.final": {
+          "controls": ["model", "prompt", "temperature"],
+          "title": "终稿剧本",
+          "provider": "screenwriter",
+          "scope": "episode"
+        },
+        "script.planning": {
+          "controls": ["model", "prompt", "temperature"],
+          "title": "剧本审读",
+          "provider": "script_planner",
+          "scope": "episode"
+        },
+        "episode.plan": {
+          "controls": ["model", "prompt", "temperature"],
+          "title": "拍摄方案",
+          "provider": "producer",
+          "scope": "episode"
+        },
+        "production.schedule": {
+          "controls": ["model", "prompt", "temperature"],
+          "title": "制作排期",
+          "provider": "producer",
+          "scope": "episode"
+        },
+        "art.bible": {
+          "controls": ["model", "prompt", "temperature"],
+          "title": "美术方案",
+          "provider": "production_designer",
+          "scope": "episode"
+        },
+        "scene.library": {
+          "controls": ["model", "prompt", "temperature"],
+          "title": "场景设定",
+          "provider": "scene_designer",
+          "scope": "entity"
+        },
+        "character.sheet": {
+          "controls": ["model", "prompt", "temperature"],
+          "title": "角色设定",
+          "provider": "character_designer",
+          "scope": "entity"
+        },
+        "shot.list": {
+          "controls": ["model", "prompt", "temperature"],
+          "title": "镜头表",
+          "provider": "storyboard_artist",
+          "scope": "episode"
+        },
+        "lighting.plan": {
+          "controls": ["model", "prompt", "temperature"],
+          "title": "灯光方案",
+          "provider": "gaffer",
+          "scope": "episode"
+        },
+        "post.plan": {
+          "controls": ["model", "prompt", "temperature"],
+          "title": "后期方案",
+          "provider": "post_production",
+          "scope": "episode"
+        }
+      }
+    },
+    "image": {
+      "title": "图像",
+      "products": {
+        "scene.image": {
+          "multipleImages": true,
+          "webReferenceSearch": true,
+          "controls": ["prompt", "imageService", "vision", "visionModel", "width", "height", "steps", "seed", "negativePrompt", "adoptReference"],
+          "title": "场景参考图",
+          "references": ["referenceImage"],
+          "provider": "scene_designer",
+          "scope": "entity"
+        },
+        "character.anchor_set": {
+          "multipleImages": true,
+          "webReferenceSearch": true,
+          "controls": ["prompt", "imageService", "vision", "visionModel", "width", "height", "steps", "seed", "negativePrompt", "adoptReference"],
+          "title": "角色参考图",
+          "references": ["referenceImage"],
+          "provider": "character_designer",
+          "scope": "entity"
+        },
+        "prop.image": {
+          "multipleImages": true,
+          "webReferenceSearch": true,
+          "controls": ["prompt", "imageService", "vision", "visionModel", "width", "height", "steps", "seed", "negativePrompt", "adoptReference"],
+          "title": "道具参考图",
+          "references": ["referenceImage"],
+          "provider": "prop_designer",
+          "scope": "entity"
+        },
+        "shot.image": {
+          "multipleImages": true,
+          "controls": ["prompt", "imageService", "vision", "visionModel", "width", "height", "steps", "seed", "negativePrompt", "adoptReference"],
+          "title": "镜头首帧",
+          "references": ["referenceImage"],
+          "provider": "first_frame_designer",
+          "scope": "shot"
+        },
+        "cover.image": {
+          "multipleImages": true,
+          "controls": ["title", "imageService"],
+          "title": "封面",
+          "references": ["referenceImage"],
+          "provider": "post_production",
+          "scope": "episode"
+        }
+      }
+    },
+    "video": {
+      "title": "视频",
+      "products": {
+        "shot.video": {
+          "multipleImages": true,
+          "controls": ["videoResolution", "videoModel", "imageService", "vision", "visionModel"],
+          "title": "镜头视频",
+          "references": ["referenceImage", "referenceVideo"],
+          "provider": "camera_operator",
+          "scope": "shot"
+        }
+      }
+    },
+    "voice": {
+      "title": "语音",
+      "products": {
+        "shot.voice": {
+          "controls": ["voice", "seed", "instruction", "voiceModel"],
+          "title": "对白音轨",
+          "references": ["referenceAudio"],
+          "provider": "audio_engineer",
+          "scope": "episode"
+        }
+      }
+    },
+    "music": {
+      "title": "音乐",
+      "products": {
+        "shot.music": {
+          "controls": ["text", "musicModel"],
+          "title": "配乐",
+          "references": ["referenceAudio"],
+          "provider": "audio_engineer",
+          "scope": "episode"
+        }
+      }
+    },
+    "previs": {
+      "title": "预演",
+      "products": {
+        "previs.layouts": {
+          "controls": ["model", "prompt", "temperature", "vision", "visionModel"],
+          "title": "白模预演",
+          "references": ["referenceImage"],
+          "provider": "storyboard_artist",
+          "scope": "episode"
+        }
+      }
+    },
+    "compose": {
+      "title": "合成",
+      "products": {
+        "episode.master": {
+          "title": "成片",
+          "references": ["referenceVideo", "referenceAudio"],
+          "provider": "post_production",
+          "scope": "episode"
+        }
+      }
+    },
+    "review": {
+      "title": "审核",
+      "products": {
+        "continuity.report": {
+          "multipleImages": true,
+          "controls": ["vision", "visionModel"],
+          "title": "连续性报告",
+          "references": ["referenceImage"],
+          "provider": "review_board",
+          "scope": "episode"
+        },
+        "review.precompose": {
+          "multipleImages": true,
+          "controls": ["vision", "visionModel"],
+          "title": "合成前检查",
+          "references": ["referenceImage", "referenceVideo"],
+          "provider": "review_board",
+          "scope": "episode"
+        },
+        "review.verdict": {
+          "multipleImages": true,
+          "controls": ["visionModel"],
+          "title": "审片结论",
+          "references": ["referenceImage", "referenceVideo"],
+          "provider": "review_board",
+          "scope": "episode"
+        },
+        "compliance.report": {
+          "multipleImages": true,
+          "controls": ["vision", "visionModel"],
+          "title": "合规报告",
+          "references": ["referenceImage", "referenceVideo"],
+          "provider": "compliance_officer",
+          "scope": "episode"
+        }
+      }
+    }
+  },
+  "phases": [
+    [
+      "script.draft"
+    ],
+    [
+      "script.planning"
+    ],
+    [
+      "script.final"
+    ],
+    [
+      "episode.plan",
+      "art.bible"
+    ],
+    [
+      "character.sheet",
+      "scene.library"
+    ],
+    [
+      "character.anchor_set",
+      "scene.image",
+      "lighting.plan"
+    ],
+    [
+      "shot.list",
+      "production.schedule"
+    ],
+    [
+      "prop.image"
+    ],
+    [
+      "previs.layouts"
+    ],
+    [
+      "shot.image"
+    ],
+    [
+      "shot.video"
+    ],
+    [
+      "shot.voice",
+      "shot.music",
+      "cover.image",
+      "continuity.report"
+    ],
+    [
+      "review.precompose"
+    ],
+    [
+      "post.plan"
+    ],
+    [
+      "episode.master"
+    ],
+    [
+      "review.verdict",
+      "compliance.report"
+    ]
+  ]
+}

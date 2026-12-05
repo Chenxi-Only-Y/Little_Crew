@@ -33,12 +33,14 @@ import json
 import time
 import uuid
 from pathlib import Path
+from typing import Sequence
 
 from little_crew import net
 from little_crew.config import env_value
 
 #: 图生图默认模型（2.6 的 edits 已可用；2.5 保留作回退）
 DEFAULT_EDIT_MODEL = "gpt-image-2.6-sunburst"
+EDIT_MODELS = (DEFAULT_EDIT_MODEL, "gpt-image-2.5-sunburst")
 
 #: 保图微调提示词（短提示词：把"人物与构图"交给参考图）
 REFINE_PROMPT = (
@@ -61,21 +63,30 @@ def available() -> tuple[bool, str]:
     return True, ""
 
 
-def edit_image(ref_path: str | Path, prompt: str, *,
+def character_edit_key() -> str:
+    key = env_value("SUDORELAY_API_KEY", "").strip()
+    if key:
+        return key
+    base = env_value("SHENGTU_API_BASE_URL", "").strip().rstrip("/")
+    if base in ("", _BASE, f"{_BASE}/v1"):
+        return env_value("SHENGTU_API_KEY", "").strip()
+    return ""
+
+
+def edit_image(ref_path: str | Path | Sequence[Path], prompt: str, *,
                model: str = DEFAULT_EDIT_MODEL, size: str = "1536x1024",
                out_path: str | Path | None = None,
-               timeout_s: float = 900) -> dict:
+               timeout_s: float = 900, api_key: str | None = None) -> dict:
     """调 `/images/edits`。返回 `{ok, out, bytes, seconds, model}` 或 `{ok: False, error, detail}`。
 
     **不抛异常**：调用方（角色设计师）要能把失败记进报告而不是拖垮整集。
     """
-    key = str(env_value("SUDORELAY_API_KEY", "") or "")
+    key = env_value("SUDORELAY_API_KEY", "") if api_key is None else api_key
     if not key:
         return {"ok": False, "error": "缺少 SUDORELAY_API_KEY"}
-    ref = Path(str(ref_path))
-    if not ref.is_file():
-        return {"ok": False, "error": f"参考图不存在：{ref}"}
-    data = ref.read_bytes()
+    refs = [Path(ref_path)] if isinstance(ref_path, (str, Path)) else list(ref_path)
+    if not refs or any(not ref.is_file() for ref in refs):
+        return {"ok": False, "error": "参考图已不存在"}
     boundary = "----dsh" + uuid.uuid4().hex
 
     def part(name: str, value: str) -> bytes:
@@ -85,11 +96,14 @@ def edit_image(ref_path: str | Path, prompt: str, *,
     body = b""
     for k, v in (("model", model), ("prompt", prompt), ("size", size), ("n", "1")):
         body += part(k, v)
-    ctype = "image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
-    ext = ctype.split("/")[-1]
-    body += (f'--{boundary}\r\nContent-Disposition: form-data; name="image"; '
-             f'filename="ref.{ext}"\r\nContent-Type: {ctype}\r\n\r\n').encode("utf-8")
-    body += data + b"\r\n"
+    field = "image[]" if len(refs) > 1 else "image"
+    for index, ref in enumerate(refs, 1):
+        data = ref.read_bytes()
+        ctype = "image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+        ext = ctype.split("/")[-1]
+        body += (f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; '
+                 f'filename="ref-{index}.{ext}"\r\nContent-Type: {ctype}\r\n\r\n').encode("utf-8")
+        body += data + b"\r\n"
     body += f"--{boundary}--\r\n".encode("utf-8")
 
     req = net.urllib.request.Request(

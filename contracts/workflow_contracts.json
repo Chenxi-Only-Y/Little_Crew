@@ -38,10 +38,12 @@
   },
   "script_planner": {
     "capability": "script.planning",
-    "required": [
-      "script.draft"
+    "required": [],
+    "any": [
+      "script.draft",
+      "script.final"
     ],
-    "optional": [],
+    "optional": ["script.draft", "script.final"],
     "outputs": [
       "script.planning"
     ],
@@ -76,7 +78,12 @@
       "scene.image"
     ],
     "model": true,
-    "scene": true
+    "scene": true,
+    "variants": {
+      "scene.image": {
+        "optional": ["art.bible", "scene.library"]
+      }
+    }
   },
   "character_designer": {
     "capability": "character.design",
@@ -89,35 +96,22 @@
     "outputs": [
       "character.sheet",
       "character.anchor_set"
-    ]
+    ],
+    "variants": {
+      "character.sheet": {"model": true},
+      "character.anchor_set": {
+        "optional": ["art.bible", "character.sheet"]
+      }
+    }
   },
-  "continuity_supervisor": {
-    "capability": "continuity.check",
-    "required": [
-      "shot.image"
-    ],
-    "optional": [
-      "character.sheet",
-      "character.anchor_set",
-      "shot.list"
-    ],
-    "outputs": [
-      "continuity.report"
-    ],
-    "many": [
-      "shot.image"
-    ]
-  },
-  "previs": {
-    "capability": "previs.layouts",
-    "required": [
-      "shot.list"
-    ],
-    "optional": [],
-    "outputs": [
-      "previs.layouts"
-    ],
-    "model": true
+  "prop_designer": {
+    "capability": "prop.design",
+    "title": "道具设计师",
+    "department": "美术组",
+    "summary": "依据剧本、美术方案和参考图设计单件道具，统一形制、材质和使用状态。",
+    "required": ["script.final"],
+    "optional": ["art.bible", "scene.library", "shot.list"],
+    "outputs": ["prop.image"]
   },
   "storyboard_artist": {
     "capability": "shot.list",
@@ -133,11 +127,22 @@
       "art.bible"
     ],
     "outputs": [
-      "shot.list"
+      "shot.list",
+      "shot.breakdown",
+      "previs.layouts"
     ],
     "model": true,
+    "many": ["character.anchor_set"],
     "scene": true,
-    "variants": {}
+    "variants": {
+      "previs.layouts": {
+        "required": [
+          "shot.list"
+        ],
+        "optional": ["scene.image"],
+        "many": ["scene.image"]
+      }
+    }
   },
   "first_frame_designer": {
     "capability": "shot.first_frame",
@@ -149,6 +154,7 @@
       "previs.layouts",
       "scene.library",
       "scene.image",
+      "prop.image",
       "character.sheet",
       "character.anchor_set",
       "episode.plan",
@@ -159,6 +165,7 @@
     "outputs": [
       "shot.image"
     ],
+    "many": ["character.anchor_set", "prop.image"],
     "title": "首帧设计师",
     "department": "摄影组",
     "summary": "从本集镜头表选取一镜，生成或采用该镜的首帧。"
@@ -183,7 +190,8 @@
       "shot.image"
     ],
     "optional": [
-      "shot.list"
+      "shot.list",
+      "previs.layouts"
     ],
     "outputs": [
       "shot.video"
@@ -207,9 +215,7 @@
         "required": [
           "script.final"
         ],
-        "optional": [
-          "script.final"
-        ],
+        "optional": [],
         "any": [
           "script.final",
           "dialogue.plan"
@@ -230,13 +236,16 @@
       "script.final"
     ],
     "optional": [
+      "review.precompose",
       "review.verdict"
     ],
     "outputs": [
       "episode.master",
-      "post.plan"
+      "post.plan",
+      "cover.image"
     ],
     "variants": {
+      "post.plan": {"model": true},
       "episode.master": {
         "required": [
           "shot.video"
@@ -245,10 +254,20 @@
           "shot.music",
           "shot.voice",
           "post.plan",
+          "review.precompose",
           "review.verdict"
         ],
         "many": [
           "shot.video"
+        ]
+      },
+      "cover.image": {
+        "required": [
+          "shot.image"
+        ],
+        "optional": [],
+        "many": [
+          "shot.image"
         ]
       }
     }
@@ -279,25 +298,36 @@
       "continuity.report"
     ],
     "outputs": [
-      "review.verdict"
+      "review.precompose",
+      "review.verdict",
+      "continuity.report"
     ],
     "many": [
       "shot.image",
       "shot.video"
     ],
-    "model": true
-  },
-  "cover_designer": {
-    "capability": "cover.select",
-    "required": [
-      "shot.image"
-    ],
-    "optional": [],
-    "outputs": [
-      "cover.image"
-    ],
-    "many": [
-      "shot.image"
-    ]
+    "model": true,
+    "variants": {
+      "review.precompose": {
+        "required": ["shot.video"],
+        "optional": ["shot.list", "shot.image", "continuity.report"]
+      },
+      "continuity.report": {
+        "required": [
+          "shot.image"
+        ],
+        "optional": [
+          "character.sheet",
+          "character.anchor_set",
+          "shot.list",
+          "shot.video"
+        ],
+        "many": [
+          "shot.image",
+          "shot.video",
+          "character.anchor_set"
+        ]
+      }
+    }
   }
 }

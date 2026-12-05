@@ -17,9 +17,15 @@
   --lc-space-12: 12px;
   --lc-space-16: 16px;
   --lc-space-24: 24px;
-  --lc-color-canvas: var(--lc-ink-950);
-  --lc-workspace-ground: #101315;
-  --lc-workspace-grid: #59636b;
+  --lc-obsidian: #0a0a0d;
+  --lc-obsidian-panel: #16161b;
+  --lc-obsidian-field: #101014;
+  --lc-button-solid: #fff;
+  --lc-button-solid-hover: #e4e4e9;
+  --lc-button-solid-ink: #141419;
+  --lc-color-canvas: var(--lc-obsidian);
+  --lc-workspace-grid: #c9d1e056;
+  --lc-workspace-divider: #d4d4e226;
   --lc-color-panel: var(--lc-ink-900);
   --lc-color-surface: var(--lc-ink-850);
   --lc-color-text: var(--lc-slate-100);
@@ -38,8 +44,8 @@
   --background: var(--lc-color-panel);
   --foreground: var(--lc-color-text);
   --card: var(--lc-color-surface);
-  --primary: var(--lc-color-focus);
-  --primary-foreground: var(--lc-color-focus-text);
+  --primary: var(--lc-button-solid);
+  --primary-foreground: var(--lc-button-solid-ink);
   --border: var(--lc-color-border);
   --ring: var(--lc-color-focus);
 }

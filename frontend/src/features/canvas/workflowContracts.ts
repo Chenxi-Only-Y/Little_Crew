@@ -15,7 +15,7 @@ type WorkflowContract = Ports & {
   summary?: string;
   scene?: boolean;
   model?: boolean;
-  variants?: Record<string, Partial<Ports>>;
+  variants?: Record<string, Partial<Ports> & { model?: boolean }>;
 };
 
 export const workflowContracts: Record<string, WorkflowContract> = contracts;

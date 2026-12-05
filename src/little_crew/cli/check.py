@@ -49,6 +49,26 @@ def _run_cli(argv: list[str]) -> tuple[int, str]:
     return rc, buf.getvalue()
 
 
+def _run_cli_split(argv: list[str]) -> tuple[int, str, str]:
+    """跑一次 CLI，**分开**捕获 stdout / stderr。
+
+    为什么需要（2026-12-05 交接复跑抓到）：`--json` 的契约只约束 **stdout**
+    （告警按设计走 stderr，例如自定义供应商与内置模型同名时的跳过告警）。
+    `_run_cli()` 把两路合进同一个缓冲区，于是告警会被前置到 JSON 前面，
+    让 `json.loads` 失败 —— 看起来像"`--json` 不纯"，实际是**测试捕获方式**
+    与 `--json` 契约不一致。凡是要解析 `--json` 输出的断言，用这个函数。
+    """
+    from little_crew.cli import main
+
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            rc = main(argv)
+        except SystemExit as e:                     # argparse 的用法错误
+            rc = int(e.code) if isinstance(e.code, int) else 1
+    return rc, out.getvalue(), err.getvalue()
+
+
 # ==========================================================================
 # A. CLI 契约
 # ==========================================================================
@@ -136,16 +156,22 @@ def _episode_media_entry() -> None:
 
 
 def _c_json_output() -> None:
-    """`--json` 必须**只**输出 JSON —— 否则 `| jq` 会崩。"""
-    rc, out = _run_cli(["probe", "--json"])
+    """`--json` 的 **stdout** 必须只有 JSON —— 否则 `| jq` 会崩。
+
+    stderr 不参与：告警（自定义供应商同名、TLS 等）按设计走 stderr，
+    管道消费者只读 stdout。合流捕获会把告警拼在 JSON 前面（见
+    `_run_cli_split` 的说明），那是测试的错，不是产品的错。
+    """
+    rc, out, err = _run_cli_split(["probe", "--json"])
     text = out.strip()
     parsed = None
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError:
         pass
-    check("C1 `probe --json` 输出**纯 JSON**（可被 jq 消费）",
-          isinstance(parsed, dict), f"前 60 字：{text[:60]!r}")
+    check("C1 `probe --json` 的 stdout 输出**纯 JSON**（可被 jq 消费）",
+          isinstance(parsed, dict),
+          f"前 60 字：{text[:60]!r}；stderr 前 40 字：{err.strip()[:40]!r}")
     if isinstance(parsed, dict):
         check("C2 JSON 里有结构化的通道状态",
               "comfyui" in parsed and "localGen" in parsed,
@@ -154,7 +180,7 @@ def _c_json_output() -> None:
               isinstance(parsed.get("ok"), bool), str(parsed.get("ok")))
 
     # 人读模式应当是**非 JSON**（有表格/文字）
-    rc2, out2 = _run_cli(["probe"])
+    rc2, out2, _ = _run_cli_split(["probe"])
     check("C4 默认（人读）模式不是 JSON", not out2.strip().startswith("{"),
           out2.strip()[:50])
 
@@ -444,10 +470,10 @@ def _d_http_contract() -> None:
         _race_violations: list[tuple[str, str]] = []
         _orig_save = s.api.runs._save
 
-        def _save_guard() -> None:
+        def _save_guard(active) -> None:
             if run_race.state in RunState.TERMINAL and not run_race.finished_at:
                 _race_violations.append((run_race.run_id, run_race.state))
-            _orig_save()
+            _orig_save(active)
 
         s.api.runs._save = _save_guard
         try:
@@ -461,7 +487,8 @@ def _d_http_contract() -> None:
         finally:
             s.api.runs._save = _orig_save
         check("D15b ★★ 落盘时终态必须已带 finishedAt（防 D15 竞态回归）",
-              not _race_violations, str(_race_violations[:3]))
+              run_race.state == RunState.SUCCEEDED and not _race_violations,
+              str(_race_violations[:3]) or run_race.state)
 
         # ---- ★ 后台异常必须变成状态，不能静默 ----
         def _boom(run) -> dict:
