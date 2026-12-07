@@ -1,8 +1,11 @@
 import { readJson } from "../../shared/api/client";
 import type { Board, BoardEdge, Position } from "../../shared/workspace";
 
+export type VisualBible = { stylePreset?: string; lighting?: string; colorPreset?: string };
+
 export type EnginePlanRequest = {
   script: string; episodeId: string; style: string; pace: string; shotCount?: number; voice: boolean; products?: string[];
+  visualBible?: VisualBible; workspaceRoot?: string;
   shotMode?: "storyboard"; shotLayout?: ShotIdentity[]; shotLayoutBasis?: string; preserveScript?: boolean;
   scriptMode?: "auto" | "direct" | "review" | "revise";
   productionSeconds?: number;

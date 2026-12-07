@@ -21,6 +21,7 @@ from little_crew.agent.roster import build_registry
 from little_crew.runtime.node_workflow_media import DEMO_FRAMES, FRAME_ID, frame_path, media_path, reference_ids, uploaded_images
 from little_crew.runtime.node_workflow_roles import ROLE_RUNNERS, RoleRun, as_data, revise_character_reference
 from little_crew.runtime import engine_node_cache, series_assets as asset_library, series_bible, series_characters, series_continuity
+from little_crew.runtime import process_runner
 from little_crew.agent.shot_direction import normalize_prop_refs, shot_prop_refs
 from little_crew.runtime.canvas_models import MEDIA_CHOICES, REFERENCE_PROMPT_PRODUCTS, REGISTRY_IMAGE, REGISTRY_VIDEO
 from little_crew.runtime.video import find_ffmpeg
@@ -379,6 +380,7 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
                           on_previs: Callable[[str, dict, int, int], None] | None = None,
                           before_node: Callable[[str], None] | None = None,
                           on_boundary: Callable[[], bool] | None = None,
+                          cancel: Callable[[], bool] | None = None,
                           limits: tuple[int, int] = WORKFLOW_LIMITS, allow_vision: bool = False,
                           series_assets: Mapping[str, dict] | None = None, series_dir: Path | None = None,
                           text_revisions: Mapping[str, Any] | None = None,
@@ -451,7 +453,7 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
                     try:
                         asset_library.archive(series_dir, media_root, node["episodeId"], [{
                             **result, "title": f"{series_continuity.LABELS[product]} · {node['seriesLabel']}"
-                        }], continuity=key)
+                        }], continuity=key, auto=True)
                     except (OSError, ValueError, series_bible.LedgerLockTimeout) as exc:
                         result["assetWarning"] = f"系列参考图归档失败：{exc}"
                 return result
@@ -664,11 +666,19 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
                           seconds=round(perf_counter() - started, 3))
         return result
 
+    def run_node_cancelled(node_id: str) -> dict:
+        """在节点执行期间绑定取消信号：ffmpeg/TTS 等子进程可被整组终止。"""
+        with process_runner.cancellation(cancel):
+            return run_node(node_id)
+
     if max_workers <= 1 or len(order) <= 1:
         for node_id in order:
             if on_boundary is not None and not on_boundary():
                 return {"ok": False, "reason": "运行已停止", "nodes": results}
-            record(node_id, run_node(node_id))
+            try:
+                record(node_id, run_node_cancelled(node_id))
+            except process_runner.ProcessCancelled:
+                return {"ok": False, "reason": "运行已停止", "nodes": results}
         return {"nodes": results}
 
     upstream = {node_id: {source for ids in incoming[node_id].values() for source in ids} for node_id in order}
@@ -695,7 +705,7 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
                     pending.pop(node_id)
                     for key in resources[node_id]:
                         reserved[key] += 1
-                    in_flight[workers.submit(run_node, node_id)] = node_id
+                    in_flight[workers.submit(run_node_cancelled, node_id)] = node_id
             if not in_flight:
                 break
             finished, _ = wait(in_flight, return_when=FIRST_COMPLETED)
@@ -703,7 +713,11 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
                 node_id = in_flight.pop(future)
                 for key in resources[node_id]:
                     reserved[key] -= 1
-                record(node_id, future.result())
+                try:
+                    record(node_id, future.result())
+                except process_runner.ProcessCancelled:
+                    stopped = True
+                    break
     if stopped:
         return {"ok": False, "reason": "运行已停止", "nodes": results}
     return {"nodes": results}

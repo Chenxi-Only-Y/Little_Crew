@@ -2,12 +2,12 @@
 :root:has(.landing)::-webkit-scrollbar { display: none; }
 .home-pagination {
   position: fixed; z-index: 21; inset-inline-end: clamp(7px, 1.65vw, 24px); inset-block-start: 50%;
-  transform: translateY(-50%); display: grid; gap: 1px;
-  padding: 5px 2px; border-radius: 999px; background: rgb(16 18 26 / .62);
+  transform: translateY(-50%); display: grid; gap: 2px;
 }
 .home-pagination a { display: grid; place-items: center; width: 28px; height: 26px; border-radius: 50%; }
 .home-pagination a::before {
-  content: ""; border: 1px solid rgb(255 255 255 / .72); border-radius: 50%; width: 7px; height: 7px;
+  content: ""; border: 1px solid rgb(255 255 255 / .9); border-radius: 50%; width: 7px; height: 7px;
+  mix-blend-mode: difference;
 }
 .home-pagination a:is(:hover, [aria-current])::before { background: white; }
 .home-pagination a[aria-current]::before { width: 9px; height: 9px; }
@@ -75,7 +75,9 @@
 .home-screen :is(button, a):focus-visible { outline-color: var(--home-accent); }
 
 .home-screen {
-  position: sticky; top: min(0px, calc(100dvh - var(--home-screen-height, 100dvh)));
+  /* 2026-12-05：只有首屏（hero）保留「下一屏从下方覆盖」效果。
+   * 后续每个 screen 回归普通文档流，翻页就是正常滚动。 */
+  position: relative;
   display: grid; align-items: center; min-height: 100dvh;
   background: var(--home-paper); color: var(--home-ink); color-scheme: light;
 }

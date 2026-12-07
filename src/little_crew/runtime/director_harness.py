@@ -8,8 +8,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
-from threading import Lock
-from time import monotonic, time
+from threading import Lock, Thread
+from time import monotonic, sleep, time
 from typing import Any, Mapping
 from uuid import uuid4
 
@@ -29,9 +29,26 @@ _PLAN_FIELDS = {"script", "scriptMode", "style", "pace", "shotCount", "products"
 _MANAGED_FIELDS = {"sourceText", "prompt", "model", "imageService", "videoModel", "voiceModel",
                    "musicModel", "vision", "visionModel", "promptModel", "temperature",
                    "reasoningEffort", "maxTokens", "videoResolution", "width", "height", "steps", "seed",
-                   "negativePrompt", "inputMode"}
+                   "negativePrompt", "inputMode", "seriesAssetId", "seriesRevision", "revisionModel",
+                   "seriesReferenceIds", "adoptReference", "timelineEdit"}
 _RUN_ACTIONS = {"run", "retry", "rework"}
 _CONTROL_ACTIONS = {"pause", "resume", "cancel"}
+_TOOL_LABELS = {"write_prompt": "写提示词", "replan": "编排", "dispatch": "派发", "rerun": "重跑"}
+
+
+def _tool_for_op(op: str, *, except_tool: str | None = None) -> str | None:
+    """同一个操作可能由不同工具提出；模型选错工具时改走拥有该操作的工具。"""
+    for name, actions in director_policy.TOOL_ACTIONS.items():
+        if name != except_tool and op in actions:
+            return name
+    return None
+
+
+def _elevation_hint(previous: str | None, tool: str) -> str:
+    label = _TOOL_LABELS.get(tool, tool)
+    if previous is None:
+        return f"已自动按「{label}」权限重试这次操作，请核对确认卡。"
+    return f"已自动从「{_TOOL_LABELS.get(previous, previous)}」切到「{label}」权限重试这次操作，请核对确认卡。"
 
 
 @dataclass(frozen=True)
@@ -74,6 +91,11 @@ def _patch_edit(edits: dict, node: dict, patch: Any) -> None:
     if patch.get("sourceText") is not None or patch.get("imageService") is not None:
         entry.pop("adoptReference", None)
     for field, value in patch.items():
+        if field == "timelineEdit" and isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError as exc:
+                raise ValueError("时间线参数不是有效 JSON。") from exc
         if value is None:
             entry.pop(field, None)
             if field == "model":
@@ -109,6 +131,11 @@ def _diff(before: dict, after: dict, old_request: dict, request: dict, old_edits
     return rows
 
 
+def _context_digest(context: Mapping[str, Any]) -> str:
+    """资产库列表是只读缓存，不参与提案指纹，避免打开小导时异步加载导致确认失效。"""
+    return digest({key: value for key, value in context.items() if key != "assets"})
+
+
 class DirectorHarness:
     """Conversation proposals are one-use and tied to a workbench snapshot."""
 
@@ -128,7 +155,7 @@ class DirectorHarness:
             self._pending = {key: value for key, value in self._pending.items() if value.expires > now}
             if len(self._pending) >= 128:
                 raise ValueError("待确认计划太多，请稍后再试。")
-            self._pending[token] = Proposal(digest(context), now + 900, change, workflow, tuple(steps or ()))
+            self._pending[token] = Proposal(_context_digest(context), now + 900, change, workflow, tuple(steps or ()))
         return token
 
     def detach(self, key: str) -> Proposal:
@@ -176,9 +203,153 @@ class DirectorHarness:
         except OSError as exc:
             raise ValueError("小导轨迹暂时无法保存。") from exc
 
+    def _quick_action(self, message: str, before: dict, observation: dict, context: dict) -> dict | None:
+        """短句运行意图直接路由：继续运行 / 白模啊 不再落到控制或闲聊分支。"""
+        text = message.strip().rstrip("。！!？?")
+        if re.fullmatch(r"(?:停止|取消)(?:渲染|白模渲染|出图|生成)?(?:吧|啊)?|别渲染了|停", text):
+            active = [run for run, _ in self._canvas_runs(context, before)
+                      if run.state in {"pending", "running"}]
+            if active:
+                return None
+            return {"op": "stop-previs", "autorun": True}
+        adopt = re.search(r"(?:采用|使用|用)\s*[「“]?([^，。,\s]{1,24}?)[」”]?\s*(?:的)?\s*(?:人物|角色)?资产", text)
+        if adopt:
+            name = adopt.group(1).strip()
+            candidates = [asset for asset in (context.get("assets") or [])
+                          if asset.get("type") == "character"
+                          and name in {str(asset.get("label") or ""), str(asset.get("sheet") or "")}]
+            if not candidates:
+                candidates = [asset for asset in (context.get("assets") or [])
+                              if asset.get("type") == "character"
+                              and (name in str(asset.get("label") or "") or name in str(asset.get("sheet") or ""))]
+            if len(candidates) == 1:
+                asset = candidates[0]
+                return {"op": "adopt-character", "assetId": asset.get("id"), "label": asset.get("label"),
+                        "sheet": asset.get("sheet"), "autorun": False}
+            if len(candidates) > 1:
+                return {"op": "clarify", "reply": "资产库里有多个匹配角色：" +
+                        "、".join(str(row.get("label")) for row in candidates[:6]) + "。请说得具体一点。"}
+            return {"op": "clarify", "reply": f"资产库里没有找到「{name}」这个人物资产。"}
+        register = re.search(r"(?:存为|保存为|作为)\s*([^\s，,。]{1,20}?)(?:的)?\s*(人物|角色|场景|道具)资产", text)
+        if register:
+            images = [item for item in (context.get("attachments") or [])
+                      if item.get("kind") == "image" and item.get("url")]
+            if not images:
+                return {"op": "clarify", "reply": "请先把图片上传到小导，再说「存为……资产」。"}
+            raw_name = register.group(1).strip("「」“”\"' ")
+            if raw_name in {"这张", "这张图", "图片", "它", "这个"}:
+                named = re.search(r"(?:这是|叫|名字叫|命名为)\s*([^\s，,。]{1,20})", text)
+                raw_name = named.group(1) if named else ""
+            if not raw_name:
+                return {"op": "clarify", "reply": "请给资产起个名字，例如「存为小红的人物资产」。"}
+            return {"op": "register-asset", "assetKind": {"人物": "character", "角色": "character",
+                                                           "场景": "scene", "道具": "prop"}[register.group(2)],
+                    "name": raw_name, "url": images[0]["url"], "autorun": False}
+        if re.search(r"成片|全片|出片|视频成片", text) and not re.search(r"白模|删除|去掉|不要|怎么|为什么|什么|导出|下载|保存", text):
+            # 一键成片：补齐 视频/审核/成片 产物链，再把成片节点和上游一起跑完。
+            return {"op": "ensure-master", "autorun": bool(re.search(r"一键|直接", text))}
+        if re.search(r"导出|下载|保存成片|拿成片", text):
+            master = next((node for node in before["nodes"] if node["artifact"] == "episode.master"), None)
+            if master is None:
+                return {"op": "clarify", "reply": "画布上还没有成片节点；先说「做成片」，补全链路后再导出。"}
+            if (observation.get("nodes") or {}).get(master["id"], {}).get("status") != "ready":
+                return {"op": "clarify", "reply": "成片还没生成完成；等成片节点就绪后再导出。"}
+            return {"op": "download-master", "target": master["id"], "autorun": True}
+        if re.search(r"渲染|出图|出片", text) and not re.search(r"删除|去掉|不要|不渲染|怎么|为什么", text):
+            previs = [node for node in before["nodes"] if node["artifact"] == "previs.layouts"]
+            if previs:
+                rows = observation.get("nodes") or {}
+                ready = [node for node in previs if rows.get(node["id"], {}).get("status") == "ready"]
+                number = re.search(r"白模(?:预演)?\s*[·.、]?\s*(\d{1,3})", text)
+                targets = ready or previs
+                if number:
+                    wanted = int(number.group(1))
+                    matched = []
+                    for node in targets:
+                        match = re.search(r"(\d+)\s*$", node["title"])
+                        if match and int(match.group(1)) == wanted:
+                            matched.append(node)
+                    if matched:
+                        targets = matched
+                return {"op": "render-previs", "targets": [node["id"] for node in targets], "autorun": True}
+        if re.fullmatch(r"(?:继续|接着)(?:吧|啊|做|来)?", text):
+            active = [run for run, _ in self._canvas_runs(context, before)
+                      if run.state in {"pending", "running"}]
+            if active:
+                return None
+            rows = observation.get("nodes") or {}
+            waiting = [node for node in before["nodes"]
+                       if rows.get(node["id"], {}).get("status") in {"waiting", "failed"}]
+            if waiting:
+                return {"op": "run", "target": waiting[0]["id"], "scope": "node"}
+            previs = [node for node in before["nodes"] if node["artifact"] == "previs.layouts"
+                      and rows.get(node["id"], {}).get("status") == "ready"]
+            if previs:
+                return {"op": "render-previs", "targets": [node["id"] for node in previs], "autorun": True}
+            return {"op": "clarify", "reply": "当前没有待运行的节点；要重跑哪个节点直接说节点名。"}
+        if re.fullmatch(r"(?:继续|接着)(?:运行|跑|做)|往下跑|接着跑", text):
+            active = [run for run, _ in self._canvas_runs(context, before)
+                      if run.state in {"pending", "running"}]
+            if active:
+                return {"op": "clarify", "reply": "当前还有任务在运行，等它完成会自动继续。"}
+            rows = observation.get("nodes") or {}
+            waiting = [node for node in before["nodes"]
+                       if rows.get(node["id"], {}).get("status") in {"waiting", "failed"}]
+            if waiting:
+                return {"op": "run", "target": waiting[0]["id"], "scope": "node"}
+            return {"op": "clarify", "reply": "当前没有待运行的节点；要重跑哪个节点直接说节点名。"}
+        if re.fullmatch(r"接(?:上|吧|上吧|受|着)?", text):
+            master = next((node for node in before["nodes"] if node["artifact"] == "episode.master"), None)
+            if master is None:
+                return {"op": "clarify", "reply": "画布上还没有成片节点，先加「成片」再运行。"}
+            return {"op": "run", "target": None, "scope": "all", "allowRepair": True, "autorun": True}
+        if re.search(r"(?:接上|连上|连接).{0,8}(?:检查|审片)|(?:检查|审片).{0,8}(?:接上|连上|连接)", text):
+            review = next((node for node in before["nodes"] if node["artifact"] == "review.precompose"), None)
+            master = next((node for node in before["nodes"] if node["artifact"] == "episode.master"), None)
+            if review and master:
+                return {"op": "link", "source": review["id"], "target": master["id"]}
+            return {"op": "clarify", "reply": "画布上没有可连接的合成前检查或成片节点；先加节点再说。"}
+        if re.search(r"白模|预演", text) and re.search(r"机位|角度|俯|仰|抬|降|推|拉|焦|布局|人物|道具|参考", text):
+            previs = [node for node in before["nodes"] if node["artifact"] == "previs.layouts"]
+            number = re.search(r"白模(?:预演)?\s*[·.、]?\s*(\d{1,3})", text)
+            if previs and number:
+                wanted = int(number.group(1))
+                target = None
+                for node in previs:
+                    match = re.search(r"(\d+)\s*$", node["title"])
+                    if match and int(match.group(1)) == wanted:
+                        target = node
+                        break
+                if target is not None:
+                    shot_ids = (observation.get("nodes") or {}).get(target["id"], {}).get("shotIds") or []
+                    patch = {"shot": {}}
+                    degree = re.search(r"(\d+(?:\.\d+)?)\s*度", text)
+                    if degree:
+                        patch["shot"]["angle_deg"] = float(degree.group(1))
+                    if patch["shot"]:
+                        return {"op": "previs", "nodeId": target["id"],
+                                "previsShotId": shot_ids[0] if shot_ids else None,
+                                "previsPatch": patch}
+        if re.search(r"白模|预演", text) and not re.search(r"删除|去掉|只留|加|新增|改|调整|机位|角度|镜头|人物|道具|布局|参考|抬|降|移|拉近|推远|换", text):
+            previs = [node for node in before["nodes"] if node["artifact"] == "previs.layouts"]
+            if not previs:
+                return {"op": "clarify", "reply": "画布上没有白模预演节点；要我先加一个吗？"}
+            if re.search(r"所有|全部|每个|都|逐个", text) and len(previs) > 1:
+                # 用户说“所有白模”时，一次提交全部白模节点，而不是只跑第一个。
+                return {"op": "run", "targets": [node["id"] for node in previs], "scope": "node"}
+            rows = observation.get("nodes") or {}
+            pending = [node for node in previs if rows.get(node["id"], {}).get("status") != "ready"]
+            target = (pending or previs)[0]
+            action = {"op": "run", "target": target["id"], "scope": "node"}
+            if len(previs) > 1:
+                action["reply"] = f"运行白模预演「{target['title']}」；还有 {len(previs) - 1} 个白模节点，确认卡里可以勾选一起跑。"
+            return action
+        return None
+
     def propose(self, body: Mapping[str, Any], *, prompt_edit: tuple[str, str] | None = None,
                 node_references: Mapping[str, str] | None = None, restricted_targets: set[str] | None = None,
-                allowed_actions: frozenset[str] | None = None, from_model: bool = False) -> dict:
+                allowed_actions: frozenset[str] | None = None, from_model: bool = False,
+                tool: str | None = None, change_action: Mapping[str, Any] | None = None) -> dict:
         message, context = body.get("message"), body.get("context")
         if not isinstance(message, str) or not 0 < len(message.strip()) <= 12100 or not isinstance(context, dict):
             raise ValueError("请输入调度要求。")
@@ -187,46 +358,267 @@ class DirectorHarness:
         request = deepcopy(context["request"])
         before = build_engine_plan(request)
         by_id = {node["id"]: node for node in before["nodes"]}
+        if change_action is not None or prompt_edit is not None:
+            active = [run for run, _ in self._canvas_runs(context, before) if run.state in {"pending", "running"}]
+            if active:
+                raise DirectorBlocked(
+                    f"当前画布还有 {len(active)} 个任务在运行；现在改画布会和运行结果冲突，"
+                    "请等任务结束或先停止再改。")
         edits = deepcopy(context["edits"])
         if set(edits) - by_id.keys() or any(not isinstance(entry, dict) for entry in edits.values()):
             raise ValueError("节点配置已变化，请重试。")
         if prompt_edit is None:
             _check_director_access(message)
         observation = self.observe(context, before)
+        attachments = body.get("attachments") if isinstance(body.get("attachments"), list) else []
+        image_attachments = [item for item in attachments
+                             if isinstance(item, dict) and item.get("kind") == "image"
+                             and isinstance(item.get("url"), str)]
         failed = context.get("failed", [])
         decision_context = {**context, "failed": list(dict.fromkeys([
             *(key for key, row in observation.get("nodes", {}).items() if row.get("status") == "failed"),
             *(key for key in failed if isinstance(key, str) and key in by_id),
         ]))} if isinstance(failed, list) else context
+        elevated: str | None = None
         if prompt_edit is not None:
             target, prompt = prompt_edit
             action = {"op": "edit", "target": target, "patch": {"sourceText": prompt}}
+        elif change_action is not None:
+            # 2026-12-06：模型的工具参数已经是结构化的 (action/artifact/nodeId…)，
+            # 不再经过 decide() 的自然语言解析，避免“模型说对了、解码器听不懂”。
+            action = dict(change_action)
         else:
-            if brief := production_brief(message, body.get("brief"), shot_limit=STORYBOARD_CAPACITY):
+            quick = self._quick_action(message, before, observation,
+                                       {**context, "attachments": image_attachments}) if len(message.strip()) <= 40 else None
+            if quick is not None:
+                action = quick
+            elif brief := production_brief(message, body.get("brief"), shot_limit=STORYBOARD_CAPACITY):
                 if allowed_actions is not None and "production" not in allowed_actions:
-                    raise DirectorBlocked("当前模式只允许相应的导演操作。新建制作计划请切换到「编排」。")
-                return {**self._propose_production(brief, context, before["hash"]), "observation": observation}
-            action = decide(message, before["nodes"], decision_context, PRODUCTS, references=node_references)
+                    reroute = _tool_for_op("production", except_tool=tool)
+                    if reroute is None:
+                        raise DirectorBlocked("当前模式只允许相应的导演操作。新建制作计划请切换到「编排」。")
+                    previous_tool, tool = tool, reroute
+                    allowed_actions = director_policy.TOOL_ACTIONS[reroute]
+                    elevated = _elevation_hint(previous_tool, reroute)
+                result = {**self._propose_production(brief, context, before["hash"]), "observation": observation}
+                if elevated:
+                    result["reply"] = elevated
+                return result
+            else:
+                action = decide(message, before["nodes"], decision_context, PRODUCTS, references=node_references)
         op, target_id = action["op"], action.get("target")
-        if allowed_actions is not None and op not in allowed_actions:
-            raise DirectorBlocked("当前模式或工具无权提出这项操作。画布和交付权限由工作台管理。")
+        run_targets = [str(key) for key in (action.get("targets") or ()) if key]
+        if op in _RUN_ACTIONS and run_targets:
+            if any(key not in by_id for key in run_targets):
+                raise ValueError("要运行的节点不在当前画布上。")
+            target_id = target_id or run_targets[0]
+            action["target"] = target_id
+        if op == "register-asset":
+            kind = str(action.get("assetKind") or "")
+            name = str(action.get("name") or "").strip()
+            url = str(action.get("url") or "")
+            if kind not in {"character", "scene", "prop"} or not name or not url:
+                raise ValueError("资产类型、名称或图片无效。")
+            if not re.fullmatch(r"/v1/workflow-media/[a-f0-9]{32}\.(?:png|jpg|webp)", url):
+                raise ValueError("资产图片必须是已上传的图片。")
+            if not context.get("seriesKey"):
+                raise ValueError("请先打开一个系列项目，才能保存资产。")
+            change = {"op": "register-asset", "assetKind": kind, "name": name, "url": url,
+                      "request": request, "edits": edits,
+                      "planHash": before["hash"], "nextPlanHash": before["hash"]}
+            return {"kind": "proposal", "id": self._register(context, change), "op": "register-asset",
+                    "reply": f"将把这张图保存为「{name}」的{'人物' if kind == 'character' else '场景' if kind == 'scene' else '道具'}资产。",
+                    "diff": [{"label": "存入资产库", "after": name, "nodeId": None}],
+                    "cost": {"status": "local", "estimatedCny": 0},
+                    "risks": [], "affected": [], "manualRun": False, "autoRun": False,
+                    "observation": observation}
+        if op == "adopt-character":
+            asset_id = str(action.get("assetId") or "")
+            label = str(action.get("label") or "")
+            sheet = str(action.get("sheet") or "")
+            names = {value for value in (label, sheet) if value}
+            anchors = [node for node in before["nodes"]
+                       if node["artifact"] == "character.anchor_set"
+                       and any(name.casefold() in str(node.get("title", "")).casefold() for name in names)]
+            shots = [node for node in before["nodes"]
+                     if node["artifact"] in {"shot.image", "shot.video"}
+                     and names & {str(value) for value in (node.get("shotIdentity") or {}).get("characters", [])}]
+            targets = [*anchors, *shots]
+            if not asset_id or not targets:
+                raise ValueError(f"画布上没有可绑定「{label or sheet or '该角色'}」的角色参考图或镜头节点。")
+            adopted = deepcopy(edits)
+            for node in anchors:
+                adopted[node["id"]] = {**adopted.get(node["id"], {}), "seriesAssetId": asset_id}
+            for node in shots:
+                existing = adopted.get(node["id"], {})
+                refs = list(dict.fromkeys([*(existing.get("seriesReferenceIds") or []), asset_id]))
+                adopted[node["id"]] = {**existing, "seriesReferenceIds": refs}
+            change = {"op": "adopt-character", "targets": [node["id"] for node in targets],
+                      "assetId": asset_id, "request": request, "edits": adopted,
+                      "planHash": before["hash"], "nextPlanHash": before["hash"]}
+            return {"kind": "proposal", "id": self._register(context, change), "op": "adopt-character",
+                    "reply": f"采用「{label or sheet}」的人物资产，将对 {len(targets)} 个节点生效。",
+                    "diff": [{"label": node["title"], "after": f"绑定资产：{label or sheet}",
+                              "nodeId": node["id"]} for node in targets],
+                    "cost": {"status": "local", "estimatedCny": 0},
+                    "risks": ["已生成的首帧和视频会标记为待更新，采用后需要重跑相关节点。"],
+                    "affected": [{"id": node["id"], "title": node["title"], "agent": "character_designer",
+                                  "defaultSelected": True} for node in targets],
+                    "manualRun": True, "autoRun": False, "observation": observation}
+        if op == "ensure-master":
+            # 一键成片：在现有画布上补齐视频 + 审核门禁 + 成片产物，然后运行成片节点。
+            products = sorted({*(request.get("products") or DEFAULT_PRODUCTS), "shot.image", "shot.video",
+                               "episode.master", *_GATES})
+            if request.get("manual"):
+                if not request.get("script", "").strip():
+                    raise ValueError("当前是手动画布，没有剧本，无法自动补全视频/成片链。")
+                request.update(manual=False, shotMode="storyboard")
+            request["products"] = products
+            after = build_engine_plan(request)
+            by_id = {node["id"]: node for node in after["nodes"]}
+            master = next((node for node in after["nodes"] if node["artifact"] == "episode.master"), None)
+            if master is None:
+                raise ValueError("当前计划无法补全成片节点，请检查剧本和产物配置。")
+            ensure_chain = True
+            action = {"op": "run", "target": master["id"], "scope": "node", "allowRepair": True,
+                      "autorun": action.get("autorun", False)}
+            op, target_id = "run", master["id"]
+            target = by_id.get(target_id)
+        else:
+            ensure_chain = False
+        if op == "previs":
+            target_id = str(action.get("nodeId") or target_id or "")
+            node = by_id.get(target_id)
+            if node is None or node["artifact"] != "previs.layouts":
+                raise ValueError("请指定一个白模预演节点。")
+            patch = action.get("previsPatch")
+            if isinstance(patch, str):
+                try:
+                    patch = json.loads(patch)
+                except ValueError as exc:
+                    raise ValueError("白模布局参数不是有效 JSON。") from exc
+            if not isinstance(patch, dict) or not patch:
+                raise ValueError("白模布局参数不能为空。")
+            # 模型会把机位参数放在 shot 里，也可能直接放在顶层；统一归一化，忽略 camera 等未知字段。
+            patch = dict(patch)
+            shot = dict(patch.get("shot") or {})
+            for key in ("shot_size", "camera_movement", "lens_mm", "angle_deg", "azimuth_deg", "duration_sec"):
+                if key in patch:
+                    shot[key] = patch.pop(key)
+            if shot:
+                patch["shot"] = shot
+            patch = {key: value for key, value in patch.items()
+                     if key in {"shot", "subjects", "set", "placement", "referenceImage"}}
+            if not patch:
+                raise ValueError("白模布局参数只支持 shot/subjects/set/placement/referenceImage。")
+            shot_id = str(action.get("previsShotId") or node.get("params", {}).get("shotId") or "")
+            if not shot_id:
+                raise ValueError("请指定要修改的白模镜头。")
+            change = {"op": "previs-edit", "target": node["id"], "request": request, "edits": edits,
+                      "previsEdits": {node["id"]: {shot_id: patch}},
+                      "planHash": before["hash"], "nextPlanHash": before["hash"]}
+            return {"kind": "proposal", "id": self._register(context, change), "op": "previs-edit",
+                    "diff": [{"label": "白模镜头", "after": f"{node['title']} · {shot_id}", "nodeId": node["id"]}],
+                    "cost": {"status": "local", "estimatedCny": 0},
+                    "risks": ["白模布局改动后需要重新渲染该镜头才能看到新画面。"],
+                    "affected": [{"id": node["id"], "title": node["title"], "agent": "storyboard_artist",
+                                  "defaultSelected": True}],
+                    "manualRun": False, "autoRun": False, "observation": observation}
+        if op == "download-master":
+            master_id = str(action.get("target") or "")
+            if master_id not in by_id or by_id[master_id]["artifact"] != "episode.master":
+                raise ValueError("画布上没有成片节点。")
+            if (observation.get("nodes") or {}).get(master_id, {}).get("status") != "ready":
+                raise ValueError("成片还没生成完成。")
+            change = {"op": "download-master", "target": master_id, "request": request, "edits": edits,
+                      "planHash": before["hash"], "nextPlanHash": before["hash"]}
+            return {"kind": "proposal", "id": self._register(context, change), "op": "download-master",
+                    "diff": [{"label": "导出", "after": "成片视频"}], "cost": {"status": "local", "estimatedCny": 0},
+                    "risks": [], "affected": [{"id": master_id, "title": by_id[master_id]["title"],
+                                                "agent": "post_production", "defaultSelected": True}],
+                    "manualRun": False, "autoRun": True, "observation": observation}
+        if op == "stop-previs":
+            change = {"op": "stop-previs", "target": None, "request": request, "edits": edits,
+                      "planHash": before["hash"], "nextPlanHash": before["hash"]}
+            return {"kind": "proposal", "id": self._register(context, change), "op": "stop-previs",
+                    "diff": [{"label": "停止", "after": "白模渲染"}], "cost": {"status": "local", "estimatedCny": 0},
+                    "risks": [], "affected": [], "manualRun": False, "autoRun": True, "observation": observation}
+        if op == "render-previs":
+            # 白模节点只生成“布局”；用户说“渲染”时由前端逐个调用白模渲染接口。
+            ids = [str(key) for key in (action.get("targets") or ()) if key in by_id]
+            if not ids:
+                raise ValueError("没有可渲染的白模节点。")
+            items = [{"id": key, "title": by_id[key]["title"], "agent": by_id[key].get("agent", "storyboard_artist"),
+                      "requires": [], "defaultSelected": True} for key in ids]
+            change = {"op": "render-previs", "targets": ids, "request": request, "edits": edits,
+                      "planHash": before["hash"], "nextPlanHash": before["hash"]}
+            return {"kind": "proposal", "id": self._register(context, change), "op": "render-previs",
+                    "diff": [{"label": "渲染范围", "after": f"{len(ids)} 个白模节点"}],
+                    "cost": {"status": "local", "estimatedCny": 0},
+                    "risks": ["只渲染已经生成布局的白模；失败的镜头会跳过并保留布局。"],
+                    "affected": items, "manualRun": False, "autoRun": True, "observation": observation}
+        remove_ids: list[str] = []
+        if op == "remove":
+            remove_ids = [str(key) for key in (action.get("targets") or []) if key]
+            if not remove_ids and target_id:
+                remove_ids = [str(target_id)]
+            if not remove_ids:
+                raise ValueError("删除节点需要指定节点。")
+            if change_action is not None and any(key not in by_id for key in remove_ids):
+                raise ValueError("要删除的节点不在当前画布上。")
+            if target_id is None:
+                target_id = remove_ids[0]
+                action["target"] = target_id
+        if change_action is not None:
+            if op == "add" and action.get("artifact") not in PRODUCTS:
+                raise ValueError("未知的产物类型；artifact 必须是当前画布支持的产物 id。")
+            if op in {"link", "unlink"} and (action.get("source") not in by_id or target_id not in by_id):
+                raise ValueError("连线两端必须都是当前画布上的节点。")
+            if op in _RUN_ACTIONS and target_id is not None and target_id not in by_id:
+                raise ValueError("要运行的节点不在当前画布上。")
+        if allowed_actions is not None and op not in allowed_actions and prompt_edit is None:
+            reroute = _tool_for_op(op, except_tool=tool)
+            if reroute is not None:
+                previous_tool, tool = tool, reroute
+                allowed_actions = director_policy.TOOL_ACTIONS[reroute]
+                elevated = _elevation_hint(previous_tool, reroute)
+            elif op in director_policy.READ_ACTIONS:
+                # 模型把“查看/确认”当成了变更工具提交：给操作提示，而不是抛权限错误。
+                return clarification(
+                    "这项要求更像是查看/确认，没有产生需要确认的变更。查进度直接问「当前进度」即可；"
+                    "要新建或修改画布，请给出明确指令（例如：60 秒白模短片，主题「…」，只做白模）。",
+                    {"kind": "direction"},
+                )
+            else:
+                raise DirectorBlocked("当前模式或工具无权提出这项操作。画布和交付权限由工作台管理。")
         if from_model and op in _RUN_ACTIONS | {"edit", "link", "unlink"}:
-            if op in _RUN_ACTIONS and (not target_id or action.get("scope") == "downstream"):
-                raise DirectorBlocked("模型只能提出单节点执行或重跑。全图和下游批量运行请从工作台确认。")
-            for node_id in (target_id, action.get("source")):
+            scope = action.get("scope") or "node"
+            if op == "run":
+                if scope == "all" and target_id is not None:
+                    raise ValueError("全部运行时不要指定起始节点。")
+                if scope in {"node", "downstream"} and not target_id:
+                    raise ValueError("请指定要运行的节点。")
+            elif op in _RUN_ACTIONS and not target_id:
+                raise ValueError("请指定要重跑/返工的节点。")
+            for node_id in (target_id, action.get("source"), *remove_ids):
                 artifact = by_id.get(node_id, {}).get("artifact", "")
-                if artifact.startswith("review.") or artifact == "compliance.report":
-                    raise DirectorBlocked("这些节点由独立审核或合规岗位操作。")
+                if (artifact.startswith("review.") or artifact == "compliance.report") and op not in _RUN_ACTIONS:
+                    raise DirectorBlocked("独立审核/合规节点只能运行，小导不能替它写结论或改配置。")
         if from_model and op == "plan" and "script" in action["patch"]:
             raise DirectorBlocked("小导可以拟计划和提示词。完整剧本请由编剧交付或由用户导入。")
         if restricted_targets and op in _RUN_ACTIONS | {"edit", "remove", "link", "unlink"}:
-            if target_id not in restricted_targets or action.get("source", target_id) not in restricted_targets:
+            targets = remove_ids if op == "remove" else [target_id, action.get("source", target_id)]
+            if any(key not in restricted_targets for key in targets):
                 raise ValueError("模型提出的操作超出本消息引用的节点，请重新指定目标。")
         if op == "clarify":
             if action.get("reply"):
-                return clarification(action["reply"], action.get("awaiting") or {"kind": "target", "topic": digest(message)})
+                answer = clarification(action["reply"], action.get("awaiting") or {"kind": "target", "topic": digest(message)})
+                if message.strip() in {"?", "？"} or action.get("localOnly"):
+                    answer["localOnly"] = True
+                return answer
             return {"kind": "clarification", "modelSuggested": True,
-                    "reply": "你希望我先查当前这集的进度、调整一个节点，还是起草新的制作计划？也可以直接用 @ 指定节点，告诉我想改成什么效果。",
+                    "reply": "我没能从这句话里识别出具体操作。可以直接说：加「白模预演」节点、删除某个节点、"
+                             "连接 A → B、运行某个节点，或先用 @ 选中节点再说要改什么。",
                     "awaiting": {"kind": "direction"}}
         target = by_id.get(target_id)
         if op in _RUN_ACTIONS | {"inspect", "compare", "remove"}:
@@ -295,19 +687,32 @@ class DirectorHarness:
                                 edits[new].pop("sourceText", None)
         elif op == "add":
             artifact = action["artifact"]
+            count = max(1, min(20, int(action.get("count") or 1)))
             right = max((node["position"]["x"] for node in before["nodes"]), default=-230)
-            request["additions"] = [*request.get("additions", []), {
-                "id": uuid4().hex, "artifact": artifact, "position": {"x": min(right + 310, 49500), "y": 90},
-            }]
+            additions = list(request.get("additions", []))
+            for index in range(count):
+                additions.append({
+                    "id": uuid4().hex, "artifact": artifact,
+                    "position": {"x": min(right + 310 + index * 310, 49500), "y": 90},
+                })
+            request["additions"] = additions
         elif op == "remove":
-            if target["artifact"] in _GATES:
-                raise DirectorBlocked("小导不能移除独立审片或合规门禁。")
-            _delete(request, target_id)
+            for key in remove_ids:
+                if by_id[key]["artifact"] in _GATES:
+                    raise DirectorBlocked("小导不能移除独立审片或合规门禁。")
+                _delete(request, key)
         elif op in {"link", "unlink"}:
             source = action["source"]
-            if by_id[source]["artifact"] in _GATES or target["artifact"] in _GATES:
+            gate_link = (op == "link" and by_id[source]["artifact"] == "review.precompose"
+                         and target["artifact"] == "episode.master")
+            if (by_id[source]["artifact"] in _GATES or target["artifact"] in _GATES) and not gate_link:
                 raise DirectorBlocked("独立审片和合规的连线由用户在画布配置。")
             edge = {"from": source, "to": target_id}
+            if (op == "link" and by_id[source]["artifact"] == "review.precompose"
+                    and any(row.get("from") == source and row.get("to") == target_id for row in before["edges"])):
+                answer = clarification("合成前检查已经接在成片节点上了，可以直接运行。", {"kind": "direction"})
+                answer["localOnly"] = True
+                return answer
             links = [row for row in request.get("links", []) if row != edge]
             excluded = [row for row in request.get("excludedLinks", []) if row != edge]
             request["links"] = [*links, edge] if op == "link" else links
@@ -326,7 +731,11 @@ class DirectorHarness:
             control_id = active_runs[0]
         after = build_engine_plan(request)
         after_ids = {node["id"] for node in after["nodes"]}
-        if any(node["artifact"] in _GATES and node["id"] not in after_ids for node in before["nodes"]):
+        delivery_gates = [node for node in before["nodes"]
+                          if node["artifact"] in _GATES and node["id"] not in after_ids]
+        # 只在“仍然有交付（成片节点）”时禁止小导移除审核/合规门禁；
+        # 如果这次计划把成片也去掉了（例如只留白模链），审核门禁随交付一起移除是合法的。
+        if delivery_gates and any(node["artifact"] == "episode.master" for node in after["nodes"]):
             raise DirectorBlocked("计划改动会移除独立审核，不能由小导执行。")
         edits = {key: value for key, value in edits.items() if key in after_ids}
         rows = _diff(before, after, context["request"], request, context["edits"], edits)
@@ -336,13 +745,20 @@ class DirectorHarness:
         workflow = None
         cost = {"status": "local", "estimatedCny": 0}
         risks = []
+        if prompt_edit is not None or (change_action is not None and op == "edit"):
+            risks.append("这是节点输入改动，需要重跑该节点（及其下游）才生效。")
         change = {"op": op, "target": target_id, "request": request, "edits": edits,
                   "planHash": before["hash"], "nextPlanHash": after["hash"]}
+        if ensure_chain:
+            change["planRepair"] = True
         affected = []
         if op in _RUN_ACTIONS or op == "edit":
             scope = action.get("scope")
             workflow = {"plan": request, "confirmedHash": after["hash"], "edits": edits, "target": target_id,
-                        "downstream": scope == "downstream", "reuseInputs": scope == "node" or op == "edit",
+                        "downstream": scope == "downstream",
+                        # 运行单个节点默认补齐上游（与工作台「补齐上游并运行」一致）；
+                        # 编辑/重跑/返工尽量复用已有上游，不重复生成。
+                        "reuseInputs": op in {"edit", "retry", "rework"} or scope == "reuse",
                         "force": op in {"retry", "rework"}, "seriesKey": context.get("seriesKey"),
                         "boardId": context.get("boardId"),
                         "continuityEdits": context.get("continuityEdits", {}),
@@ -352,21 +768,69 @@ class DirectorHarness:
             if op == "edit":
                 workflow = None
             else:
-                affected = review["scope"]
+                if op in _RUN_ACTIONS and len(run_targets) > 1:
+                    affected = []
+                    for key in run_targets:
+                        probe: dict = {}
+                        engine_workflow({**workflow, "confirmModelUse": True, "target": key}, preview=probe)
+                        affected.extend(probe["scope"])
+                    affected = list(dict.fromkeys(affected))
+                else:
+                    affected = review["scope"]
+                if op == "run" and not action.get("scope") and target_id:
+                    risks.append("会先补齐未就绪的上游产物，再运行该节点。")
+                if op in _RUN_ACTIONS and action.get("scope") in {"all", "downstream"}:
+                    risks.append(f"本次会批量运行 {len(affected)} 个节点，请核对受影响节点后再确认。")
                 masters = [key for key in affected if by_id[key]["artifact"] == "episode.master"]
                 if masters:
-                    if not all(any(edge["to"] == key and edge["label"] == "review.precompose" for edge in validated["edges"])
-                               for key in masters):
-                        raise DirectorBlocked("请先将独立的合成前检查接入成片节点。")
+                    gate = next((node for node in after["nodes"] if node["artifact"] == "review.precompose"), None)
+                    missing = [key for key in masters
+                               if not any(edge["to"] == key and edge["label"] == "review.precompose"
+                                          for edge in validated["edges"])]
+                    if missing:
+                        if not action.get("allowRepair"):
+                            answer = clarification(
+                                "成片节点还没接「合成前检查」。回复「接」，我就补上检查并继续全部渲染。",
+                                {"kind": "direction"})
+                            answer["localOnly"] = True
+                            return answer
+                        # 用户在明确回复“接”后才自动补节点/连线并继续运行。
+                        links = list(request.get("links", []))
+                        if gate is None:
+                            gate_id = "review.precompose:manual-" + uuid4().hex
+                            gate_title = "合成前检查"
+                            right = max((node.get("position", {}).get("x", 0) for node in before["nodes"]),
+                                        default=-230)
+                            request["additions"] = [*request.get("additions", []), {
+                                "id": gate_id.split(":manual-", 1)[1], "artifact": "review.precompose",
+                                "position": {"x": min(right + 310, 49500), "y": 90},
+                            }]
+                        else:
+                            gate_id, gate_title = gate["id"], gate["title"]
+                        for key in missing:
+                            edge = {"from": gate_id, "to": key}
+                            if edge not in links:
+                                links.append(edge)
+                        request["links"] = links
+                        after = build_engine_plan(request)
+                        change["request"] = request
+                        change["nextPlanHash"] = after["hash"]
+                        change["planRepair"] = True
+                        workflow.update(plan=request, confirmedHash=after["hash"])
+                        review = {}
+                        engine_workflow({**workflow, "confirmModelUse": True}, preview=review)
+                        validated = review
+                        affected = review["scope"]
+                        rows.append({"label": "自动补前置", "nodeId": gate_id,
+                                     "after": f"{gate_title} → " + "、".join(by_id[key]["title"] for key in missing)})
+                        risks.append("已自动补上「合成前检查」节点/连线，再继续运行。")
                     workflow["directorRequireReview"] = True
                     risks.append("成片前必须收到独立的合成前检查通过结果。交付仍由用户批准。")
                 if review.get("metered"):
                     cost = {"status": "unknown", "estimatedCny": None}
-                    risks.append("缺少可核验的费用上限。小导无法代为提交，需在工作台按原流程确认。")
-                    change["handoff"] = {key: workflow[key] for key in
-                                         ("target", "downstream", "reuseInputs", "force", "directorRequireReview")
-                                         if key in workflow}
-                    workflow = None
+                    # 用户在对话里已经明确要求运行并点过确认卡，就直接提交；
+                    # 不再弹第二个“确认运行计划”窗口（2026-12-06 用户反馈）。
+                    risks.append("费用无法预先核验；确认后将直接提交，并按服务商实际用量结算。")
                 if not rows:
                     rows = [{"label": "运行范围", "after": f"{len(affected)} 个节点"}]
         if op in _CONTROL_ACTIONS:
@@ -394,10 +858,40 @@ class DirectorHarness:
             if op == "plan":
                 affected_set.update(after_ids)
         ordered = dict.fromkeys([*affected, *node_info])
-        return {"kind": "proposal", "id": token, "op": op, "diff": rows, "cost": cost, "risks": risks,
-                "affected": [{"id": key, "title": node_info[key]["title"], "agent": PRODUCTS[node_info[key]["artifact"]]["provider"]}
-                             for key in ordered if key in affected_set],
-                "manualRun": "handoff" in change, "observation": observation}
+        upstream: dict[str, list[str]] = {}
+        for edge in after.get("edges", []):
+            upstream.setdefault(edge["to"], []).append(edge["from"])
+        changed_nodes = {row["nodeId"] for row in rows if row.get("nodeId")}
+        selected_run_targets = set(run_targets) | ({target_id} if op in _RUN_ACTIONS and target_id else set())
+        affected_items = []
+        for key in ordered:
+            if key not in affected_set or key not in node_info:
+                continue
+            affected_items.append({
+                "id": key, "title": node_info[key]["title"],
+                "agent": PRODUCTS[node_info[key]["artifact"]]["provider"],
+                "requires": [source for source in upstream.get(key, []) if source in affected_set],
+                # 默认只勾「直接改动的节点」/运行目标；前置节点由前端按 requires 自动带选。
+                "defaultSelected": key in changed_nodes or (op in _RUN_ACTIONS and key in selected_run_targets),
+            })
+        result = {"kind": "proposal", "id": token, "op": op, "diff": rows, "cost": cost, "risks": risks,
+                  "affected": affected_items,
+                  "manualRun": "handoff" in change, "observation": observation}
+        if elevated:
+            result["reply"] = elevated
+        source = "structured" if change_action is not None else "prompt" if prompt_edit is not None else None
+        result["autoApply"] = bool(source and op in {"add", "edit", "link", "unlink", "plan"})
+        # 2026-12-06：用户明确说“运行/继续运行/跑白模”时，这本身就是执行指令 ——
+        # 确认卡自动提交，不再要求再点一次（避免“为什么还不运行”）。
+        result["autoRun"] = bool(op in _RUN_ACTIONS and (
+            action.get("autorun") or re.search(r"(?:运行|跑|重跑|执行)", message))
+            and not re.search(r"吗|要不要|先别|不要|确认|怎么|什么|为什么", message))
+        result["highRisk"] = bool(change_action is not None and (
+            op == "remove" or (op in _RUN_ACTIONS and action.get("scope") in {"all", "downstream"})))
+        if source and op in {"edit", "add", "remove", "link", "unlink", "plan"}:
+            result["needsRerun"] = [{"id": key, "title": node_info[key]["title"]}
+                                    for key in affected_set if key in node_info][:8]
+        return result
 
     def confirm(self, body: Mapping[str, Any], *, for_model: bool = False,
                 prepared: Proposal | None = None, manual_confirmation: bool = True) -> Proposal:
@@ -410,7 +904,7 @@ class DirectorHarness:
                 raise ValueError("计划已确认或过期，请重新预览。")
             if (proposal.change["op"] == "model-dialogue") != for_model:
                 raise ValueError("这份提案需要在对应入口确认。")
-            if digest(context) != proposal.snapshot:
+            if _context_digest(context) != proposal.snapshot:
                 raise ValueError("画布已经变化，请重新预览并确认。")
             event = {
                 "time": time(), "proposalId": key, "scopeHash": proposal.snapshot, "action": proposal.change["op"],
@@ -471,8 +965,13 @@ class DirectorHarness:
         latest: dict[str, Any] = {}
         for node_id, result, run, current in self._node_records(context, plan, runs):
             if node_id not in latest:
-                latest[node_id] = {key: result[key] for key in ("status", "error", "evidence", "cacheHit", "seconds", "costCny")
-                                   if key in result} | {"runId": run.run_id} | ({"previousPlan": True} if not current else {})
+                record = {key: result[key] for key in ("status", "error", "evidence", "cacheHit", "seconds", "costCny")
+                          if key in result} | {"runId": run.run_id} | ({"previousPlan": True} if not current else {})
+                if nodes.get(node_id) == "previs.layouts" and isinstance(result.get("value"), list):
+                    record["shotIds"] = [entry.get("shotId") or (entry.get("layout") or {}).get("shotId")
+                                         for entry in result["value"]
+                                         if isinstance(entry, dict) and (entry.get("shotId") or (entry.get("layout") or {}).get("shotId"))]
+                latest[node_id] = record
         budget = {}
         if context.get("seriesKey"):
             series_dir = self._series_dir({"seriesKey": context["seriesKey"]})
@@ -492,6 +991,7 @@ class DirectorHarness:
                 "nodes": latest, "runs": [{"runId": run.run_id, "state": run.state, "stage": run.stage,
                                           "activeNodeIds": run.active_node_ids, "previousPlan": not current}
                                          for run, current in visible_runs],
+                "assets": (context.get("assets") or [])[:80],
                 "budget": {key: budget[key] for key in ("enabled", "limitCny", "spentCny", "reservedCny", "remainingCny", "status")
                            if key in budget}}
 
@@ -571,29 +1071,130 @@ class DirectorHarness:
             observation["nodes"] = dict(list(observation["nodes"].items())[:24])
             return assemble(observation, exchange, getattr(client, "api_key", None), fit) if assemble else fit(observation)
 
-        def read_artifact(node_id):
-            if node_id not in node_index:
+        def read_artifact(nodeId):
+            if nodeId not in node_index:
                 raise ValueError("模型请求的节点不存在于当前画布。")
             for result_id, result, run, current in self._node_records(context, plan):
-                if result_id == node_id:
-                    node = {key: node_index[node_id][key] for key in ("id", "title", "artifact")}
-                    return {"nodeId": node_id, "agent": PRODUCTS[node["artifact"]]["provider"], "node": node,
+                if result_id == nodeId:
+                    node = {key: node_index[nodeId][key] for key in ("id", "title", "artifact")}
+                    return {"nodeId": nodeId, "agent": PRODUCTS[node["artifact"]]["provider"], "node": node,
                             "runId": run.run_id, "record": result, "previousPlan": not current}
-            return {"nodeId": node_id, "status": "尚无可验证的生成记录"}
+            return {"nodeId": nodeId, "status": "尚无可验证的生成记录"}
 
         bindings = {str(item["mention"]): item["nodeId"] for item in offer.get("attachments", []) if "mention" in item}
         targets = mentioned_nodes(offer["message"], bindings) if bindings else set()
 
-        def propose(command, tool):
-            return self.propose({"message": command, "context": context, "brief": offer["brief"]},
+        def model_change(action: str, artifact: str = "", nodeId: str = "", nodeIds: list[str] | None = None,
+                         sourceId: str = "", targetId: str = "", shotCount: int | None = None,
+                         count: int | None = None, style: str = "",
+                         pace: str = "", products: list[str] | None = None,
+                         prompt: str = "", model: str = "", imageService: str = "", videoModel: str = "",
+                         voiceModel: str = "", musicModel: str = "", promptModel: str = "",
+                         visionModel: str = "", vision: str = "", videoResolution: str = "",
+                         temperature: str = "", reasoningEffort: str = "", maxTokens: str = "",
+                         width: str = "", height: str = "", steps: str = "", seed: str = "",
+                         negativePrompt: str = "", inputMode: str = ""):
+            """replan 的结构化参数 -> 画布变更动作（不再解析自然语言）。"""
+            if action == "add":
+                change = {"op": "add", "artifact": artifact, "count": int(count or 1)}
+            elif action == "remove":
+                remove_list = list(dict.fromkeys([*(nodeIds or ()), *([nodeId] if nodeId else [])]))
+                if not remove_list:
+                    raise ValueError("删除节点需要 nodeId 或 nodeIds。")
+                change = {"op": "remove", "targets": remove_list, "target": remove_list[0]}
+            elif action in {"link", "unlink"}:
+                change = {"op": action, "source": sourceId, "target": targetId}
+            elif action == "edit":
+                if not nodeId:
+                    raise ValueError("修改节点需要 nodeId。")
+                raw = {key: value for key, value in {
+                    "prompt": prompt, "model": model, "imageService": imageService,
+                    "videoModel": videoModel, "voiceModel": voiceModel, "musicModel": musicModel,
+                    "promptModel": promptModel, "visionModel": visionModel, "vision": vision,
+                    "videoResolution": videoResolution, "temperature": temperature,
+                    "reasoningEffort": reasoningEffort, "maxTokens": maxTokens, "width": width,
+                    "height": height, "steps": steps, "seed": seed, "negativePrompt": negativePrompt,
+                    "inputMode": inputMode,
+                }.items() if value}
+                if not raw:
+                    raise ValueError("节点修改缺少要改的参数。")
+                patch: dict[str, Any] = {}
+                for key, value in raw.items():
+                    if key in {"width", "height", "steps", "seed", "maxTokens"}:
+                        try:
+                            patch[key] = int(value)
+                        except ValueError as exc:
+                            raise ValueError(f"{key} 必须是整数。") from exc
+                    elif key == "temperature":
+                        try:
+                            patch[key] = float(value)
+                        except ValueError as exc:
+                            raise ValueError("temperature 必须是数字。") from exc
+                    elif key == "vision":
+                        patch[key] = value == "true"
+                    else:
+                        patch[key] = value
+                change = {"op": "edit", "target": nodeId, "patch": patch}
+            elif action == "plan":
+                patch: dict[str, Any] = {}
+                if shotCount is not None:
+                    patch["shotCount"] = shotCount
+                if style:
+                    patch["style"] = style
+                if pace:
+                    patch["pace"] = pace
+                if products:
+                    patch["products"] = list(products)
+                if not patch:
+                    raise ValueError("计划变更缺少参数：shotCount / style / pace / products 至少给一个。")
+                change = {"op": "plan", "patch": patch}
+            else:
+                raise ValueError("未知的画布变更操作。")
+            return self.propose({"message": f"结构化画布变更：{change['op']}", "context": context, "brief": offer["brief"]},
                                 node_references=bindings, restricted_targets=targets,
-                                allowed_actions=director_policy.TOOL_ACTIONS[tool], from_model=True)
+                                allowed_actions=director_policy.TOOL_ACTIONS["replan"],
+                                from_model=True, tool="replan", change_action=change)
 
-        def preview_prompt(node_id, prompt):
-            if node_id not in node_index:
+        def model_dispatch(action: str, nodeId: str = "", runId: str = "", scope: str = "node"):
+            """dispatch 的结构化参数 -> 运行/任务控制动作。"""
+            if action == "run":
+                scope = scope or "node"
+                if scope == "all":
+                    change = {"op": "run", "target": None, "scope": "all"}
+                elif scope == "downstream":
+                    if not nodeId:
+                        raise ValueError("下游运行需要指定起始节点。")
+                    change = {"op": "run", "target": nodeId, "scope": "downstream"}
+                else:
+                    if not nodeId:
+                        raise ValueError("请指定要运行的节点。")
+                    change = {"op": "run", "target": nodeId, "scope": "node"}
+                action_context = context
+            elif action in {"pause", "resume", "cancel"}:
+                change = {"op": action}
+                action_context = {**context, "runId": runId} if runId else context
+            else:
+                raise ValueError("未知的任务操作。")
+            return self.propose({"message": f"结构化任务操作：{action}", "context": action_context, "brief": offer["brief"]},
+                                node_references=bindings, restricted_targets=targets,
+                                allowed_actions=director_policy.TOOL_ACTIONS["dispatch"],
+                                from_model=True, tool="dispatch", change_action=change)
+
+        def model_rerun(nodeId: str, mode: str, note: str = ""):
+            """rerun 的结构化参数 -> 单节点重跑/返工动作。"""
+            change = {"op": mode, "target": nodeId, "scope": "node"}
+            if note:
+                change["note"] = note
+            return self.propose({"message": f"结构化重跑：{mode}", "context": context, "brief": offer["brief"]},
+                                node_references=bindings, restricted_targets=targets,
+                                allowed_actions=director_policy.TOOL_ACTIONS["rerun"],
+                                from_model=True, tool="rerun", change_action=change)
+
+        def preview_prompt(nodeId: str, prompt: str):
+            if nodeId not in node_index:
                 raise ValueError("模型选定的节点不存在于当前画布。")
             return self.propose({"message": offer["message"], "context": context},
-                                prompt_edit=(node_id, prompt), restricted_targets=targets, from_model=True)
+                                prompt_edit=(nodeId, prompt), restricted_targets=targets, from_model=True)
 
         def publish(event):
             kind = event["kind"]
@@ -606,7 +1207,7 @@ class DirectorHarness:
 
         try:
             handlers = {"read_plan": read_plan, "read_artifact": read_artifact, "write_prompt": preview_prompt,
-                        **{tool: lambda command, name=tool: propose(command, name) for tool in director_policy.TOOL_ACTIONS}}
+                        "replan": model_change, "dispatch": model_dispatch, "rerun": model_rerun}
             director_dialogue.run_dialogue(client, offer["message"], snapshot, offer["history"],
                                            handlers, publish, mode=mode, check=check)
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
@@ -620,13 +1221,26 @@ class DirectorHarness:
         if proposal.workflow is not None:
             plan = build_engine_plan(proposal.workflow["plan"])
             nodes = {node["id"]: node for node in plan["nodes"]}
+            selected = [str(item) for item in (body.get("selectedNodeIds") or ()) if item]
+            if selected and change["op"] in _RUN_ACTIONS:
+                chosen = [key for key in dict.fromkeys(selected) if key in nodes]
+                if not chosen:
+                    raise ValueError("请选择要运行的节点。")
+                task = {"proposalId": body["id"], "planHash": plan["hash"],
+                        "followup": f"运行 {len(chosen)} 个节点",
+                        "steps": [{"id": key, "title": nodes[key]["title"], "artifact": nodes[key]["artifact"]}
+                                  for key in chosen]}
+                workflow = {**proposal.workflow, "confirmModelUse": True, "onlyTargets": chosen}
+                status, result = self._dispatch("POST", "/v1/engine-workflow", workflow, director_task=task)
+                return (status, {**change, **result}) if status == 202 else (status, result)
             target = proposal.workflow["target"]
             followup = (f"运行 {target}" + (" 下游" if proposal.workflow["downstream"] else "")) if target else "运行全图"
             task = {"proposalId": body["id"], "planHash": plan["hash"], "followup": followup, "steps": [
                 {"id": node_id, "title": nodes[node_id]["title"], "artifact": nodes[node_id]["artifact"]}
                 for node_id in proposal.steps
             ]}
-            status, result = self._dispatch("POST", "/v1/engine-workflow", proposal.workflow, director_task=task)
+            status, result = self._dispatch("POST", "/v1/engine-workflow",
+                                            {**proposal.workflow, "confirmModelUse": True}, director_task=task)
             return (status, {**change, **result}) if status == 202 else (status, result)
         if change["op"] in {"pause", "resume", "cancel"}:
             context = body["context"]
@@ -637,6 +1251,22 @@ class DirectorHarness:
             status, result = self._dispatch("POST", f"/v1/engine-workflow/{change['runId']}/{change['op']}", {})
             return (status, {**change, **result}) if status == 200 else (status, result)
         return 200, change
+
+    def _run_sequence(self, jobs: list[tuple[dict[str, Any], dict[str, Any]]]) -> None:
+        """同一集不能并发跑引擎工作流；等上一轮结束后再提交下一个。"""
+        for workflow, task in jobs:
+            try:
+                status, result = self._dispatch("POST", "/v1/engine-workflow", workflow, director_task=task)
+                run_id = result.get("runId") if status == 202 else None
+                if not run_id:
+                    continue
+                while True:
+                    run = self._runs.get(run_id)
+                    if run is None or run.state not in {"pending", "running"}:
+                        break
+                    sleep(1.0)
+            except Exception:                              # noqa: BLE001
+                continue
 
     def task(self, run_id: str) -> dict | None:
         run = self._runs.get(run_id)

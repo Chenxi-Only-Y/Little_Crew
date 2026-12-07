@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState, useSyncExternalStore, type RefCallback } from "react";
+import { lazy, Suspense, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type RefCallback } from "react";
 import { Play } from "lucide-react";
 import { flushSync } from "react-dom";
 import { readProjects, type SeriesProject } from "./workspace/projects";
@@ -46,8 +46,18 @@ function localUrl(value: string | null) {
 }
 
 export function rememberWorkspaceEpisode(project: string, episode: string) {
-  try { sessionStorage.setItem(lastEpisodeKey, new URLSearchParams({ project, episode }).toString()); }
-  catch { /* The current URL still carries the episode. */ }
+  try {
+    const value = new URLSearchParams({ project, episode }).toString();
+    sessionStorage.setItem(lastEpisodeKey, value);
+    localStorage.setItem(lastEpisodeKey, value);
+  } catch { /* The current URL still carries the episode. */ }
+}
+
+export function rememberedWorkspaceEpisode(): { project?: string; episode?: string } {
+  try {
+    const params = new URLSearchParams(localStorage.getItem(lastEpisodeKey) || sessionStorage.getItem(lastEpisodeKey) || "");
+    return { project: params.get("project") || undefined, episode: params.get("episode") || undefined };
+  } catch { return {}; }
 }
 
 export function workspaceDirectorHref(href: string, episodeContext?: URL, view = episodeContext ? directorView(episodeContext) : "side") {
@@ -189,6 +199,36 @@ export function isWorkspaceEditing(url: URL) {
   return url.pathname === "/workspace/editing" || url.pathname === "/workspace" && url.searchParams.get("editing") === "1";
 }
 
+type DesktopMoveWindow = (dx: number, dy: number) => Promise<boolean>;
+
+export function startWindowDrag(event: ReactPointerEvent<HTMLDivElement>) {
+  if (event.button !== 0) return;
+  const move = (window as Window & { pywebview?: { api?: { move_window?: DesktopMoveWindow } } })
+    .pywebview?.api?.move_window;
+  if (!move) return;
+  event.preventDefault();
+  const target = event.currentTarget;
+  let lastX = event.screenX;
+  let lastY = event.screenY;
+  target.setPointerCapture(event.pointerId);
+  const onMove = (moveEvent: PointerEvent) => {
+    const dx = moveEvent.screenX - lastX;
+    const dy = moveEvent.screenY - lastY;
+    if (!dx && !dy) return;
+    lastX = moveEvent.screenX;
+    lastY = moveEvent.screenY;
+    void move(dx, dy).catch(() => undefined);
+  };
+  const finish = () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", finish);
+    window.removeEventListener("pointercancel", finish);
+  };
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", finish);
+  window.addEventListener("pointercancel", finish);
+}
+
 export function AppNavigation({ actionHostRef }: { actionHostRef: RefCallback<HTMLDivElement> }) {
   const [library, setLibrary] = useState<{ project: SeriesProject; code: string }>();
   const href = useWorkspaceLocation();
@@ -243,6 +283,7 @@ export function AppNavigation({ actionHostRef }: { actionHostRef: RefCallback<HT
       }}>{item.title}</a>);
 
   return <>
+    {page !== "workspace" && <div className="app-nav-drag-fill" onPointerDown={startWindowDrag} aria-hidden="true" />}
     <nav className="app-nav" aria-label="主导航">
       {links.slice(0, 2)}
       <button type="button" className="app-nav-link" disabled={!assetProject || !assetEpisode}

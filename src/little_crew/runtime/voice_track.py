@@ -334,7 +334,7 @@ def synth_with_pauses(text, out_path, *, synth, voice="", instruction="",
 
 
 def build(lines, shots, *, synth, cast_map, max_lines: int = 0,
-          out_dir=None) -> dict:
+          out_dir=None, cancel=None) -> dict:
     """逐句合成 + 对齐，返回可直接落盘的证据结构。
 
     `synth(text, path, voice=..., instruction=...)` —— 后端由调用方注入
@@ -352,7 +352,11 @@ def build(lines, shots, *, synth, cast_map, max_lines: int = 0,
     dropped: list[dict] = []
     ordered, dropped = assign_to_shots(lines, shots)
     _rows_in = ordered if not max_lines else ordered[:max_lines]
+    cancelled = False
     for n, ln in enumerate(_rows_in, 1):
+        if cancel is not None and cancel():
+            cancelled = True
+            break
         who = ln["character"]
         spec = (cast_map or {}).get(who) or {}
         wav = ""
@@ -477,6 +481,7 @@ def build(lines, shots, *, synth, cast_map, max_lines: int = 0,
         "kind": "voice.track",
         "utterances": rows,
         "dropped": dropped,
+        "cancelled": cancelled,
         "report": rep,
         "notDone": ["混流（对白 + 环境音 + BGM）",
                     "口型同步（2026-11-15 起为可选能力：--lipsync；默认不做）",

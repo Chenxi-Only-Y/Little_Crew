@@ -12,6 +12,9 @@ from tempfile import TemporaryDirectory
 from little_crew.runtime import series_bible, series_characters
 from little_crew.runtime.node_workflow_media import media_path
 
+#: 只有这些是跨集共享的“资产图”；其余产物只留在画布/成片里，不自动进资产库。
+AUTO_ARCHIVE_TYPES = frozenset({"character.anchor_set", "scene.image", "prop.image"})
+
 
 def _canvas_image(url: str, media_root: Path) -> str:
     match = re.fullmatch(r"/v1/canvas-images/([a-f0-9]{32}\.(?:png|jpg|webp))", url)
@@ -35,9 +38,13 @@ def _canvas_image(url: str, media_root: Path) -> str:
 
 
 def archive(series: Path, media_root: Path, episode: str, entries: list[dict], *, project_root: Path | None = None,
-            continuity: dict | None = None) -> None:
+            continuity: dict | None = None, auto: bool = False) -> None:
     if not isinstance(episode, str) or not 0 < len(episode) <= 80 or not isinstance(entries, list) or len(entries) > 128:
         raise ValueError("资产来源无效")
+    if auto:
+        entries = [entry for entry in entries if isinstance(entry, dict) and entry.get("type") in AUTO_ARCHIVE_TYPES]
+        if not entries:
+            return
     records = {}
     for entry in entries:
         if not isinstance(entry, dict):
@@ -123,6 +130,22 @@ def project_file(series: Path, key: str, project_root: Path) -> Path | None:
         return None
     path = (project_root / row["file"]).resolve()
     return path if path.suffix == ".blend" and path.is_relative_to(project_root) and path.is_file() else None
+
+
+def rename(series: Path, key: object, title: object) -> None:
+    if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}|[a-f0-9]{64}", key):
+        raise ValueError("资产标识无效")
+    if not isinstance(title, str) or not title.strip() or len(title.strip()) > 240:
+        raise ValueError("资产名称须为 1–240 字")
+
+    def merge(data: dict) -> None:
+        rows = data.setdefault("assets", {})
+        row = rows.get(key)
+        if not row or row.get("removed"):
+            raise ValueError("资产不存在或已删除")
+        rows[key] = {**row, "title": title.strip()}
+
+    series_bible.locked_merge(series / "assets", merge, strict=True)
 
 
 def remove(series: Path, key: object) -> None:

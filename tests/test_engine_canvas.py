@@ -1737,10 +1737,17 @@ def test_storyboards_in_different_episodes_share_only_limited_model_slots(tmp_pa
         entered[code].set()
         assert release.wait(8)
         shot = {"sceneId": f"SC-{code}-001", "shotSize": "medium", "cameraMovement": "static",
-                "action": "stand", "durationSec": 3, "characters": ["林夏"], "description": "林夏等车。"}
+                "action": "stand", "durationSec": 4, "characters": ["林夏"], "description": "林夏等车。"}
         return LLMReply(json.dumps({"shots": [shot, {**shot, "description": "车灯亮起。"}]}), model=model)
 
     monkeypatch.setattr(LlmClient, "_post", reply)
+    from little_crew.models.concurrency import backend_slot as _slot
+
+    def stream_reply(self, url, body, timeout):
+        with _slot(self.spec.backends[0], self.model_id):
+            return reply(self, url, body, timeout)
+
+    monkeypatch.setattr(LlmClient, "_stream_chat", stream_reply)
 
     def start(code):
         request = {"episodeId": code, "script": "[场1] 站台\n@林夏 等车。车灯亮起。",
@@ -2131,9 +2138,15 @@ def test_series_asset_archive_preserves_output_and_removal(tmp_path, monkeypatch
         sleep(.02)
     assert run.state == "succeeded", run.as_dict()
     assert run.as_dict()["activeNodeId"] is None
+    # 非资产图（剧本/镜头/白模等）不再自动进资产库。
+    assert api.route("GET", library, {})[1]["assets"] == []
+    script_value = run.result["nodes"]["script.final:E02"]["value"]
+    assert api.route("POST", "/v1/series-assets", {"seriesKey": series, "episode": "E02", "entries": [
+        {"type": "script.final", "title": "终稿剧本", "value": script_value},
+    ]})[0] == 200
     doc, = api.route("GET", library, {})[1]["assets"]
     assert (doc["type"], doc["kind"], doc["episode"]) == ("script.final", "document", "E02")
-    assert api.route("GET", f"{library}/{doc['id']}", {})[1]["value"] == run.result["nodes"]["script.final:E02"]["value"]
+    assert api.route("GET", f"{library}/{doc['id']}", {})[1]["value"] == script_value
 
     media = root / "_workflow_media"
     media.mkdir(exist_ok=True)
@@ -2172,8 +2185,8 @@ def test_series_asset_archive_preserves_output_and_removal(tmp_path, monkeypatch
 
     monkeypatch.setattr("little_crew.runtime.workflow_previs.create_and_open_project", create_project)
     assert api.route("POST", "/v1/previs/project", {"seriesKey": series, "episode": "E02"})[0] == 200
-    blend = next(row for row in api.route("GET", library, {})[1]["assets"] if row.get("format") == "blend")
-    assert api.route("GET", f"{library}/{blend['id']}/project.blend", {}) == (200, b"editable project")
+    # 白模工程属于画布产物，不自动进共享资产库。
+    assert not any(row.get("format") == "blend" for row in api.route("GET", library, {})[1]["assets"])
 
 
 def test_storyboard_drives_canvas_expansion_and_reuses_an_existing_shot(tmp_path, monkeypatch):
@@ -2818,3 +2831,33 @@ def test_engine_uploads_feed_image_and_video_execution(tmp_path, monkeypatch):
             red, green, blue = decoded.getpixel((decoded.width // 2, decoded.height // 2))
         assert red < 20 and blue > 100
         assert (green > 100) == (kind == "referenceImage")
+
+
+
+
+def test_workspace_folders_prepare_and_collect(tmp_path):
+    from little_crew.runtime import workspace_folders
+
+    root = tmp_path / "workspace"
+    prepared = workspace_folders.prepare(root, "第一季", "E01")
+    episode = tmp_path / "workspace" / "第一季" / "E01"
+    assert (episode / "角色").is_dir() and (episode / "成片").is_dir()
+    assert prepared["episode"] == str(episode)
+
+    media = tmp_path / "media"
+    media.mkdir()
+    source = media / ("a" * 32 + ".png")
+    source.write_bytes(b"fixture-image")
+    result = workspace_folders.collect(root, "第一季", "E01", [{
+        "type": "character.anchor_set", "title": "小红", "value": {"image": "/v1/workflow-media/" + source.name},
+    }], media)
+    digest = __import__("hashlib").sha256(b"fixture-image").hexdigest()[:16]
+    target = episode / "角色" / ("小红-" + digest + ".png")
+    assert target.is_file() and target.read_bytes() == b"fixture-image"
+    assert result["files"] == [str(target)]
+
+    renamed = workspace_folders.rename(root, "第一季", "第二季", "E01", "E02")
+    moved = tmp_path / "workspace" / "第二季" / "E02"
+    assert moved.is_dir() and (moved / "角色" / target.name).is_file()
+    assert not (tmp_path / "workspace" / "第一季").exists()
+    assert renamed["episode"] == str(moved)

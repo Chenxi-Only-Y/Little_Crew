@@ -4,7 +4,7 @@ import {
   useConnection, useNodesInitialized, useNodesState, useReactFlow, useUpdateNodeInternals, type Node, type NodeProps,
 } from "@xyflow/react";
 import { ArrowUpRight, Boxes, Clapperboard, Crosshair, Eye, EyeOff, FileText, Focus, Map as MapIcon, Maximize2, Minus, Pencil, Play, Plus, ImageIcon, Music, Redo2, Undo2, Waves, Video, ShieldCheck, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, memo, type PointerEvent, type ReactNode } from "react";
 import { MediaPreview } from "../../shared/media/MediaPreview";
 import { Button, Modal } from "../../shared/ui/primitives";
 import { openPrevisFromCanvas } from "../../app/AppNavigation";
@@ -75,7 +75,7 @@ const engineIcons = { text: FileText, image: ImageIcon, video: Video, voice: Wav
   previs: Boxes, compose: Clapperboard, review: ShieldCheck };
 const previsMediaSelector = ".media-preview :is(img, video)";
 
-function ProductionNode({ id, data, selected }: NodeProps<GraphNode>) {
+function ProductionNodeView({ id, data, selected }: NodeProps<GraphNode>) {
   const { group, activeMember, selectMember, issue, shakeId, dependency, openOutput, openArtifact, openRename, togglePlan, downstreamLinked, detail, engineActions, running } = data;
   const item = activeGroupMember(group, activeMember) ?? data.item;
   const engineRunning = item.engineTitle && running;
@@ -248,6 +248,7 @@ function ProductionNode({ id, data, selected }: NodeProps<GraphNode>) {
   </>;
 }
 
+const ProductionNode = memo(ProductionNodeView);
 const nodeTypes = { production: ProductionNode };
 const edgeTypes = { workflow: WorkflowCurve };
 const edgeId = (edge: BoardEdge) => `${edge.from}>${edge.to}`;
@@ -756,6 +757,7 @@ function Canvas({ board, display, selected, onSelect, onOpenArtifact, onRenameAr
     <ReactFlow<GraphNode, WorkflowEdge> nodes={nodes} edges={linksHidden ? [] : edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} onNodesChange={onNodesChange}
       connectionLineComponent={ConnectionPreview} connectOnClick={false}
       fitView={!layout.viewport && !board.nodeWorkflow} fitViewOptions={fitOptions} defaultViewport={layout.viewport}
+      onlyRenderVisibleElements
       minZoom={largeBoard ? 0.06 : 0.22} maxZoom={2} colorMode="dark" zoomOnDoubleClick={false} edgesReconnectable={false} connectionRadius={24}
       paneClickDistance={paneClickDistance}
       panOnDrag={canvasPanButtons} panActivationKeyCode={null}

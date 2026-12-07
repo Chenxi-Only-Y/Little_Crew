@@ -1,7 +1,7 @@
 import { createPortal } from "react-dom";
 import { CHARACTER_STATES, type CharacterState } from "@aora-bot/react";
-import { useEffect, useId, useRef, useState, type Ref } from "react";
-import { Check, ChevronDown, Clapperboard, Download, ExternalLink, GitCompareArrows, History, Minus, PanelBottomOpen, PanelRightOpen, WandSparkles, X } from "lucide-react";
+import { useEffect, useId, useRef, useState, type MouseEvent as ReactMouseEvent, type Ref } from "react";
+import { Check, ChevronDown, Clapperboard, Copy, Download, ExternalLink, GitCompareArrows, History, Minus, PanelBottomOpen, PanelRightOpen, WandSparkles, X } from "lucide-react";
 import catalog from "../../../../contracts/engines.json";
 import { modelCatalogRevisionKey, readJson, uploadWorkflowFrame, uploadWorkflowVideo, uploadWorkflowAudio,
   type CanvasModelChoice, type NodeWorkflowResult } from "../../shared/api/client";
@@ -12,7 +12,7 @@ import type { EngineNode, EnginePlanRequest } from "./enginePlan";
 import { workflowAudio, workflowClip, workflowImage } from "./nodeWorkflow";
 import { workflowArtifact } from "./workflowArtifact";
 import { DirectorTaskCard } from "./DirectorTaskCard";
-import { DirectorComposer, directorModeLabels, type DirectorAttachment, type DirectorMentionHandle, type DirectorMode } from "./DirectorComposer";
+import { DirectorComposer, directorModeLabels, type DirectorAttachment, type DirectorMentionHandle, type DirectorMode, type DirectorStrategy } from "./DirectorComposer";
 import { directorInputMessage, directorInputReferences, type DirectorInputPart } from "./directorInput";
 import { effortLabels, type Effort } from "./ModelTuning";
 import "./directorDrawer.css";
@@ -32,11 +32,14 @@ export type DirectorContext = {
   nextEpisodeId?: string;
   continuityEdits?: unknown;
   previsEdits?: unknown;
+  assets?: { id: string; label: string; type: string; episode?: string; sheet?: string; nodeId?: string }[];
 };
 type ExecutionScope = { target?: string; downstream?: boolean; reuseInputs?: boolean; force?: boolean; directorRequireReview?: boolean };
 export type DirectorChange = {
-  op: string; target?: string; request: EnginePlanRequest; edits: DirectorContext["edits"];
-  runId?: string; state?: string; handoff?: ExecutionScope; productionTitle?: string;
+  op: string; target?: string; targets?: string[]; request: EnginePlanRequest; edits: DirectorContext["edits"];
+  assetKind?: "character" | "scene" | "prop"; name?: string; url?: string;
+  runId?: string; runIds?: string[]; queuedRunCount?: number; planRepair?: boolean; state?: string; handoff?: ExecutionScope; productionTitle?: string;
+  previsEdits?: Record<string, Record<string, Record<string, unknown>>>;
 };
 type Step = { label: string; before?: unknown; after?: unknown; nodeId?: string };
 type ProductionBrief = { format: string; theme: string; style: string; audience: string; seconds: number; preproduction: boolean;
@@ -49,9 +52,11 @@ type ReplyChoice = { label: string; message: string };
 type DirectorSource = { id: string; kind: string; title: string; location: string; excerpt: string; nodeId?: string; mediaUrl?: string };
 type Proposal = {
   kind: "proposal"; id: string; op: string; diff: Step[]; cost: { status: string; estimatedCny: number | null };
-  risks: string[]; affected: { id: string; title: string; agent: string }[]; manualRun: boolean;
+  risks: string[]; affected: { id: string; title: string; agent: string;
+    requires?: string[]; defaultSelected?: boolean }[]; manualRun: boolean;
   brief?: ProductionBrief; reply?: string; controlRunId?: string; observation?: Observation;
   expectedPlanVersion: string; risk: "low" | "confirm"; paid?: false; stale?: boolean;
+  autoApply?: boolean; autoRun?: boolean; highRisk?: boolean; needsRerun?: { id: string; title: string }[];
 };
 type Reply = Proposal | { kind: "inspect" | "compare"; target?: string | null; observation?: Observation; versionRunIds?: string[] }
   | { kind: "clarification"; reply: string; brief?: ProductionBrief; modelSuggested?: boolean; choices?: ReplyChoice[] }
@@ -91,13 +96,21 @@ type EvidenceEvent = Extract<ModelEvent, { kind: "artifact" | "sources" }>;
 type PresentationEvent = { seq: number } & (EvidenceEvent
   | { kind: "reply"; messageId: string; input?: string; value: Reply; readOnlyResult?: Reply });
 type MessageContent =
-  | { type: "user" | "assistant"; text: string; modelInput?: string; modelReferences?: DirectorAttachment[]; attachmentNames?: string[];
+  | { type: "user" | "assistant"; text: string; at?: number; modelInput?: string; modelReferences?: DirectorAttachment[]; attachmentNames?: string[];
       choices?: ReplyChoice[]; sources?: DirectorSource[]; expression?: string }
   | { type: "offer"; value: ModelOffer; rejected?: boolean }
   | { type: "proposal"; value: Proposal; state?: "applied" | "discarded" | "failed" | "unverified"; note?: string }
   | { type: "task"; runId: string }
   | { type: "cards"; title: string; cards: CardData[]; note?: string };
 type Message = { id: string; serverSeq?: number } & MessageContent;
+
+function messageClock(at: number) {
+  try {
+    return new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(at));
+  } catch {
+    return "";
+  }
+}
 
 function mergeRecentMessages(messages: Message[], recent: Session["recent"]): Message[] {
   const merged = [...messages];
@@ -291,16 +304,21 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
   results: Record<string, DirectorResult>; activeNodes?: Set<string>; busy?: boolean; runHistory?: string[];
   context: () => DirectorContext;
   onApply: (change: DirectorChange, expected: DirectorContext) => void | Promise<void>;
-  onOpenNode: (id: string) => void; onImportScript: () => void;
+  onOpenNode: (id: string) => void; onImportScript: (script?: string) => void;
   selectedId?: string | null; picking: boolean; onPickNode: (pick?: (node: EngineNode) => void) => void;
   mentionRef: Ref<DirectorMentionHandle>; onMentionActive: (active: boolean) => void;
 } & DirectorCanvasPicker) {
   const storageKey = directorThreadStorageKey(conversationId);
   const [restored] = useState(() => readThread(storageKey));
   const [messages, setMessages] = useState<Message[]>(restored.messages ?? []);
+  const [activeTurn, setActiveTurn] = useState<string>();
+  const [turnCard, setTurnCard] = useState<{ left: number; top: number; question: string; answer: string }>();
   const [draftInput, setDraftInput] = useState<DirectorInputPart[]>(restored.draftInput ?? []);
   const [thinking, setThinking] = useState(false);
   const [confirming, setConfirming] = useState<string>();
+  const [armedHighRisk, setArmedHighRisk] = useState<string>();
+  const [nodeSelection, setNodeSelection] = useState<Record<string, string[]>>({});
+  const [copied, setCopied] = useState<string>();
   const [models, setModels] = useState<CanvasModelChoice[]>([]);
   const [modelId, setModelId] = useState(restored.modelId ?? "");
   const [analysisModelId, setAnalysisModelId] = useState(restored.analysisModelId ?? "");
@@ -308,9 +326,16 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
   const [attachments, setAttachments] = useState<DirectorAttachment[]>(restored.attachments ?? []);
   const [uploading, setUploading] = useState(false);
   const [mode, setMode] = useState<DirectorMode>(restored.directorMode ?? "auto");
+  const [strategy, setStrategy] = useState<DirectorStrategy>(() => {
+    try {
+      const saved = localStorage.getItem("littlecrew.director.strategy");
+      return saved === "fast" || saved === "smart" ? saved : "auto";
+    } catch { return "auto"; }
+  });
   const session = useRef<Session | undefined>(undefined);
   const sessionId = useRef(restored.sessionId);
   const [review, setReview] = useState<Proposal | ModelOffer>();
+  const [reviewTwice, setReviewTwice] = useState(false);
   const [audit, setAudit] = useState<Audit>();
   const [auditError, setAuditError] = useState("");
   const [stream, setStream] = useState<{ sessionId: string; actionId: string; after: number; input: string }>();
@@ -395,9 +420,11 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
   }, [open, view, messages, thinking, confirming, thinkingStage, draftReply]);
 
   function push(message: MessageContent, id: string = crypto.randomUUID(), serverSeq?: number) {
+    const timed: MessageContent = (message.type === "user" || message.type === "assistant") && message.at === undefined
+      ? { ...message, at: Date.now() } : message;
     setMessages(previous => {
       const existing = previous.findIndex(entry => entry.id === id);
-      const entry = { id, ...message, serverSeq };
+      const entry = { id, ...timed, serverSeq };
       if (existing >= 0 && (serverSeq === undefined || previous[existing].serverSeq !== undefined)) return previous;
       const list = existing < 0 ? [...previous] : previous.filter(item => item.id !== id);
       const next = serverSeq === undefined ? -1 : list.findIndex(item => (item.serverSeq ?? 0) > serverSeq);
@@ -447,8 +474,11 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
         }
         return message;
       });
-      return [...mergeRecentMessages(prior, current.recent), ...current.pending.filter(card => !known.has(card.id)).map((card): Message =>
-        card.kind === "offer" ? { id: card.id, type: "offer", value: card } : { id: card.id, type: "proposal", value: card }),
+      return [...mergeRecentMessages(prior, current.recent), ...current.pending.filter(card => !known.has(card.id)).map((card): Message => {
+        const isOffer = card.kind === "offer" || !("op" in card);
+        return isOffer ? { id: card.id, type: "offer", value: card as ModelOffer }
+          : { id: card.id, type: "proposal", value: card as Proposal };
+      }),
       ...[...replayed.values()].filter(message => !known.has(message.id)),
       ...current.tasks.filter(task => !prior.some(message => message.type === "task" && message.runId === task.runId))
         .map((task): Message => ({ id: `task-${task.runId}`, type: "task", runId: task.runId }))];
@@ -524,7 +554,7 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
     const preferModel = Boolean((modelId || analysisModelId) && !useModel && !controlRunId);
     const response = await directorPost<Reply | ModelOffer | ModelStarted>(`${current.id}/message`, {
       message: input, expectedPlanVersion: current.planVersion, idempotencyKey: requestId,
-      directorMode: controlRunId ? "orchestration" : mode,
+      directorMode: controlRunId ? "orchestration" : mode, directorStrategy: strategy,
       runId: controlRunId, useModel, preferModel, modelId: (useModel || preferModel) && modelId ? modelId : undefined,
       chatModelId: modelId || undefined, analysisModelId: analysisModelId || undefined,
       reasoningEffort: (useModel || preferModel) && modelId ? effort : undefined, attachments: references,
@@ -539,7 +569,7 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
       setMessages(previous => [...previous, { id: response.id, type: "offer", value: response }]);
       return false;
     }
-    await acceptReply(response, input, signal, !useModel, references, `assistant:${requestId}`);
+    await acceptReply(response, input, signal, !useModel && strategy !== "fast", references, `assistant:${requestId}`);
     return false;
   }
 
@@ -624,6 +654,11 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
     if (response.kind === "proposal") {
       setMessages(previous => previous.some(entry => entry.id === response.id) ? previous
         : [...previous, { id: response.id, type: "proposal", value: response }]);
+      // 用户已经明确说“运行/继续运行/跑白模”，不再要求再点一次确认；
+      // 同时带上卡片里默认勾选的节点，避免“所有白模”变成只跑第一个。
+      if (response.autoRun) window.setTimeout(() => {
+        void resolveCard(response, true, { automatic: true, selectedNodeIds: selectedNodes(response) });
+      }, 0);
       return;
     }
     const current = latest.current;
@@ -769,16 +804,43 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
     } catch (error) {
       push({ type: "assistant", text: error instanceof Error ? error.message : "审计回执暂时不可用。" });
       mark(proposal.id, note ? "failed" : "unverified", note ?? "画布回执待核对。");
-      if (change.runId && !runControls.includes(change.op)) push({ type: "task", runId: change.runId }, `task-${change.runId}`);
+      if (!runControls.includes(change.op)) for (const runId of change.runIds ?? (change.runId ? [change.runId] : [])) {
+        push({ type: "task", runId }, `task-${runId}`);
+      }
       return;
     }
     mark(proposal.id, note ? "failed" : "applied", note ?? (change.handoff ? "已转到工作台确认" : change.runId && !runControls.includes(change.op)
       ? "任务已提交" : "已应用"));
     if (change.runId && !runControls.includes(change.op)) push({ type: "task", runId: change.runId }, `task-${change.runId}`);
+    if (!note && proposal.needsRerun?.length) {
+      push({ type: "assistant", text: "已应用。以下节点需要重跑才生效："
+        + proposal.needsRerun.map(item => item.title).join("、")
+        + "。要我现在提交重跑提案吗？" });
+    }
+    if (!note && change.queuedRunCount) {
+      push({ type: "assistant", text: `还有 ${change.queuedRunCount} 个节点已排队，会在当前任务结束后自动依次运行。` });
+    }
   }
 
-  async function resolveCard(card: Proposal | ModelOffer, approve: boolean) {
-    if (confirming || approve && card.kind === "proposal" && busy && !availableWhileBusy.includes(card.op)) return;
+  function selectedNodes(proposal: Proposal): string[] {
+    const explicit = nodeSelection[proposal.id];
+    if (explicit) return explicit;
+    return (proposal.affected ?? []).filter(item => item.defaultSelected).map(item => item.id);
+  }
+
+  function toggleNode(proposal: Proposal, id: string) {
+    const current = selectedNodes(proposal);
+    const item = (proposal.affected ?? []).find(entry => entry.id === id);
+    const next = current.includes(id)
+      ? current.filter(key => key !== id)
+      : [...new Set([...current, id, ...(item?.requires ?? [])])];
+    setNodeSelection(previous => ({ ...previous, [proposal.id]: next }));
+  }
+
+  async function resolveCard(card: Proposal | ModelOffer, approve: boolean,
+    options?: { automatic?: boolean; selectedNodeIds?: string[] }) {
+    const automatic = options?.automatic === true;
+    if (confirming || (!automatic && approve && card.kind === "proposal" && busy && !availableWhileBusy.includes(card.op))) return;
     setConfirming(card.id);
     try {
       const snapshot = latest.current.context();
@@ -790,6 +852,7 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
       const value = await directorPost<DirectorChange>(`${current.id}/confirm`, {
         actionId: card.id, decision: approve ? "approve" : "reject", idempotencyKey: card.id,
         expectedPlanVersion: card.expectedPlanVersion,
+        ...(approve && options?.selectedNodeIds?.length ? { selectedNodeIds: options.selectedNodeIds } : {}),
       });
       setReview(undefined);
       if (card.kind === "offer") {
@@ -810,6 +873,11 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
     }
   }
 
+  function openReview(card: Proposal | ModelOffer) {
+    setReviewTwice(false);
+    setReview(card);
+  }
+
   async function readAudit(after = 0) {
     if (!session.current) return;
     setAuditError("");
@@ -820,6 +888,69 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
       setAuditError(error instanceof Error ? error.message : "审计记录暂时不可用。");
     }
   }
+
+  function messagePreview(message: Message) {
+    if (message.type === "user" || message.type === "assistant") return message.text;
+    if (message.type === "proposal") return message.value.reply || "计划差异";
+    if (message.type === "offer") return "费用确认";
+    if (message.type === "cards") return message.title;
+    return "运行任务";
+  }
+
+  const userTurns = messages.filter((message): message is Message & { type: "user"; text: string } => message.type === "user");
+
+  function turnPreview(message: Message) {
+    let question = "";
+    let answer = "";
+    const index = messages.indexOf(message);
+    let start = index;
+    while (start >= 0 && messages[start].type !== "user") start -= 1;
+    if (start >= 0) {
+      const user = messages[start];
+      if (user.type === "user") question = user.text;
+      const response = messages.slice(start + 1).find(entry => entry.type !== "user" && messagePreview(entry));
+      if (response) answer = messagePreview(response);
+    }
+    if (!question) question = messagePreview(message);
+    return { question: question.slice(0, 80), answer: answer.slice(0, 220) };
+  }
+
+  function jumpToMessage(id: string) {
+    document.getElementById("director-msg-" + id)?.scrollIntoView({ block: "start", behavior: "smooth" });
+    setActiveTurn(id);
+  }
+
+  function jumpToNearestTurn(event: ReactMouseEvent<HTMLElement>) {
+    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("button[data-message-id]"));
+    if (!buttons.length) return;
+    let best = buttons[0];
+    let distance = Infinity;
+    for (const button of buttons) {
+      const rect = button.getBoundingClientRect();
+      const delta = Math.abs(rect.top + rect.height / 2 - event.clientY);
+      if (delta < distance) { distance = delta; best = button; }
+    }
+    const id = best.dataset.messageId;
+    if (id) jumpToMessage(id);
+  }
+
+  useEffect(() => {
+    const node = list.current;
+    if (!node) return;
+    const update = () => {
+      const turns = Array.from(node.querySelectorAll<HTMLElement>("[data-turn-user]"));
+      if (!turns.length) { setActiveTurn(undefined); return; }
+      const top = node.scrollTop + 32;
+      let active = turns[0].dataset.turnUser;
+      for (const turn of turns) if (turn.offsetTop <= top) active = turn.dataset.turnUser;
+      setActiveTurn(active);
+    };
+    update();
+    node.addEventListener("scroll", update, { passive: true });
+    const observer = new MutationObserver(update);
+    observer.observe(node, { childList: true, subtree: true });
+    return () => { node.removeEventListener("scroll", update); observer.disconnect(); };
+  }, [messages.length]);
 
   const compact = view === "compact";
   const projectLabel = <>
@@ -860,6 +991,38 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
       </section>)}
     </div>
   </>;
+  async function copyText(text: string, key: string) {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // 旧内核 / 非安全上下文：退回到 textarea + execCommand。
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      try { document.execCommand("copy"); } finally { area.remove(); }
+    }
+    setCopied(key);
+    window.setTimeout(() => setCopied(current => current === key ? undefined : current), 1500);
+  }
+
+  function conversationText() {
+    const rows: string[] = [];
+    for (const message of messages) {
+      if (message.type === "user" || message.type === "assistant") {
+        rows.push(`${message.type === "user" ? "我" : "小导"}：${message.text}`);
+      }
+    }
+    return rows.join("\n\n");
+  }
+
+  function copyConversation() {
+    void copyText(conversationText(), "conversation");
+  }
+
   const auditButton = <Button type="button" variant="ghost" className="icon-button" aria-label="审计与回放" title="审计与回放" disabled={!sessionReady}
     onClick={() => { setAudit({ events: [], tasks: [], next: 0 }); void readAudit(); }}><History size={16} /></Button>;
   const toggleLabel = compact ? "展开到右侧" : "切换到底部对话";
@@ -869,6 +1032,10 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
     <header className="director-heading">
       <div className="director-heading-label"><h2>小导</h2>{compact && projectLabel}</div>
       <div className="director-top-actions">
+        <Button type="button" variant="ghost" className="icon-button" aria-label="复制全部对话" title="复制全部对话"
+          disabled={!messages.some(message => message.type === "user" || message.type === "assistant")} onClick={copyConversation}>
+          {copied === "conversation" ? <Check size={16} /> : <Copy size={16} />}
+        </Button>
         {compact && auditButton}
         <Button type="button" variant="ghost" className="icon-button" aria-label={toggleLabel} title={toggleLabel} onClick={onToggleView}>
           {compact ? <PanelRightOpen size={17} /> : <PanelBottomOpen size={17} />}
@@ -879,6 +1046,36 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
       </div>
     </header>
     {!compact && <div className="director-top">{projectLabel}<div className="director-top-actions">{auditButton}</div></div>}
+    <div className="director-thread-wrap">
+      {!compact && userTurns.length > 2 && <nav className="director-turn-nav" aria-label="对话轮次，点击任意位置跳到最近的消息"
+        onClick={jumpToNearestTurn} onScroll={() => setTurnCard(undefined)}>
+        {userTurns.map((message, index) => {
+          const preview = turnPreview(message);
+          return <button type="button" key={message.id}
+            className={activeTurn === message.id ? "is-active" : ""}
+            data-message-id={message.id}
+            aria-label={`第 ${index + 1} 轮：${preview.question.slice(0, 40)}`}
+            onMouseEnter={event => {
+              const rect = event.currentTarget.getBoundingClientRect();
+              const wrap = event.currentTarget.closest(".director-thread-wrap")?.getBoundingClientRect();
+              setTurnCard({ left: 70, top: rect.top - (wrap?.top ?? 0) + rect.height / 2,
+                question: preview.question, answer: preview.answer });
+            }}
+            onMouseLeave={() => setTurnCard(undefined)}
+            onFocus={event => {
+              const rect = event.currentTarget.getBoundingClientRect();
+              const wrap = event.currentTarget.closest(".director-thread-wrap")?.getBoundingClientRect();
+              setTurnCard({ left: 70, top: rect.top - (wrap?.top ?? 0) + rect.height / 2,
+                question: preview.question, answer: preview.answer });
+            }}
+            onBlur={() => setTurnCard(undefined)}
+            onClick={event => { event.stopPropagation(); jumpToMessage(message.id); }}>
+          </button>;
+        })}
+      </nav>}
+      {turnCard && <div className="director-turn-card" style={{ left: turnCard.left, top: turnCard.top }}>
+        <b>{turnCard.question}</b><span>{turnCard.answer || "…"}</span>
+      </div>}
     <div className="director-thread" ref={list} role="log" aria-label="小导对话" aria-live="polite"
       hidden={compact && !messages.length && !initialError && !thinking && !draftReply}>
       {initialError && <p className="director-error">{initialError}</p>}
@@ -889,24 +1086,37 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
       </div>}
       {messages.map(message => {
         if (message.type === "user" || message.type === "assistant") {
-          return <div key={message.id} className={`director-bubble director-bubble--${message.type}`}>{message.text}
-            {!!message.attachmentNames?.length && <small className="director-sent-attachments">{message.attachmentNames.join(" · ")}</small>}
-            {!!message.sources?.length && <SourceList sources={message.sources} onOpen={onOpenNode} />}
-            {!!message.choices?.length && message === messages.at(-1) && <div className="director-reply-options">
-              {message.choices.map(choice => <button type="button" key={choice.message} disabled={thinking}
-                onClick={() => void send(choice.message)}>{choice.label}</button>)}
-            </div>}
-            {message.modelInput && models.length > 0 && message === messages.at(-1) &&
-              <button type="button" className="director-model-option" disabled={thinking}
-                onClick={() => void send(message.modelInput!, undefined, true, message.modelReferences)}>
-                用模型进一步分析
+          return <div key={message.id} id={"director-msg-" + message.id}
+            data-turn-user={message.type === "user" ? message.id : undefined}
+            className={`director-message director-message--${message.type}`}>
+            <div className={`director-bubble director-bubble--${message.type}`}>{message.text}
+              {!!message.attachmentNames?.length && <small className="director-sent-attachments">{message.attachmentNames.join(" · ")}</small>}
+              {!!message.sources?.length && <SourceList sources={message.sources} onOpen={onOpenNode} />}
+              {!!message.choices?.length && message === messages.at(-1) && <div className="director-reply-options">
+                {message.choices.map(choice => <button type="button" key={choice.message} disabled={thinking}
+                  onClick={() => void send(choice.message)}>{choice.label}</button>)}
+              </div>}
+              {message.modelInput && models.length > 0 && message === messages.at(-1) &&
+                <button type="button" className="director-model-option" disabled={thinking}
+                  onClick={() => void send(message.modelInput!, undefined, true, message.modelReferences)}>
+                  用模型进一步分析
+                </button>}
+            </div>
+            <div className="director-message-meta">
+              {message.at !== undefined && <time dateTime={new Date(message.at).toISOString()}>{messageClock(message.at)}</time>}
+              {!!message.text && <button type="button" className="director-copy" title="复制这条消息" aria-label="复制这条消息"
+                onClick={() => void copyText(message.text, message.id)}>
+                {copied === message.id ? <Check size={13} /> : <Copy size={13} />}
               </button>}
+            </div>
           </div>;
         }
-        if (message.type === "task") return <DirectorTaskCard key={message.id} runId={message.runId} onOpen={onOpenNode}
-          onState={message === last ? setTaskActivity : undefined}
-          send={command => void send(command, /^(暂停|继续|停止)$/.test(command) ? message.runId : undefined)} />;
-        if (message.type === "cards") return <section key={message.id} className="director-response">
+        if (message.type === "task") return <div key={message.id} id={"director-msg-" + message.id} data-turn={message.id}>
+          <DirectorTaskCard runId={message.runId} onOpen={onOpenNode}
+            onState={message === last ? setTaskActivity : undefined}
+            send={command => void send(command, /^(暂停|继续|停止)$/.test(command) ? message.runId : undefined)} />
+        </div>;
+        if (message.type === "cards") return <section key={message.id} id={"director-msg-" + message.id} data-turn={message.id} className="director-response">
           <h3>{message.title}</h3>
           {message.note && <p>{message.note}</p>}
           {message.cards.map((card, index) => <ResultCard key={card.node.id + index}
@@ -918,7 +1128,7 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
         if (message.type === "offer") {
           const card = message.value;
           if (message.rejected) return null;
-          return <section key={message.id} className="director-proposal">
+          return <section key={message.id} id={"director-msg-" + message.id} data-turn={message.id} className="director-proposal">
             <h3>{directorModeLabels[card.directorMode ?? "analysis"]}费用确认</h3>
             <p>{card.model}{card.reasoningEffort && card.reasoningEffort !== "none" && " · " + effortLabels[card.reasoningEffort]} · 最多 {card.maxRounds} 次请求</p>
             <p>{card.maxCostCny == null ? "费用按服务商实际用量结算，当前无法报价。" : `预计费用上限 ¥${card.maxCostCny}`}</p>
@@ -927,24 +1137,28 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
             <footer>
               <button type="button" disabled={!!confirming} onClick={() => void resolveCard(card, false)}>拒绝</button>
               <button type="button" className="director-confirm" disabled={thinking || !!confirming || card.stale}
-                onClick={() => setReview(card)}>核对并确认</button>
+                onClick={() => openReview(card)}>核对并确认</button>
             </footer>
           </section>;
         }
         if (message.type !== "proposal") return null;
         const proposed = message.value;
-        const knownSeconds = proposed.affected.map(node => results[node.id]?.seconds);
+        const affected = proposed.affected ?? [];
+        const diff = proposed.diff ?? [];
+        const observation = proposed.observation;
+        const risks = proposed.risks ?? [];
+        const knownSeconds = affected.map(node => results[node.id]?.seconds);
         const estimate = knownSeconds.length && knownSeconds.every(value => value !== undefined)
           ? knownSeconds.reduce<number>((sum, value) => sum + (value ?? 0), 0) : undefined;
-        return <section key={message.id} className="director-proposal">
+        return <section key={message.id} id={"director-msg-" + message.id} data-turn={message.id} className="director-proposal">
           <h3><GitCompareArrows size={16} />{proposed.brief ? "制作提案" : "计划差异"}</h3>
           {proposed.reply && <p>{proposed.reply}</p>}
-          {proposed.observation && <div className="director-estimate">
-            <span>计划 {proposed.observation.planHash.slice(0, 8)}</span>
-            {proposed.observation.budget.enabled && proposed.observation.budget.remainingCny != null &&
-              <span>出图预算可用 ¥{proposed.observation.budget.remainingCny}</span>}
+          {observation && observation.planHash && <div className="director-estimate">
+            <span>计划 {observation.planHash.slice(0, 8)}</span>
+            {observation.budget?.enabled && observation.budget.remainingCny != null &&
+              <span>出图预算可用 ¥{observation.budget.remainingCny}</span>}
           </div>}
-          <dl>{proposed.diff.map((row, index) => <div key={index}>
+          <dl>{diff.map((row, index) => <div key={index}>
             <dt>{row.label}</dt><dd>
               {row.before !== undefined && row.before !== null && <del>{valueText(row.before)}</del>}
               {row.after !== undefined && row.after !== null && <span>{valueText(row.after)}</span>}
@@ -952,29 +1166,52 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
                 <button type="button" className="director-node-link" onClick={() => onOpenNode(row.nodeId!)} aria-label="打开对应节点"><ExternalLink size={13} /></button>}
             </dd>
           </div>)}</dl>
-          {!!proposed.affected.length && <details><summary>{["run", "retry", "rework"].includes(proposed.op) ? "执行顺序" : "受影响节点"} · {proposed.affected.length}</summary>
-            <ul>{proposed.affected.map(node => <li key={node.id}>{node.title} · {roleLabels[node.agent] ?? node.agent}
+          {!!affected.length && <details><summary>{["run", "retry", "rework"].includes(proposed.op) ? "执行顺序" : "受影响节点"} · {affected.length}</summary>
+            <ul>{affected.map(node => <li key={node.id}>{node.title} · {roleLabels[node.agent] ?? node.agent}
               {nodes.some(item => item.id === node.id) &&
                 <button type="button" className="director-node-link" aria-label={`打开${node.title}`} onClick={() => onOpenNode(node.id)}><ExternalLink size={13} /></button>}
             </li>)}</ul>
           </details>}
           <div className="director-estimate">
-            <span>{proposed.brief ? "创建计划 ¥0" : `费用 ${proposed.cost.estimatedCny == null ? "待核验" : "¥" + proposed.cost.estimatedCny}`}</span>
+            <span>{proposed.brief ? "创建计划 ¥0" : `费用 ${proposed.cost?.estimatedCny == null ? "待核验" : "¥" + proposed.cost.estimatedCny}`}</span>
             <span>{proposed.brief ? "制作费用与耗时在运行前评估" : estimate === undefined ? "暂无历史耗时" : `参考耗时 ${Math.round(estimate)} 秒`}</span>
           </div>
-          {proposed.risks.map(risk => <p key={risk} className="director-risk">{risk}</p>)}
+          {risks.map(risk => <p key={risk} className="director-risk">{risk}</p>)}
+          {!!proposed.needsRerun?.length && <p className="director-risk">
+            需重跑才生效：{proposed.needsRerun.map(item => item.title).join("、")}
+          </p>}
+          {!!affected.length && <div className="director-node-select">
+            <p>选择要应用/重跑的节点（勾选会自动带上必需前置）</p>
+            {affected.map(item => <label key={item.id}>
+              <input type="checkbox" checked={selectedNodes(proposed).includes(item.id)}
+                onChange={() => toggleNode(proposed, item.id)} />
+              <span>{item.title}</span>
+              {!!item.requires?.length && <small>含前置 {item.requires.length} 个</small>}
+            </label>)}
+          </div>}
           {message.state ? <p role="status" className={message.state === "failed" ? "director-error" : undefined}>
             {message.note ?? "已取消"}
           </p> : <footer>
             {proposed.stale && <small>画布已更新，请重新提出。</small>}
+            {armedHighRisk === proposed.id && <small className="director-risk">高风险操作：再点一次「再次确认执行」立即应用。</small>}
             <button type="button" disabled={!!confirming} onClick={() => void resolveCard(proposed, false)}>拒绝</button>
             <button type="button" className="director-confirm" disabled={!!confirming || proposed.stale || !!busy && !availableWhileBusy.includes(proposed.op)}
-              onClick={() => setReview(proposed)}>{confirming === proposed.id ? "应用中…" : "核对并确认"}</button>
+              onClick={() => {
+                if (proposed.highRisk && armedHighRisk !== proposed.id) {
+                  setArmedHighRisk(proposed.id);
+                  return;
+                }
+                setArmedHighRisk(undefined);
+                void resolveCard(proposed, true, { selectedNodeIds: selectedNodes(proposed) });
+              }}>{confirming === proposed.id ? "应用中…"
+                : proposed.highRisk ? (armedHighRisk === proposed.id ? "再次确认执行" : "继续（高风险）")
+                : "核对并确认"}</button>
           </footer>}
         </section>;
       })}
       {thinking && <div className="director-thinking" role="status"><span />{thinkingStage}</div>}
       {!!draftReply && <div className="director-bubble director-bubble--assistant" aria-hidden="true">{draftReply}</div>}
+    </div>
     </div>
     <DirectorComposer value={draftInput} mentionRef={mentionRef} onMentionActive={onMentionActive}
       onChange={setDraftInput} onSend={() => void send()} onStop={() => void stop()}
@@ -983,21 +1220,36 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
       onCancelPick={() => onPickNode(undefined)} onLocateNode={onOpenNode}
       onAttachmentLimit={attachmentLimit}
       onRemove={index => setAttachments(previous => previous.filter((_, position) => position !== index))}
-      mode={mode} onMode={setMode} models={models} modelId={mode === "analysis" ? analysisModelId : modelId}
+      mode={mode} onMode={setMode} strategy={strategy}
+  onStrategy={value => { setStrategy(value); try { localStorage.setItem("littlecrew.director.strategy", value); } catch { /* optional */ } }}
+  models={models} modelId={mode === "analysis" ? analysisModelId : modelId}
       onModel={value => { (mode === "analysis" ? setAnalysisModelId : setModelId)(value); setEffort("none"); }}
       effort={effort} onEffort={setEffort} thinking={thinking} uploading={uploading} disabled={!sessionReady || !!confirming} />
   </aside>, host)}
   <Modal open={open && !!review} onOpenChange={next => { if (!next && !confirming) setReview(undefined); }} title="确认小导操作">
-    {review && <div className="director-confirm-dialog">
+      {review && <div className="director-confirm-dialog">
       {review.kind === "offer" ? <p>{review.model} 将读取当前项目上下文。{review.maxCostCny == null
         ? "费用按服务商实际用量结算，当前无法报价。" : `预计费用上限 ¥${review.maxCostCny}。`}</p>
-        : <><p>{review.diff.map(item => item.label).join("、")} · {review.affected.length} 个相关节点</p>
-          {review.risks.map(risk => <p key={risk}>{risk}</p>)}</>}
+        : <><p>{(review.diff ?? []).map(item => item.label).join("、")} · {(review.affected ?? []).length} 个相关节点</p>
+          {(review.risks ?? []).map(risk => <p key={risk}>{risk}</p>)}</>}
+      {review.kind === "proposal" && review.highRisk && <p className="director-risk">
+        {reviewTwice ? "高风险操作：这是第二次确认，点击后将立即执行。" : "高风险操作：删除/批量运行等不可轻率撤销，需要二次确认。"}
+      </p>}
       <p>画布版本 {review.expectedPlanVersion.slice(0, 8)}</p>
       <footer>
         <Button type="button" variant="ghost" disabled={!!confirming} onClick={() => setReview(undefined)}>返回</Button>
-        <Button type="button" disabled={!!confirming} onClick={() => void resolveCard(review, true)}>
-          {review.kind === "offer" ? "确认费用并分析" : review.kind === "proposal" && review.manualRun ? "转到工作台确认" : "确认应用"}
+        <Button type="button" disabled={!!confirming} onClick={() => {
+          if (review.kind === "proposal" && review.highRisk && !reviewTwice) {
+            setReviewTwice(true);
+            return;
+          }
+          void resolveCard(review, true);
+        }}>
+          {review.kind === "offer" ? "确认费用并分析"
+            : review.kind === "proposal" && review.manualRun ? "转到工作台确认"
+            : review.kind === "proposal" && review.highRisk
+              ? (reviewTwice ? "再次确认执行" : "继续（需二次确认）")
+            : "确认应用"}
         </Button>
       </footer>
     </div>}
@@ -1020,3 +1272,6 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
     </div>}
   </Modal></>;
 }
+
+
+

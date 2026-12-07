@@ -148,6 +148,8 @@ export function TimelineEditor({ title, code, backHref, value: saved, sources, s
   const duration = round(offset);
   const time = clamp(playhead, 0, duration);
   const active = rows.find(row => time < row.at + span(row.clip)) ?? rows.at(-1);
+  const activeIndex = active ? rows.findIndex(row => row.clip.id === active.clip.id) + 1 : 0;
+  const nowLabel = active ? `第 ${active.clip.shotNumber ?? activeIndex} 镜 · ${active.clip.label}` : "无片段";
   const local = active ? clamp(time - active.at, 0, span(active.clip)) : 0;
   const fadeLength = active?.clip.fade ? Math.min(.25, span(active.clip) / 3) : 0;
   const opacity = fadeLength && active ? clamp(Math.min(local, span(active.clip) - local) / fadeLength, 0, 1) : 1;
@@ -407,6 +409,7 @@ export function TimelineEditor({ title, code, backHref, value: saved, sources, s
           </div>
           <div className="timeline-transport">
             <output>{timecode(time)} <span>/ {timecode(duration)}</span></output>
+            <span className="timeline-now" aria-live="polite">{nowLabel}</span>
             <Button variant="ghost" className="timeline-play" aria-label={playing ? "暂停" : "播放"} disabled={!duration} onClick={togglePlay}>
               {playing ? <Pause size={19} /> : <Play size={19} />}
             </Button>
@@ -477,7 +480,11 @@ export function TimelineEditor({ title, code, backHref, value: saved, sources, s
           <div className="timeline-grid" style={{ width: trackWidth, backgroundSize: `${rulerStep * zoom}px 100%` }}
             onPointerDown={event => {
               if (event.target instanceof HTMLElement && event.target.closest(".timeline-block")) return;
-              setPlaying(false); setPlayhead(clamp((event.clientX - event.currentTarget.getBoundingClientRect().left) / zoom, 0, duration));
+              const at = clamp((event.clientX - event.currentTarget.getBoundingClientRect().left) / zoom, 0, duration);
+              setPlaying(false);
+              setPlayhead(at);
+              const hit = rows.find(row => at >= row.at && at < row.at + span(row.clip));
+              if (hit) setSelection(hit.clip.id);
             }}>
             <div className="timeline-ruler" aria-hidden="true">{Array.from({ length: rulerTicks }, (_, index) =>
               <span key={index} style={{ left: index * rulerStep * zoom }}>{timecode(index * rulerStep).slice(0, 5)}</span>)}</div>

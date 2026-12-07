@@ -2,6 +2,8 @@ import { useEffect, useState, type RefObject } from "react";
 
 const edgeTolerance = 3;
 const turnDuration = 660;
+/** 首屏（hero）翻到第二屏的过渡：更慢，让「下一屏覆盖上来」看得清。 */
+const firstTurnDuration = 1120;
 const reducedTurnDuration = 220;
 
 export function useHomeScroll(root: RefObject<HTMLElement | null>) {
@@ -75,7 +77,10 @@ export function useHomeScroll(root: RefObject<HTMLElement | null>) {
         return;
       }
 
-      const duration = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? reducedTurnDuration : turnDuration;
+      const firstScreenTop = screenTops[0] ?? 0;
+      const involvesHero = from < firstScreenTop - 1 || to < firstScreenTop - 1;
+      const duration = window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        ? reducedTurnDuration : involvesHero ? firstTurnDuration : turnDuration;
       const start = performance.now();
       function step(now: number) {
         const progress = Math.max(0, Math.min((now - start) / duration, 1));

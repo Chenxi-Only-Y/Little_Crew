@@ -1,6 +1,6 @@
-import { useState, type FormEvent } from "react";
+import { useState, type ClipboardEvent as ReactClipboardEvent, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AudioLines, Download, FileText, ImagePlus, Search, Trash2 } from "lucide-react";
+import { AudioLines, ClipboardPaste, Copy, Download, FileText, ImagePlus, Pencil, Search, Trash2, X } from "lucide-react";
 import { listSeriesAssets, preferSeriesCharacter, readJson, saveSeriesCharacter, seriesAssetsKey, seriesAssetsUrl,
   seriesCharactersKey, updateSeriesAssets, uploadWorkflowFrame,
   type AssetEntry, type AssetKind, type NodeWorkflowResult, type SeriesAsset, type SeriesCharacter } from "../../shared/api/client";
@@ -8,10 +8,10 @@ import { MediaPreview } from "../../shared/media/MediaPreview";
 import { Button, Modal } from "../../shared/ui/primitives";
 import { dependencyLabel } from "../crew/dependencies";
 import { enginePlanStorageKey, type EnginePlan } from "./enginePlan";
-import { readCanvasDrafts, type PrevisSession } from "./graphDraft";
+import { readCanvasDrafts } from "./graphDraft";
 import "./seriesCharacterLibrary.css";
 
-export type SeriesContext = { key: string; title: string; style?: string; episodes: { id: string; code: string }[] };
+export type SeriesContext = { key: string; title: string; style?: string; workspaceRoot?: string; episodes: { id: string; code: string }[] };
 type AssetPick = {
   kinds: AssetKind[];
   onUse: (asset: SeriesAsset) => string | void;
@@ -22,6 +22,22 @@ type AssetPick = {
 };
 
 const kinds: Record<AssetKind, string> = { image: "图片", video: "视频", audio: "音频", document: "文档" };
+const sharedAssetTypes = new Set(["character.anchor_set", "scene.image", "prop.image"]);
+
+function assetCategory(type: string) {
+  if (type.startsWith("character.")) return "character";
+  if (type.startsWith("scene.")) return "scene";
+  if (type.startsWith("prop.")) return "prop";
+  if (type.startsWith("previs.")) return "previs";
+  if (type.startsWith("shot.")) return "shot";
+  if (type === "episode.master") return "master";
+  if (type === "canvas.image") return "manual";
+  return "other";
+}
+const categoryLabels: Record<string, string> = {
+  all: "全部", character: "角色", scene: "场景", prop: "道具", previs: "白模",
+  shot: "镜头", master: "成片", manual: "手动", other: "其他",
+};
 
 async function loadLibrary(series: SeriesContext) {
   const migratedKey = "lc-series-assets:1:" + series.key;
@@ -29,26 +45,13 @@ async function loadLibrary(series: SeriesContext) {
     const canvases = readCanvasDrafts();
     for (const episode of series.episodes) {
       const raw = localStorage.getItem(enginePlanStorageKey(episode.id));
-      let draft: { plan?: EnginePlan; results?: NodeWorkflowResult["nodes"]; previsSessions?: Record<string, PrevisSession> } | undefined;
+      let draft: { plan?: EnginePlan; results?: NodeWorkflowResult["nodes"] } | undefined;
       try { if (raw) draft = JSON.parse(raw); } catch { /* A corrupt draft has no recoverable outputs. */ }
       const canvas = canvases[episode.id];
       const titles = new Map(draft?.plan?.nodes.map(node => [node.id, node.title]));
       const entries: AssetEntry[] = Object.entries({ ...canvas?.workflowRun?.result.nodes, ...draft?.results })
-        .flatMap(([id, row]) => row.status === "ready" && row.type && row.value != null
+        .flatMap(([id, row]) => row.status === "ready" && row.type && row.value != null && sharedAssetTypes.has(row.type)
           ? [{ title: titles.get(id) ?? dependencyLabel(row.type), type: row.type, value: row.value }] : []);
-      const sessions = [...Object.values(draft?.previsSessions ?? {}), ...Object.values(canvas?.configs ?? {}).flatMap(config => config.previs ?? [])];
-      for (const config of Object.values(canvas?.configs ?? {})) {
-        for (const version of config.versions ?? []) {
-          if (version.media.image?.startsWith("/v1/canvas-images/")) {
-            entries.push({ title: (version.media.alt || "画布出图").slice(0, 240), type: "canvas.image", value: version.media });
-          }
-        }
-      }
-      for (const session of sessions) {
-        for (const { media } of Object.values(session.previews ?? {})) {
-          entries.push({ title: `白模预演 · ${media.shotId}`, type: "previs.preview", value: media });
-        }
-      }
       for (let offset = 0; offset < entries.length; offset += 20) {
         await updateSeriesAssets({ seriesKey: series.key, episode: episode.code, entries: entries.slice(offset, offset + 20) });
       }
@@ -66,12 +69,17 @@ export function SeriesAssetLibrary({ series, episode, onClose, pick }: {
   const query = useQuery({ queryKey: key, queryFn: () => loadLibrary(series), retry: false });
   const types = pick?.kinds ?? Object.keys(kinds) as AssetKind[];
   const [kind, setKind] = useState<AssetKind>(types[0] ?? "image");
+  const [category, setCategory] = useState("all");
   const [search, setSearch] = useState("");
   const [notice, setNotice] = useState("");
   const [pickError, setPickError] = useState("");
   const [importing, setImporting] = useState(false);
   const [deleting, setDeleting] = useState<{ id: string; title: string }>();
   const [viewing, setViewing] = useState<SeriesAsset>();
+  const [preview, setPreview] = useState<{ kind: "asset"; asset: SeriesAsset } | { kind: "character"; asset: SeriesCharacter }>();
+  const [renameTarget, setRenameTarget] = useState<SeriesAsset>();
+  const [renameValue, setRenameValue] = useState("");
+  const [pasting, setPasting] = useState(false);
   const documentUrl = viewing ? `${seriesAssetsUrl(series.key)}/${viewing.id}` : "";
   const document = useQuery({ queryKey: ["series-asset-document", documentUrl], enabled: !!documentUrl,
     queryFn: () => readJson<{ value: unknown }>(documentUrl), retry: false });
@@ -115,12 +123,27 @@ export function SeriesAssetLibrary({ series, episode, onClose, pick }: {
       setNotice("已从资产库删除");
     },
   });
+  const rename = useMutation({
+    mutationFn: ({ id, title }: { id: string; title: string }) =>
+      updateSeriesAssets({ seriesKey: series.key, renameId: id, title }),
+    onSuccess: async () => {
+      await invalidate();
+      setRenameTarget(undefined);
+      setNotice("已重命名");
+    },
+  });
   const term = search.trim().toLocaleLowerCase();
   const matches = (values: string[]) => values.some(value => value.toLocaleLowerCase().includes(term));
-  const assets = (query.data?.assets ?? []).filter(asset => asset.kind === kind &&
+  const allAssets = query.data?.assets ?? [];
+  const allCharacters = query.data?.characters ?? [];
+  const categories = ["all", ...Array.from(new Set([
+    ...(allCharacters.length ? ["character"] : []), ...allAssets.map(asset => assetCategory(asset.type)),
+  ]))];
+  const inCategory = (type: string) => category === "all" || assetCategory(type) === category;
+  const assets = allAssets.filter(asset => asset.kind === kind && inCategory(asset.type) &&
     matches([asset.title, asset.episode, dependencyLabel(asset.type)]));
-  const characters = kind === "image" ? (query.data?.characters ?? []).filter(asset =>
-    matches([asset.sheet.name, asset.label, asset.episode, ...(asset.sheet.aliases ?? [])])) : [];
+  const characters = kind === "image" && (category === "all" || category === "character")
+    ? allCharacters.filter(asset => matches([asset.sheet.name, asset.label, asset.episode, ...(asset.sheet.aliases ?? [])])) : [];
   const pending = save.isPending || preferred.isPending || remove.isPending;
   const error = save.error?.message || preferred.error?.message || pickError;
   const removeButton = (id: string, title: string) => <Button type="button" variant="ghost" className="series-asset-icon"
@@ -128,6 +151,80 @@ export function SeriesAssetLibrary({ series, episode, onClose, pick }: {
     <Trash2 size={15} />
   </Button>;
   const pickAsset = (asset: SeriesAsset) => setPickError(pick?.onUse(asset) || "");
+  const itemTitle = (item: SeriesAsset | SeriesCharacter) => "kind" in item ? item.title : `${item.sheet.name} · ${item.label}`;
+  const itemUrl = (item: SeriesAsset | SeriesCharacter) => "kind" in item
+    ? (item.format === "blend" ? `${seriesAssetsUrl(series.key)}/${item.id}/project.blend` : item.url ?? item.poster ?? `${seriesAssetsUrl(series.key)}/${item.id}`)
+    : item.image;
+
+  async function copyItem(item: SeriesAsset | SeriesCharacter) {
+    const url = itemUrl(item);
+    if (!url) { setNotice("这个条目没有可复制的地址"); return; }
+    const absolute = new URL(url, location.origin).href;
+    try {
+      if (!("kind" in item) || item.kind === "image") {
+        const response = await fetch(absolute);
+        const blob = await response.blob();
+        if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+          await navigator.clipboard.write([new ClipboardItem({ [blob.type || "image/png"]: blob })]);
+          setNotice(`已复制图片：${itemTitle(item)}`);
+          return;
+        }
+      }
+      await navigator.clipboard.writeText(absolute);
+      setNotice(`已复制链接：${itemTitle(item)}`);
+    } catch {
+      setNotice("复制失败，请检查系统剪贴板权限。");
+    }
+  }
+
+  async function archivePasted(file: File) {
+    if (!file.type.startsWith("image/")) { setNotice("只能粘贴图片。"); return; }
+    setPasting(true);
+    setNotice("正在粘贴图片…");
+    try {
+      const { frame } = await uploadWorkflowFrame(file);
+      await updateSeriesAssets({ seriesKey: series.key, episode, entries: [{
+        type: "canvas.image", title: `粘贴资产 · ${new Date().toLocaleTimeString()}`,
+        value: { image: frame },
+      }] });
+      await invalidate();
+      setKind("image");
+      setCategory("manual");
+      setNotice("已粘贴到资产库");
+    } catch (failure) {
+      setNotice(failure instanceof Error ? failure.message : "粘贴失败。");
+    } finally {
+      setPasting(false);
+    }
+  }
+
+  async function pasteFromClipboard() {
+    setNotice("");
+    try {
+      if (!navigator.clipboard?.read) throw new Error("当前环境不支持读取剪贴板。");
+      const items = await navigator.clipboard.read();
+      for (const item of items) {
+        const type = item.types.find(value => value.startsWith("image/"));
+        if (type) { await archivePasted(new File([await item.getType(type)], "pasted.png", { type })); return; }
+      }
+      setNotice("剪贴板里没有图片。");
+    } catch {
+      setNotice("无法读取剪贴板，请在资产库里按 Ctrl+V 粘贴图片。");
+    }
+  }
+
+  function handlePaste(event: ReactClipboardEvent<HTMLDivElement>) {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("input, textarea")) return;
+    const file = [...event.clipboardData.files].find(item => item.type.startsWith("image/"));
+    if (file) { event.preventDefault(); void archivePasted(file); }
+  }
+
+  function openRename(asset: SeriesAsset) {
+    rename.reset();
+    setRenameTarget(asset);
+    setRenameValue(asset.title);
+  }
 
   function importAsset(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -137,7 +234,7 @@ export function SeriesAssetLibrary({ series, episode, onClose, pick }: {
 
   return <Modal open onOpenChange={open => { if (!open && !pending) onClose(); }}
     title={pick ? "从资产库添加" : "资产库"} description={series.title} className="series-library-dialog">
-    <div className="series-library-body">
+    <div className="series-library-body" onPaste={handlePaste}>
       <div className="series-library-toolbar">
         <div className="series-library-types" role="group" aria-label="资产分类">
           {types.map(type => <button type="button" key={type} aria-pressed={kind === type}
@@ -147,8 +244,18 @@ export function SeriesAssetLibrary({ series, episode, onClose, pick }: {
           <input type="search" aria-label="搜索资产" placeholder="搜索名称或集号"
             value={search} onChange={event => { setSearch(event.target.value); setViewing(undefined); }} />
         </label>
+        <Button type="button" variant="ghost" disabled={pasting || pending} onClick={() => void pasteFromClipboard()}
+          title="从剪贴板粘贴图片">
+          <ClipboardPaste size={16} />{pasting ? "粘贴中…" : "粘贴"}
+        </Button>
         {!pick && kind === "image" && <Button type="button" onClick={() => { save.reset(); setImporting(value => !value); }}
           disabled={pending} aria-expanded={importing}><ImagePlus size={16} />{importing ? "收起导入" : "导入定妆"}</Button>}
+      </div>
+      <div className="series-library-categories" role="group" aria-label="按产物类型筛选">
+        {categories.map(value => <button type="button" key={value} aria-pressed={category === value}
+          onClick={() => { setCategory(value); setViewing(undefined); setPickError(""); }}>
+          {categoryLabels[value] ?? value}
+        </button>)}
       </div>
       {kind === "image" && importing && <form className="series-library-form" onSubmit={importAsset}>
         <label>角色名<input name="name" maxLength={80} required /></label>
@@ -180,9 +287,10 @@ export function SeriesAssetLibrary({ series, episode, onClose, pick }: {
           const title = `${asset.sheet.name} · ${asset.label}`;
           const chosen = pick?.selection?.includes(asset.id) ?? false;
           return <li className="series-library-card" key={asset.id}>
-            <a className="series-library-image" href={asset.image} target="_blank" rel="noreferrer" aria-label={`查看${title}`}>
+            <button type="button" className="series-library-image" aria-label={`预览${title}`}
+              onClick={() => setPreview({ kind: "character", asset })}>
               <img src={asset.image} alt={title} loading="lazy" />
-            </a>
+            </button>
             <div className="series-library-card-details">
               <div className="series-library-card-heading"><strong title={title}>{title}</strong>{asset.preferred && <small>默认定妆</small>}</div>
               <p>{asset.episode} · 角色参考图</p>
@@ -196,6 +304,8 @@ export function SeriesAssetLibrary({ series, episode, onClose, pick }: {
                   : pick ? <Button type="button" onClick={() => pickAsset({ ...asset, kind: "image", title, type: "character.anchor_set",
                     url: asset.image, createdAt: 0 })}>添加参考图</Button>
                   : <>
+                    <Button type="button" variant="ghost" className="series-asset-icon" aria-label={`复制${title}`} title="复制图片"
+                      onClick={() => void copyItem(asset)}><Copy size={15} /></Button>
                     {!asset.preferred && <Button type="button" variant="ghost" disabled={pending}
                       onClick={() => preferred.mutate(asset)}>设为默认定妆</Button>}
                     {removeButton(asset.id, title)}
@@ -208,8 +318,8 @@ export function SeriesAssetLibrary({ series, episode, onClose, pick }: {
           const url = asset.format === "blend" ? `${seriesAssetsUrl(series.key)}/${asset.id}/project.blend` : asset.url;
           return <li className="series-library-card" key={asset.id}>
             <div className="series-asset-preview">
-              {asset.kind === "image" ? <a className="series-library-image" href={url} target="_blank" rel="noreferrer">
-                <img src={url} alt={asset.title} loading="lazy" /></a>
+              {asset.kind === "image" ? <button type="button" className="series-library-image" aria-label={`预览${asset.title}`}
+                onClick={() => setPreview({ kind: "asset", asset })}><img src={url} alt={asset.title} loading="lazy" /></button>
                 : asset.kind === "video" ? <MediaPreview media={{ image: asset.poster, video: url, alt: asset.title }} />
                 : asset.kind === "audio" ? <div className="series-asset-placeholder"><AudioLines size={26} />
                   <audio src={url} controls preload="none" aria-label={asset.title} /></div>
@@ -220,6 +330,10 @@ export function SeriesAssetLibrary({ series, episode, onClose, pick }: {
               <p>{asset.episode} · {asset.type === "previs.preview" ? "白模预演" : asset.format === "blend" ? "Blender 工程" : dependencyLabel(asset.type)}</p>
               <div className="series-library-card-actions">
                 {pick ? <Button type="button" onClick={() => pickAsset(asset)}>添加{kinds[kind]}</Button> : <>
+                  <Button type="button" variant="ghost" className="series-asset-icon" aria-label={`复制${asset.title}`}
+                    title={asset.kind === "image" ? "复制图片" : "复制链接"} onClick={() => void copyItem(asset)}><Copy size={15} /></Button>
+                  <Button type="button" variant="ghost" className="series-asset-icon" aria-label={`重命名${asset.title}`}
+                    title="重命名" onClick={() => openRename(asset)}><Pencil size={15} /></Button>
                   {url ? <a className="button button--ghost series-asset-icon" href={url} download
                     title="下载" aria-label={`下载${asset.title}`}><Download size={15} /></a>
                     : <Button type="button" variant="ghost" onClick={() => setViewing(asset)}>查看文档</Button>}
@@ -242,6 +356,42 @@ export function SeriesAssetLibrary({ series, episode, onClose, pick }: {
             onClick={() => remove.mutate(deleting.id)}>{remove.isPending ? "正在删除…" : "确认删除"}</Button>
         </div>
       </div>
+    </Modal>}
+    {preview && <Modal open onOpenChange={open => { if (!open) setPreview(undefined); }}
+      title={preview.kind === "character" ? `${preview.asset.sheet.name} · ${preview.asset.label}` : preview.asset.title}
+      description={preview.kind === "character" ? preview.asset.episode : preview.asset.type}>
+      <div className="series-asset-preview-dialog">
+        <div className="series-asset-preview-media">
+          <img src={preview.kind === "character" ? preview.asset.image : preview.asset.url} alt={
+            preview.kind === "character" ? preview.asset.sheet.name : preview.asset.title} />
+        </div>
+        <div className="form-actions">
+          <Button type="button" onClick={() => void copyItem(preview.asset)}><Copy size={15} />复制图片</Button>
+          {preview.kind === "asset" && <Button type="button" variant="ghost" onClick={() => {
+            setPreview(undefined);
+            openRename(preview.asset);
+          }}><Pencil size={15} />重命名</Button>}
+          <Button type="button" variant="ghost" onClick={() => setPreview(undefined)}><X size={15} />关闭</Button>
+        </div>
+      </div>
+    </Modal>}
+    {renameTarget && <Modal open onOpenChange={open => { if (!open && !rename.isPending) setRenameTarget(undefined); }}
+      title="重命名资产" description="只修改资产库里的显示名称，不改变文件或引用。">
+      <form className="run-form" onSubmit={event => {
+        event.preventDefault();
+        const title = renameValue.trim();
+        if (title) rename.mutate({ id: renameTarget.id, title });
+      }}>
+        <label>名称<input autoFocus value={renameValue} maxLength={240} disabled={rename.isPending}
+          onChange={event => setRenameValue(event.target.value)} /></label>
+        {rename.error && <p className="form-error" role="alert">{rename.error.message}</p>}
+        <div className="form-actions">
+          <Button type="button" variant="ghost" disabled={rename.isPending} onClick={() => setRenameTarget(undefined)}>取消</Button>
+          <Button type="submit" variant="primary" disabled={rename.isPending || !renameValue.trim()}>
+            {rename.isPending ? "保存中…" : "保存"}
+          </Button>
+        </div>
+      </form>
     </Modal>}
   </Modal>;
 }

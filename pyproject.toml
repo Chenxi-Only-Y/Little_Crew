@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "little-crew"
 # 与 src/little_crew/version.py 的 PEP440_VERSION 同步。
-version = "0.9.0"
+version = "0.9.1"
 description = "小剧组 · Little Crew —— 基于多智能体协作的 AIGC 漫剧生成平台（统一 IR、ComfyUI 编译层、三层智能体协议）"
 readme = "README.md"
 requires-python = ">=3.12"

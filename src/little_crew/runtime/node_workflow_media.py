@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from little_crew.runtime import process_runner
+
 import base64
 import binascii
 import io
@@ -179,10 +181,13 @@ def media_path(root: Path, url: str) -> Path:
 
 
 def ffmpeg_run(ffmpeg: str, args: list[str], *, cwd: Path | None = None) -> None:
-    result = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *args],
+    result = process_runner.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", *args],
                             capture_output=True, timeout=180, check=False, cwd=cwd)
     if result.returncode != 0:
-        raise ValueError("FFmpeg 处理媒体失败，请检查源文件和编码器")
+        detail = ""
+        if isinstance(result.stderr, bytes):
+            detail = result.stderr.decode("utf-8", "replace").strip().splitlines()[-1][:300]
+        raise ValueError("FFmpeg 处理媒体失败，请检查源文件和编码器" + (f"：{detail}" if detail else ""))
 
 
 def render_reference_clip(root: Path, ffmpeg: str, source: Path, seconds: float, fps: int = 24,
@@ -241,41 +246,58 @@ def save_reference_video(root: Path, encoded: object, ffmpeg: str | None) -> str
 
 def assemble_clips(root: Path, ffmpeg: str, clips: list[dict],
                    music: dict | None, voice: dict | None, music_plan: dict | None = None,
-                   *, transition: str = "") -> dict:
-    seconds = round(sum(clip["seconds"] for clip in clips), 3)
+                   *, transition: str = "", color_preset: str = "") -> dict:
+    kinds = [str(clip.get("transition") or transition or "cut").strip().lower() for clip in clips[:-1]]
+    xfade_kinds = {"fade": "fade", "dissolve": "dissolve", "wipe": "wipeleft"}
+    fade_seconds = 0.4
     timeline = []
     offset = 0.0
-    for clip in clips:
-        end = round(offset + clip["seconds"], 3)
+    for index, clip in enumerate(clips):
+        start = round(offset, 3)
+        end = round(start + float(clip["seconds"]), 3)
         timeline.append({"shotId": clip.get("shotId"), "shotNumber": clip.get("shotNumber"),
-                         "sceneId": clip.get("sceneId"), "start": offset, "end": end})
-        offset = end
-    # 转场（P1，2026-11-24）：cut = 直接拼接；fade = 镜头之间交叉淡入淡出。
-    # 用 xfade 串联（每段短 fade 秒），成片时长会缩短 fade×(段数-1)。
-    kind = str(transition or "").strip().lower()
-    fade = 0.4 if kind in ("fade", "dissolve") and len(clips) >= 2 else 0.0
+                         "sceneId": clip.get("sceneId"), "start": start, "end": end,
+                         "transition": kinds[index] if index < len(kinds) else "cut"})
+        overlap = fade_seconds if index < len(kinds) and kinds[index] in xfade_kinds else 0.0
+        offset = end - overlap
+    seconds = round(offset, 3)
+    first = clips[0] if clips else {}
+    target = (int(first.get("width") or 854), int(first.get("height") or 480))
+    grade = str(color_preset or next((clip.get("colorPreset") for clip in clips if clip.get("colorPreset")), "")).strip().lower()
     with TemporaryDirectory(dir=root) as directory:
         output = Path(directory) / "episode.mp4"
         args: list[str] = []
         filters: list[str] = []
         for i, clip in enumerate(clips):
             args.extend(["-i", str(media_path(root, clip["video"]))])
-            filters.append(f"[{i}:v]fps=24,setsar=1,setpts=PTS-STARTPTS[v{i}]")
-        if fade:
-            durations = [float(clip["seconds"]) for clip in clips]
-            merged_seconds = durations[0]
+            # 不同视频模型/分辨率生成的片段不能直接 concat/xfade；先统一画幅。
+            # 注意：xfade 需要保留帧率元数据，不能在这里加 setpts=PTS-STARTPTS。
+            filters.append(f"[{i}:v]{fit_video_frame(target)},fps=24,settb=AVTB[v{i}]")
+        if len(clips) == 1:
+            filters.append("[v0]null[merged]")
+        elif clips:
             stream = "[v0]"
+            stream_seconds = float(clips[0]["seconds"])
             for i in range(1, len(clips)):
-                label = "[video]" if i == len(clips) - 1 else f"[x{i}]"
-                filters.append(
-                    f"{stream}[v{i}]xfade=transition=fade:duration={fade}"
-                    f":offset={round(merged_seconds - fade, 3)}{label}")
-                merged_seconds = round(merged_seconds + durations[i] - fade, 3)
+                kind = kinds[i - 1]
+                label = "[merged]" if i == len(clips) - 1 else f"[s{i}]"
+                clip_seconds = float(clips[i]["seconds"])
+                if kind in xfade_kinds:
+                    fade = min(fade_seconds, stream_seconds, clip_seconds)
+                    filters.append(
+                        f"{stream}[v{i}]xfade=transition={xfade_kinds[kind]}:duration={fade}"
+                        f":offset={round(stream_seconds - fade, 3)}{label}")
+                    stream_seconds = round(stream_seconds + clip_seconds - fade, 3)
+                else:
+                    filters.append(f"{stream}[v{i}]concat=n=2:v=1:a=0{label}")
+                    stream_seconds = round(stream_seconds + clip_seconds, 3)
                 stream = label
-            seconds = merged_seconds
+        if grade and grade != "neutral":
+            from little_crew.runtime.color_lut import write_cube
+            write_cube(Path(directory) / "grade.cube", grade)
+            filters.append("[merged]lut3d=file=grade.cube:interp=trilinear[video]")
         else:
-            inputs = "".join(f"[v{i}]" for i in range(len(clips)))
-            filters.append(f"{inputs}concat=n={len(clips)}:v=1:a=0[video]")
+            filters.append("[merged]null[video]")
         audio_inputs = []
         music_gain = 10 ** (float(music_plan["gainDb"]) / 20) if music_plan else 0.25
         for audio, gain in ((music, music_gain), (voice, 1)):
@@ -291,8 +313,12 @@ def assemble_clips(root: Path, ffmpeg: str, clips: list[dict],
         if audio_inputs:
             args.extend(["-map", audio_inputs[0], "-c:a", "aac"])
         ffmpeg_run(ffmpeg, [*args, "-t", str(seconds), "-c:v", "libx264", "-pix_fmt", "yuv420p",
-                            "-movflags", "+faststart", str(output)])
+                            "-movflags", "+faststart", str(output)], cwd=directory)
         return {"video": publish_media(root, output, ".mp4"), "fps": 24, "seconds": seconds,
                 "clipCount": len(clips), "timeline": timeline,
-                "transition": kind or "cut", "fadeSeconds": fade,
+                "transition": "mixed" if len(set(kinds)) > 1 else (kinds[0] if kinds else "cut"),
+                "transitions": kinds,
+                "colorGrade": grade or "none",
+                "fadeSeconds": fade_seconds if any(kind in xfade_kinds for kind in kinds) else 0.0,
                 "audioTracks": [key for key, item in (("music", music), ("voice", voice)) if item]}
+

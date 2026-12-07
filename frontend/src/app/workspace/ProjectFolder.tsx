@@ -1,5 +1,4 @@
-import { ChevronRight, FolderClosed, Plus, Trash2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { ChevronRight, FolderClosed, Pencil, Plus, Trash2 } from "lucide-react";import { useEffect, useState } from "react";
 import { Button } from "../../shared/ui/primitives";
 import type { ProjectEpisode } from "./projects";
 
@@ -16,7 +15,7 @@ function DeletePrompt({ label, confirmation }: { label: string; confirmation: De
   </div>;
 }
 
-export function ProjectFolder({ title, episodes, activeId, onOpen, onAdd, onOpenRun, onDelete, onDeleteProject, confirmation }: {
+export function ProjectFolder({ title, episodes, activeId, onOpen, onAdd, onOpenRun, onDelete, onDeleteProject, onRenameProject, onRenameEpisode, confirmation }: {
   title: string;
   episodes: ProjectEpisode[];
   activeId?: string;
@@ -25,6 +24,8 @@ export function ProjectFolder({ title, episodes, activeId, onOpen, onAdd, onOpen
   onOpenRun?: (id: string) => void;
   onDelete?: (episode: ProjectEpisode) => void;
   onDeleteProject: () => void;
+  onRenameProject?: () => void;
+  onRenameEpisode?: (episode: ProjectEpisode) => void;
   confirmation?: DeleteConfirmation;
 }) {
   const active = episodes.some(episode => episode.id === activeId);
@@ -34,12 +35,17 @@ export function ProjectFolder({ title, episodes, activeId, onOpen, onAdd, onOpen
   return <details className="project-folder" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>
       <FolderClosed size={17} /><strong>{title}</strong><span>{episodes.length} 集</span>
+      {onAdd && <Button type="button" variant="ghost" className="icon-button episode-add" aria-label={`在${title}新建单集`}
+        title="新建单集" onClick={event => { event.preventDefault(); setOpen(true); onAdd(); }}><Plus size={15} /></Button>}
       <Button type="button" variant="ghost" className="icon-button episode-delete project-delete"
         aria-label={`删除项目 ${title}`} title="删除项目" onClick={event => {
           event.preventDefault();
           setOpen(true);
           onDeleteProject();
         }}><Trash2 size={15} /></Button>
+      {onRenameProject && <Button type="button" variant="ghost" className="icon-button episode-delete"
+        aria-label={`重命名项目 ${title}`} title="重命名项目" onClick={event => { event.preventDefault(); onRenameProject(); }}>
+        <Pencil size={15} /></Button>}
       <ChevronRight size={14} />
     </summary>
     <div className="project-episodes">
@@ -50,6 +56,8 @@ export function ProjectFolder({ title, episodes, activeId, onOpen, onAdd, onOpen
             onClick={() => onOpen(episode)} aria-current={activeId === episode.id ? "page" : undefined}>
             <span className="episode-code">{episode.code}</span><span>{episode.title}</span>
           </button>
+          {onRenameEpisode && <Button type="button" variant="ghost" className="icon-button episode-delete"
+            aria-label={`重命名 ${episode.code} ${episode.title}`} title="重命名单集" onClick={() => onRenameEpisode(episode)}><Pencil size={15} /></Button>}
           {onDelete && <Button type="button" variant="ghost" className="icon-button episode-delete"
             aria-label={`删除 ${episode.code} ${episode.title}`} title="删除单集" onClick={() => onDelete(episode)}><Trash2 size={15} /></Button>}
         </div>
@@ -60,3 +68,4 @@ export function ProjectFolder({ title, episodes, activeId, onOpen, onAdd, onOpen
     </div>
   </details>;
 }
+

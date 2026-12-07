@@ -4,7 +4,7 @@ import type { WorkflowTemplate } from "./workflowTemplates";
 export type ProjectEpisode = {
   id: string; code: string; title: string; template?: WorkflowTemplate; runId?: string; script?: string; outputKey?: string;
 };
-export type SeriesProject = { id: string; title: string; style?: string; episodes: ProjectEpisode[] };
+export type SeriesProject = { id: string; title: string; style?: string; workspaceRoot?: string; episodes: ProjectEpisode[] };
 export function readProjects(): SeriesProject[] {
   try {
     const projects: unknown = JSON.parse(localStorage.getItem(projectsStorageKey) || "[]");

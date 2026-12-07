@@ -75,6 +75,22 @@ class EngineWorkflowService:
         try:
             versions: dict[str, str] = {}
             plan, workflow = engine_workflow(body, versions=versions)
+            only_targets = [str(item) for item in (body.get("onlyTargets") or ()) if item]
+            if only_targets:
+                # 多选节点运行：把选中节点及其前置闭包合成**一个工作流**，
+                # 一次提交、一个 runId，前端能正常轮询和刷新所有节点。
+                by_node = {node["id"]: node for node in workflow["nodes"]}
+                if any(target not in by_node for target in only_targets):
+                    raise ValueError("要运行的节点不在当前工作流里。")
+                incoming, successors, order = _graph(by_node, workflow["edges"])
+                wanted: set[str] = set()
+                for target in only_targets:
+                    wanted.update(_scope({**workflow, "target": target, "downstream": False},
+                                         incoming, successors, order))
+                workflow["nodes"] = [node for node in workflow["nodes"] if node["id"] in wanted]
+                workflow["edges"] = [edge for edge in workflow["edges"]
+                                     if edge["from"] in wanted and edge["to"] in wanted]
+                workflow.update(target=None, downstream=False, reuseInputs=False)
             media_root = self.resolve_out(self.out_root() / "_workflow_media")
             assets = {}
             series_dir = None
@@ -197,7 +213,7 @@ class EngineWorkflowService:
                             entries.extend({"type": "scene.image", "title": f"{titles[node_id][:220]} · {label}",
                                             "value": {"image": value[key]}}
                                            for key, label in (("primaryImage", "原图 A"), ("topView", "俯视图 B")))
-                        series_assets.archive(series_dir, media_root, plan["episodeId"], entries)
+                        series_assets.archive(series_dir, media_root, plan["episodeId"], entries, auto=True)
                     except (OSError, ValueError, series_bible.LedgerLockTimeout) as exc:
                         asset_warning = f"部分产物归档失败：{exc}"
                 if plan.get("shotMode") == "storyboard" and result.get("type") == "shot.list" and result["status"] == "ready":
@@ -209,6 +225,8 @@ class EngineWorkflowService:
                         storyboard_error = str(exc)
 
             def previs_progress(node_id: str, layout: dict, index: int, total: int) -> None:
+                if control["state"] == "cancelled":
+                    raise ValueError("任务已停止")
                 with condition:
                     active.emit(f"白模布局 {index}/{total}",
                                 previs={"nodeId": node_id, "layout": layout, "index": index, "total": total})
@@ -252,13 +270,18 @@ class EngineWorkflowService:
             try:
                 result = execute_node_workflow(workflow, media_root=media_root, render_image=render_with_stage,
                                                cache_dir=cache_dir, on_node=progress, before_node=check_node,
-                                               on_boundary=boundary, on_previs=previs_progress, limits=ENGINE_WORKFLOW_LIMITS,
+                                               on_boundary=boundary, cancel=lambda: control["state"] == "cancelled",
+                                               on_previs=previs_progress, limits=ENGINE_WORKFLOW_LIMITS,
                                                allow_vision=True, series_assets=assets, series_dir=series_dir, text_revisions=text_revisions,
                                                max_workers=3)
                 result["nodes"] = {node_id: {**record, "inputVersion": versions[node_id]}
                                    for node_id, record in result["nodes"].items()}
                 if asset_warning:
                     result["assetWarning"] = asset_warning
+                if control["state"] == "cancelled":
+                    return {"ok": False, "interrupted": True, "cancelled": True,
+                            "reason": "已按用户要求停止", "nodes": result["nodes"],
+                            "planHash": plan["hash"]}
                 if storyboard_error:
                     return {"ok": False, "reason": storyboard_error, "nodes": result["nodes"], "planHash": plan["hash"]}
                 if replan and control["state"] != "cancelled":
@@ -270,6 +293,12 @@ class EngineWorkflowService:
                     critical = next((item for item in failed if item[1]["status"] == "failed"), failed[0])
                     result.update(ok=False, reason=f"{titles[critical[0]]}：{critical[1].get('error') or '未完成'}")
                 return {**result, "planHash": plan["hash"]}
+            except Exception as exc:
+                if control["state"] == "cancelled":
+                    return {"ok": False, "interrupted": True, "cancelled": True,
+                            "reason": "已按用户要求停止", "nodes": dict(partial),
+                            "planHash": plan["hash"]}
+                raise exc
             finally:
                 self.controls.pop(active.run_id, None)
 

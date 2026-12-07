@@ -104,17 +104,19 @@ button, a { -webkit-tap-highlight-color: transparent; }
   position: fixed; z-index: 71; inset: 0 0 auto; height: min(13px, var(--lc-top-capsule-inset)); user-select: none;
 }
 .desktop-window-controls {
-  position: fixed; z-index: 72; inset-inline-end: var(--lc-workspace-inset); top: var(--lc-top-capsule-inset);
-  display: flex; align-items: center; gap: 3px; height: var(--lc-nav-height);
+  position: fixed; z-index: 72; inset-inline-end: var(--lc-workspace-inset); top: 4px;
+  display: flex; align-items: center; gap: 2px; height: 32px;
   color: #fafbfc; pointer-events: auto;
 }
 .desktop-window-controls button {
-  display: grid; place-items: center; width: 34px; height: 32px; padding: 0; border-radius: 8px;
-  background: #151922bf; backdrop-filter: blur(8px);
+  display: grid; place-items: center; width: 40px; height: 32px; padding: 0; border-radius: 6px;
+  background: transparent; backdrop-filter: none; color: #fff;
+  filter: drop-shadow(0 1px 2px rgb(0 0 0 / .55));
 }
-.desktop-window-controls button:hover { background: #343e51; }
-.desktop-window-controls button:last-child:hover { background: #ba263c; color: white; }
-#root:has(.desktop-window-controls) .timeline-toolbar .workspace-actions { margin-inline-end: 115px; }
+.desktop-window-controls button svg { width: 19px; height: 19px; }
+.desktop-window-controls button:hover { background: #ffffff1f; }
+.desktop-window-controls button:last-child:hover { background: #d9414d; color: white; filter: none; }
+#root:has(.desktop-window-controls) .timeline-toolbar .workspace-actions { margin-inline-end: 134px; }
 @media (max-width: 780px) {
   .app-nav { gap: clamp(3px, 1vw, 7px); }
   .app-nav-link, .app-nav .app-nav-primary {
@@ -1087,3 +1089,166 @@ button, a { -webkit-tap-highlight-color: transparent; }
 @media (max-width: 760px) {
   .compare-setup { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* ---------------------------------------------------------------------------
+ * 画布工具条（2026-12-05）：改成和顶部导航按钮同一材质 —— 每个按钮各自一块
+ * 玻璃胶囊，而不是整体一个大盘子；分组分隔线收掉，靠间距分组。
+ * ------------------------------------------------------------------------- */
+.canvas-controls {
+  gap: 4px; padding: 0; border: 0; border-radius: 0;
+  background: transparent; box-shadow: none; backdrop-filter: none;
+}
+.canvas-controls .icon-button {
+  width: 32px; min-width: 32px; height: 30px; min-height: 30px; padding: 0;
+  border-radius: 999px; color: var(--nav-text);
+  background: var(--nav-glass); backdrop-filter: blur(6px);
+  transition: background-color var(--lc-ease-fast);
+}
+.canvas-controls .icon-button:not(:disabled):hover { background: var(--nav-glass-hover); }
+.canvas-controls .icon-button:disabled { opacity: .38; }
+.canvas-controls .icon-button[aria-pressed="true"] {
+  background: var(--nav-glass-active); color: var(--nav-text);
+}
+.canvas-controls .control-separator { display: none; }
+.canvas-controls .zoom-value {
+  display: grid; place-items: center; height: 30px; min-width: 52px; padding-inline: 10px;
+  border-radius: 999px; color: var(--nav-text); font-size: 11px;
+  background: var(--nav-glass); backdrop-filter: blur(6px);
+}
+.canvas-surface--engine .canvas-controls { gap: 4px; padding: 0; border-radius: 0; }
+.canvas-surface--engine .canvas-controls .icon-button { border-radius: 999px; }
+
+/* 2026-12-06：顶部标题/导航区域属于窗口拖动区，不传给画布；
+   按钮和导航链接仍在拖动层之上，可正常点击。 */
+.desktop-drag-strip {
+  height: calc(var(--lc-top-capsule-inset) + var(--lc-nav-height) + 10px);
+  z-index: 18; cursor: default;
+}
+.workspace-header :is(button, a, input, select, textarea) {
+  position: relative; z-index: 73; pointer-events: auto;
+}
+
+/* 2026-12-06：没有单集时先建画布，不允许直接在工作台加节点 */
+.workspace-empty-canvas {
+  min-height: 62vh; display: grid; place-content: center; justify-items: center;
+  gap: 10px; padding: 40px 24px; text-align: center; color: var(--lc-text, #1c1d1f);
+}
+.workspace-empty-canvas h1 { margin: 0; font-size: clamp(22px, 2.4vw, 30px); letter-spacing: .02em; }
+.workspace-empty-canvas p { margin: 0; max-width: 460px; color: var(--lc-muted, #6b7078); line-height: 1.7; }
+.workspace-empty-canvas > div { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; margin-top: 10px; }
+
+/* 2026-12-06：标题区空白仍可拖窗口，但返回/按钮必须可点（不再被拖动层挡住） */
+.workspace-header { position: relative; z-index: 23; pointer-events: none; }
+.workspace-header .workspace-title { pointer-events: none; }
+.workspace-header :is(button, a, input, select, textarea) {
+  position: relative; z-index: 73; pointer-events: auto;
+}
+
+/* 2026-12-06：顶部拖动改为标题栏内部透明拖动层，不再用全屏盖板挡住按钮 */
+.desktop-drag-strip { height: min(13px, var(--lc-top-capsule-inset)); z-index: 71; }
+.workspace-drag-fill {
+  position: absolute; inset: 0; z-index: 0; pointer-events: auto;
+  background: transparent;
+}
+
+/* 2026-12-06：顶部拖动区下面不再露黑底 —— 用和画布一致的渐变铺满安全区 */
+.workspace-shell::before {
+  content: ""; position: absolute; inset: 0; z-index: 0; pointer-events: none;
+  background:
+    radial-gradient(ellipse at 22% 0%, var(--lc-canvas-glow, #18181e), transparent 70%),
+    linear-gradient(145deg, var(--lc-obsidian) 5%, var(--lc-canvas-wash, #111116) 100%);
+}
+
+/* 2026-12-06 修正：标题栏恢复绝对定位，不再占 44px 顶带把画布顶下去；
+   顶部黑条随画布从 y=0 开始自然消失。拖动改由标题栏内部拖动层负责。 */
+.workspace-header { position: absolute; z-index: 20; pointer-events: none; }
+.desktop-drag-strip { display: none; }
+
+/* 2026-12-06：恢复顶部 13px 窗口拖动条（透明，叠在画布渐变上，不再是黑条）；
+   标题栏内部拖动层也保留。 */
+.desktop-drag-strip { display: block; height: min(13px, var(--lc-top-capsule-inset)); z-index: 71; }
+
+/* 2026-12-06：导航栏整行高度都可拖动 —— 按钮自身可点，
+   按钮之间的空隙和整行空白落到标题栏拖动层。 */
+.app-nav { pointer-events: none; }
+.app-nav > * { pointer-events: auto; }
+
+/* 2026-12-06：拖动层扩展到导航栏整行及左右两侧直到窗口边缘；
+   按钮仍在它上面，不影响点击。 */
+.workspace-drag-fill {
+  position: fixed; inset: 0 0 auto; width: auto;
+  height: calc(var(--lc-top-capsule-inset) + var(--lc-nav-height) + 10px);
+  z-index: -1;
+}
+
+/* 2026-12-07：非工作台页面的导航栏整行也可拖动窗口。
+   拖动层在导航按钮下方，按钮本身仍在导航层（z-index 22）之上；
+   预演台/剪辑台的页面工具按钮 z-index 高于这一层，保持可点。 */
+.app-nav-drag-fill {
+  position: fixed; inset: 0 0 auto 0;
+  height: calc(var(--lc-top-capsule-inset) + var(--lc-nav-height) + 10px);
+  z-index: 18; pointer-events: auto; cursor: default;
+}
+
+.workspace-folder-input { display: flex; gap: 6px; align-items: center; }
+.workspace-folder-input input { flex: 1; min-width: 0; }
+.run-hint { margin: 0; color: var(--lc-color-muted); font-size: 12px; line-height: 1.6; }
+
+/* 2026-12-07：全局导航拖动层必须位于标题按钮下方，避免挡住项目菜单切换。 */
+.workspace-header { z-index: 30; }
+
+/* 2026-12-07：弹窗表单统一更松的间距和更明显的层级。 */
+.run-form { gap: 18px; padding: 20px 22px 22px; }
+.run-form label { gap: 8px; color: #aeb9c9; font-size: 13px; font-weight: 500; }
+.run-form input:not([type=file], [type=radio]), .run-form textarea, .run-form select {
+  min-height: 42px; padding: 10px 12px; border-radius: 10px; font-size: 14px;
+}
+.run-form .form-actions { gap: 10px; padding-top: 4px; }
+.run-form .form-actions .button { min-height: 38px; padding-inline: 16px; }
+
+/* 2026-12-07：所有原生 select 统一成黑曜石极简触发器，下拉面板由 CustomSelectLayer 接管。 */
+select:not([multiple]) {
+  appearance: none; -webkit-appearance: none;
+  min-height: 38px; padding: 8px 30px 8px 2px;
+  border: 0; border-bottom: 1px solid #ffffff1c; border-radius: 0;
+  background: transparent url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%238b93a3' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 5px center;
+  color: var(--lc-color-text); font: inherit; cursor: pointer;
+}
+select:not([multiple]):focus-visible { outline: none; border-color: var(--lc-color-focus); }
+.custom-select-menu {
+  position: fixed; z-index: 240; padding: 8px; overflow: auto;
+  background: #0b0b0f; color: #e8e9ed;
+  border: 1px solid #ffffff16; border-radius: 14px;
+  box-shadow: 0 20px 54px #000000a8, inset 0 1px 0 #ffffff0d;
+  overscroll-behavior: contain;
+}
+.custom-select-menu button {
+  display: flex; align-items: center; justify-content: space-between;
+  width: 100%; min-height: 42px; padding: 10px 12px;
+  border: 0; border-radius: 9px; background: transparent;
+  color: inherit; font: inherit; font-size: 14px; text-align: left; cursor: pointer;
+}
+.custom-select-menu button:hover:not(:disabled) { background: #ffffff0d; }
+.custom-select-menu button[aria-selected="true"] { background: #f4f2ec; color: #101013; font-weight: 600; }
+.custom-select-menu button:disabled { opacity: .42; cursor: default; }
+
+.custom-select-menu button[aria-selected="true"] {
+  background: #191920; color: #f4f4f6; font-weight: 600;
+  box-shadow: inset 0 0 0 1px #ffffff24;
+}
+.custom-select-menu button[aria-selected="true"]::after { content: "✓"; margin-left: auto; color: #aeb4c2; font-weight: 500; }
+.showrunner-script-path input { border: 0; border-bottom: 1px solid #ffffff1c; border-radius: 0; background: transparent; padding-left: 2px; }
+
+.custom-select-menu { scrollbar-width: thin; scrollbar-color: #3a3a44 transparent; }
+.custom-select-menu::-webkit-scrollbar { width: 8px; }
+.custom-select-menu::-webkit-scrollbar-track { background: transparent; }
+.custom-select-menu::-webkit-scrollbar-thumb { background: #3a3a44; border-radius: 999px; border: 2px solid #0b0b0f; }
+
+.project-menu-heading .project-create-season {
+  display: inline-flex; align-items: center; gap: 4px; min-height: 28px;
+  padding: 3px 8px; border-radius: 7px; color: var(--lc-color-muted); font-size: 12px;
+}
+.project-menu-heading .project-create-season:hover { color: var(--lc-color-text); background: #ffffff0d; }
+.project-folder > summary .episode-add { width: 26px; min-width: 26px; height: 26px; min-height: 26px; margin-inline-start: 2px; }
+
+.custom-select-menu, .custom-select-menu * { pointer-events: auto; }

@@ -23,6 +23,8 @@ SAPI 保留为**降级后端**：模型坏/显存不足时还能出声。
 """
 from __future__ import annotations
 
+from little_crew.runtime import process_runner
+
 import hashlib
 import subprocess
 import wave
@@ -136,7 +138,7 @@ def synth(text: str, out_wav, *, voice: str = "", instruction: str = "",
             cmd += ["--ref-text", str(ref_text)]
 
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True,
+        p = process_runner.run(cmd, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         return _fail(f"timeout({timeout:.0f}s)", voice)
@@ -288,3 +290,4 @@ def normalize_wav(path) -> bool:
         return True
     except Exception:                                         # noqa: BLE001
         return False
+

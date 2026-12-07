@@ -18,6 +18,8 @@
 """
 from __future__ import annotations
 
+from little_crew.runtime import process_runner
+
 import json
 import subprocess
 from pathlib import Path
@@ -76,7 +78,7 @@ def _extract(ffmpeg: str, clip: Path, out: Path, duration: float) -> str:
     last = "未知错误"
     for cmd in attempts:
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            proc = process_runner.run(cmd, capture_output=True, text=True, timeout=120)
         except (OSError, subprocess.SubprocessError) as exc:  # noqa: BLE001
             last = f"{type(exc).__name__}: {exc}"
             continue
@@ -139,3 +141,4 @@ def export_tail_frames(workdir: Any, manifest: Any, *, ffmpeg: str | None = None
     (delivery / "tails.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return payload
+

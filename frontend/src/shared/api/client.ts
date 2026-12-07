@@ -396,9 +396,35 @@ export function listSeriesAssets(key: string) {
   return readJson<{ assets: SeriesAsset[]; characters: SeriesCharacter[] }>(seriesAssetsUrl(key));
 }
 
-export function updateSeriesAssets(body: { seriesKey: string; removeId: string } | (AssetSource & { entries: AssetEntry[] })) {
+export function updateSeriesAssets(body: { seriesKey: string; removeId: string } | { seriesKey: string; renameId: string; title: string } | (AssetSource & { entries: AssetEntry[] })) {
   return readJson<{ ok: boolean }>("/v1/series-assets", {
     method: "POST", headers: { "Content-Type": "application/json", "X-Little-Crew-Assets": "1" }, body: JSON.stringify(body),
+  });
+}
+
+export function prepareWorkspace(body: { root: string; season: string; episode?: string }) {
+  return readJson<{ season: string; episode?: string; folders?: string[] }>("/v1/workspaces/prepare", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+}
+
+export function collectWorkspace(body: { root: string; season: string; episode: string;
+  entries: Array<{ type: string; title?: string; value: unknown }> }) {
+  return readJson<{ files: string[] }>("/v1/workspaces/collect", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+}
+
+export function renameWorkspace(body: { root: string; oldSeason: string; newSeason: string;
+  oldEpisode?: string; newEpisode?: string }) {
+  return readJson<{ season: string; episode?: string }>("/v1/workspaces/rename", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+}
+
+export function readTextFile(path: string) {
+  return readJson<{ path: string; text: string }>("/v1/script-file/read", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }),
   });
 }
 

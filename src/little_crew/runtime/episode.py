@@ -786,8 +786,13 @@ class EpisodeRunner:
         # 只**优雅停止**（写半成品报告），不杀进程 —— 杀进程会留下半写的产物。
         try:
             from little_crew.runtime.progress import cancel_requested
+            from little_crew.runtime import process_runner
 
             _wd_c = getattr(self, "_workdir", None) or getattr(self, "workdir", None)
+            if _wd_c:
+                # P0（2026-12-06）：CANCEL 文件绑到统一子进程 runner ——
+                # 取消后不再等当前 ffmpeg/TTS/H3 跑完，直接整组终止。
+                process_runner.bind_cancel(lambda: cancel_requested(_wd_c))
             if _wd_c and cancel_requested(_wd_c):
                 raise StopRequested("收到取消标记（CANCEL）：在当前阶段停下")
         except StopRequested:
@@ -1312,7 +1317,17 @@ class EpisodeRunner:
         except Exception:                                    # noqa: BLE001
             pass
     @_track_episode_usage
-    def run(self, source: str, *, limit: int | None = None,
+    def run(self, *args: Any, **kwargs: Any):
+        """入口包装：确保本集结束后清理线程内取消上下文（避免影响同线程后续调用）。"""
+        from little_crew.runtime import process_runner
+
+        previous = process_runner.bind_cancel(None)
+        try:
+            return self._run(*args, **kwargs)
+        finally:
+            process_runner.restore_cancel(previous)
+
+    def _run(self, source: str, *, limit: int | None = None,
             on_progress: Any = None) -> EpisodeResult:
         t0 = time.perf_counter()
 
@@ -1553,10 +1568,16 @@ class EpisodeRunner:
                 import os as _os_sb
 
                 _par = (_os_sb.environ.get("LITTLE_CREW_SB_PARALLEL") or "0") == "1"
+                from little_crew.runtime.progress import cancel_requested as _cr_sb
+                _wd_sb = getattr(self, "_workdir", None) or getattr(self, "workdir", None)
+                _cancel_sb = (lambda: _cr_sb(_wd_sb)) if _wd_sb else None
                 _res = _sbs.per_scene(self.orch, script_draft,
                                       parallel=_par, subjects=tuple(_allowed_ck),
+                                      cancel=_cancel_sb,
                                       progress=lambda sid, n: print(
                                           f"    分镜 {sid}: {n} 镜"))
+                if _res.get("cancelled"):
+                    raise StopRequested("收到取消标记（CANCEL）：逐场分镜已停止")
                 if not _res["ok"]:
                     print(f"  ⚠️ 逐场分镜失败：{_res['reason']}")
                     out = self.orch.run_stage(
@@ -2696,9 +2717,14 @@ class EpisodeRunner:
                 _vdir = (Path(str(_wd)) / "delivery" / "voice") if _wd else None
                 # 全部合成（0 = 不截断）：一集 30+ 句也就多花 ~2 分钟，
                 # 但成片不会出现"大半是静音"（163s 里 145s 静音那次）。
+                from little_crew.runtime.progress import cancel_requested as _cr_vo
+                _wd_vo = getattr(self, "_workdir", None) or getattr(self, "workdir", None)
+                _cancel_vo = (lambda: _cr_vo(_wd_vo)) if _wd_vo else None
                 _trk = _vt.build(_lines, shots, synth=_tts.synth,
                                  cast_map=_cast_map, out_dir=_vdir,
-                                 max_lines=0)
+                                 max_lines=0, cancel=_cancel_vo)
+                if _trk.get("cancelled"):
+                    raise StopRequested("收到取消标记（CANCEL）：逐句配音已停止")
                 # 2026-11-15：口型通道要靠「镜 -> 对白 wav」映射，把音轨行留一份
                 try:
                     self._voice_rows = list((_trk or {}).get("utterances") or [])
@@ -5574,9 +5600,12 @@ class EpisodeRunner:
                     "backend": {"endpoint": backend.endpoint},
                     "reason": "没有可动画化的镜头（缺静帧或缺提示词）"}
 
+        from little_crew.runtime.progress import cancel_requested as _cr_vi
+        _wd_vi = getattr(self, "_workdir", None) or getattr(self, "workdir", None)
+        _cancel_vi = (lambda: _cr_vi(_wd_vi)) if _wd_vi else None
         ok, failures = render_videos(
             self.renderer, backend, shots, seconds=seconds, steps=steps,
-            seed_base=seed_base, on_progress=on_progress)
+            seed_base=seed_base, on_progress=on_progress, cancel=_cancel_vi)
         return {
             "ok": bool(ok) and not failures,
             "clips": dict(ok or {}),

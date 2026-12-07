@@ -21,7 +21,7 @@ camera_operator: requires=shot.image  produces=shot.video
 
 - **一镜失败不影响其它**（记录 `failed`，不整体抛）
 - **时长必须与镜头表一致**（片段比镜头短 = 后面黑屏）
-- `h3` 有硬上限（`H3_MAX_SECONDS`），超了如实报，不偷偷截断
+- `h3` 的单段上限来自模型声明（`capability.max_duration_s`，见 `models/registry.py`），超了如实报，不偷偷截断
 """
 from __future__ import annotations
 

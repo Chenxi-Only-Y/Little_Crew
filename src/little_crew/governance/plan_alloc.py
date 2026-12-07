@@ -33,11 +33,12 @@ from __future__ import annotations
 
 import math
 
-#: 单镜时长默认范围（秒）
-DEFAULT_SINGLE_MIN = 2.0
-DEFAULT_SINGLE_MAX = 10.0
-#: 单镜绝对上限（平台硬约束）
-DEFAULT_LONGEST = 10.0
+#: 单镜时长默认范围（秒）。平台最短 4 秒；上限不封顶，默认按 30 秒排期
+#: （已接入模型上限的最大值），具体视频模型可能更窄。
+DEFAULT_SINGLE_MIN = 4.0
+DEFAULT_SINGLE_MAX = 30.0
+#: 单镜绝对上限（已接入模型的最大声明值；不是平台限制）
+DEFAULT_LONGEST = 30.0
 #: 每场总时长默认上限（秒）
 DEFAULT_SCENE_SECONDS = 30.0
 #: 每场镜数的**常识上限**。
@@ -292,11 +293,16 @@ def quotas_for(plan, scenes) -> dict:
             ts = max(12.0, min(40.0, (bud or 3) * 6.0))
         ts = round(ts * _quota_scale(), 1)
         _speech = speech_floor(b.get("dialogue") or sc.get("dialogue") or ())
+        # 旧计划里可能残留 2–8 秒的配额（2026-12-06 之前生成的方案）。
+        # 平台下限 4 秒必须生效，否则重新生成仍会产出 2–3 秒镜头。
+        single_min = max(DEFAULT_SINGLE_MIN, float(b.get("singleMin") or DEFAULT_SINGLE_MIN))
+        single_max = min(DEFAULT_SINGLE_MAX, max(single_min, float(b.get("singleMax") or DEFAULT_SINGLE_MAX)))
+        longest_cap = min(DEFAULT_LONGEST, max(single_max, float(b.get("longestCap") or DEFAULT_LONGEST)))
         rows.append({"sceneId": sid, "sceneSeconds": ts,
                      "speechFloorSeconds": _speech,
-                     "singleMin": float(b.get("singleMin") or 2.0),
-                     "singleMax": float(b.get("singleMax") or 8.0),
-                     "longestCap": float(b.get("longestCap") or 8.0),
+                     "singleMin": single_min,
+                     "singleMax": single_max,
+                     "longestCap": longest_cap,
                      "avgTarget": str(b.get("avgTarget") or ""),
                      "allowLong": bool(b.get("allowLong") or False),
                      "priority": int(b.get("priority") or 3),

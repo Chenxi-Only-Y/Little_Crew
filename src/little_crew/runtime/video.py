@@ -36,6 +36,8 @@ episode.master.mp4
 
 from __future__ import annotations
 
+from little_crew.runtime import process_runner
+
 import json
 import os
 import shutil
@@ -231,7 +233,7 @@ class FFmpegTools:
 
         加上 DEVNULL 后 ffmpeg 立刻拿到 EOF，行为变为纯批处理。
         """
-        proc = subprocess.run(
+        proc = process_runner.run(
             list(cmd), capture_output=True, cwd=cwd,
             stdin=subprocess.DEVNULL,
             timeout=timeout or self.timeout_s)
@@ -726,3 +728,4 @@ class VideoAssembler:
                      else VideoFailure.TOOL_MISSING.hint if not self.tools.available
                      else VideoFailure.UNSUPPORTED.hint),
         }
+

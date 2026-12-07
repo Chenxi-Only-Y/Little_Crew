@@ -309,13 +309,13 @@ def _review_board() -> None:
         frm="storyboard_artist", to="*", episode_id="E001",
         shots=tuple(
             Shot(frm="storyboard_artist", to="*", shot_id=f"SH-E001-001-{i:03d}",
-                 scene_id="SC-E001-001", duration_sec=14.0,
+                 scene_id="SC-E001-001", duration_sec=32.0,
                  characters=("CHAR-0001",), shot_size="full")
             for i in (1, 2)),
-        total_seconds=28.0,
+        total_seconds=64.0,
     )
     fb2: ReviewFeedback = _call(rb, "review.board", {"shot.list": bad}).output["review.verdict"]
-    check("F5 超 10 秒镜头被判 BLOCKER", 
+    check("F5 超 30 秒镜头被判 BLOCKER", 
           any(i.severity is Severity.BLOCKER for i in fb2.issues),
           f"issues={len(fb2.issues)}")
     check("F6 BLOCKER 均带 suggestion（构造时强制）",

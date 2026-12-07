@@ -279,6 +279,25 @@ def build_engine_plan(body: Mapping[str, Any]) -> dict:
         raise ValueError(f"工作台支持 2–{MAX_SHOTS} 镜")
     if not isinstance(style, str) or len(style) > 500 or not isinstance(pace, str) or pace not in STORYBOARD_PACE:
         raise ValueError("画风或节奏参数无效")
+    visual_bible = body.get("visualBible") or {}
+    if not isinstance(visual_bible, dict):
+        raise ValueError("项目视觉圣经参数无效")
+    if visual_bible:
+        from little_crew.ir.visual_language import canonical_color, canonical_lighting, canonical_style
+
+        validators = {"stylePreset": canonical_style, "lighting": canonical_lighting, "colorPreset": canonical_color}
+        normalized: dict[str, str] = {}
+        for key, validate in validators.items():
+            value = visual_bible.get(key)
+            if value in (None, ""):
+                continue
+            if not isinstance(value, str):
+                raise ValueError(f"视觉圣经 {key} 参数无效")
+            try:
+                normalized[key] = validate(value)
+            except ValueError as exc:
+                raise ValueError(f"视觉圣经 {key} 参数无效") from exc
+        visual_bible = normalized
     if production_seconds is not None and (type(production_seconds) is not int or not 1 <= production_seconds <= 600):
         raise ValueError("成片目标时长须为 1–600 秒")
     if production_scenes_target is not None and (type(production_scenes_target) is not int or not 1 <= production_scenes_target <= 8):
@@ -367,6 +386,8 @@ def build_engine_plan(body: Mapping[str, Any]) -> dict:
                 "scope": "shot" if artifact == "previs.layouts" and shot is not None else spec["scope"], "target": target or episode,
                 "title": spec["title"] + (f" · {name}" if name else ""), "params": params,
                 "position": {"x": column * 310 + 80, "y": lane * 185 + 90}}
+        if visual_bible:
+            node["visualBible"] = visual_bible
         if scene is not None:
             node["scene"] = scene
         if identity:

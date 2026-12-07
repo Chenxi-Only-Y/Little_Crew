@@ -32,6 +32,8 @@
 
 from __future__ import annotations
 
+from little_crew.runtime import process_runner
+
 import json
 import mimetypes
 import os
@@ -369,7 +371,7 @@ def probe_seconds(path) -> float:
     if not (Path(probe).is_file() or shutil.which(probe)):
         probe = "ffprobe"
     try:
-        p = subprocess.run([probe, "-v", "error", "-show_entries",
+        p = process_runner.run([probe, "-v", "error", "-show_entries",
                             "format=duration", "-of",
                             "default=nw=1:nk=1", str(path)],
                            capture_output=True, text=True, timeout=60)
@@ -408,7 +410,7 @@ def fit_duration(video, seconds: float, *, out: str = "") -> dict:
             "-preset", "veryfast", "-crf", "20",
             "-pix_fmt", "yuv420p", str(tmp)]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True,
+        r = process_runner.run(cmd, capture_output=True, text=True,
                            timeout=300, encoding="utf-8", errors="replace")
     except Exception as e:                                    # noqa: BLE001
         return {"ok": False, "before": before, "after": before,
@@ -428,3 +430,4 @@ def fit_duration(video, seconds: float, *, out: str = "") -> dict:
                 "method": method, "error": f"替换失败:{e}"}
     after = probe_seconds(dst)
     return {"ok": True, "before": before, "after": after, "method": method}
+

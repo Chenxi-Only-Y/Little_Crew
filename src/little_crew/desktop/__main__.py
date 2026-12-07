@@ -30,9 +30,18 @@ def _open_window(service, profile: Path, icon: Path) -> None:
                                   frameless=True, easy_drag=False)
     allowed = urlsplit(service.origin)
 
-    def window_action(action: str) -> bool:
+    def window_action(action: str) -> bool | str:
         if action == "state":
             return bool(window.native.is_fullscreen)
+        if action == "choose-folder":
+            import webview
+            result = window.create_file_dialog(webview.FOLDER_DIALOG)
+            return result[0] if result else ""
+        if action == "choose-script-file":
+            import webview
+            result = window.create_file_dialog(webview.OPEN_DIALOG,
+                                               file_types=("Text files (*.txt;*.md;*.text)", "All files (*.*)"))
+            return result[0] if result else ""
         if action == "minimize":
             window.minimize()
         elif action == "fullscreen":
@@ -44,6 +53,34 @@ def _open_window(service, profile: Path, icon: Path) -> None:
         return bool(window.native.is_fullscreen) if action == "fullscreen" else False
 
     window.expose(window_action)
+
+    def move_window(dx: int | float, dy: int | float) -> bool:
+        """由前端导航栏拖动区调用，直接移动原生窗口。"""
+        if type(dx) not in (int, float) or type(dy) not in (int, float):
+            raise ValueError("窗口位移无效")
+        dx, dy = max(-4000, min(4000, int(dx))), max(-4000, min(4000, int(dy)))
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+        ]
+        hwnd = user32.FindWindowW(None, TITLE)
+        if not hwnd:
+            return False
+        rect = wintypes.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        if rect.left == -32000:  # minimized
+            return False
+        user32.SetWindowPos(hwnd, None, rect.left + dx, rect.top + dy, 0, 0,
+                            0x0001 | 0x0004 | 0x0010)  # NOSIZE|NOZORDER|NOACTIVATE
+        return True
+
+    window.expose(move_window)
 
     def guard_navigation(_sender, args):
         target = str(args.Uri)
@@ -62,6 +99,34 @@ def _open_window(service, profile: Path, icon: Path) -> None:
                 control.NavigationStarting += guard_navigation
                 break
 
+    def enable_taskbar_minimize():
+        """无边框窗口补回最小化样式，Windows 任务栏再次点击才会收起。"""
+        try:
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+            user32.FindWindowW.restype = wintypes.HWND
+            user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.GetWindowLongW.restype = ctypes.c_long
+            user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+            user32.SetWindowLongW.restype = ctypes.c_long
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
+            hwnd = user32.FindWindowW(None, TITLE)
+            if not hwnd:
+                return
+            style = user32.GetWindowLongW(hwnd, -16)
+            user32.SetWindowLongW(hwnd, -16, style | 0x00020000)  # WS_MINIMIZEBOX
+            user32.SetWindowPos(hwnd, None, 0, 0, 0, 0,
+                                0x0001 | 0x0002 | 0x0004 | 0x0020)  # NOSIZE|NOMOVE|NOZORDER|FRAMECHANGED
+            log.info("已启用任务栏最小化（风格 %#x → %#x）", style, style | 0x00020000)
+        except Exception:
+            log.exception("启用任务栏最小化失败")
+
     def check_close():
         if service.is_busy():
             _alert("制作任务还在运行。请等待任务结束，或在工作台停止任务后再退出。")
@@ -69,6 +134,10 @@ def _open_window(service, profile: Path, icon: Path) -> None:
         return True
 
     window.events.before_show += protect_window
+    try:
+        window.events.shown += enable_taskbar_minimize
+    except AttributeError:
+        log.warning("当前 pywebview 不支持 shown 事件，跳过任务栏最小化设置")
     window.events.closing += check_close
     webview.start(gui="edgechromium", private_mode=False, storage_path=str(profile),
                   icon=str(icon) if icon.is_file() else None)

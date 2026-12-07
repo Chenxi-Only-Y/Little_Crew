@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronLeft, Plus } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { isWorkspaceEditing, openWorkspaceLocation, rememberWorkspaceEpisode, replaceWorkspaceLocation, useWorkspaceLocation,
+import { isWorkspaceEditing, openWorkspaceLocation, rememberWorkspaceEpisode, rememberedWorkspaceEpisode,
+  replaceWorkspaceLocation, useWorkspaceLocation,
   withOpenDirector, type DirectorView } from "../AppNavigation";
 import { WorkspaceShell } from "./WorkspaceShell";
 import { EngineWorkspace } from "../../features/canvas/EngineWorkspace";
@@ -10,7 +11,7 @@ import type { CharacterState } from "@aora-bot/react";
 import { ComparePage } from "../../features/compare/ComparePage";
 import { displayRun, useDelivery } from "../../features/delivery/live";
 import { runLabels, useRun, useRuns } from "../../features/runs/useRuns";
-import { modelCatalogRevisionKey, pauseRun, readJson, resumeRun, type CanvasImageChoice, type CanvasMediaModels,
+import { modelCatalogRevisionKey, pauseRun, prepareWorkspace, readJson, renameWorkspace, resumeRun, type CanvasImageChoice, type CanvasMediaModels,
   type CanvasVisionModels, type ImageServiceChoice } from "../../shared/api/client";
 import type { TextModel } from "../../features/crew/roles";
 import { Button, Modal, WrappingInput } from "../../shared/ui/primitives";
@@ -51,8 +52,9 @@ export function Workspace({ surfaceHref, visible, director }: {
   const previsShotId = isPrevisPage ? workspaceUrl.searchParams.get("shot") : null;
   const compareId = workspaceUrl.searchParams.get("compare");
   const runId = workspaceUrl.searchParams.get("run") ?? undefined;
-  const projectId = route.searchParams.get("project") ?? workspaceUrl.searchParams.get("project");
-  const episodeId = route.searchParams.get("episode") ?? workspaceUrl.searchParams.get("episode");
+  const remembered = rememberedWorkspaceEpisode();
+  const projectId = route.searchParams.get("project") ?? workspaceUrl.searchParams.get("project") ?? remembered.project;
+  const episodeId = route.searchParams.get("episode") ?? workspaceUrl.searchParams.get("episode") ?? remembered.episode;
   workspaceUrl.pathname = "/workspace";
   if (projectId) workspaceUrl.searchParams.set("project", projectId);
   if (episodeId) workspaceUrl.searchParams.set("episode", episodeId);
@@ -85,6 +87,13 @@ export function Workspace({ surfaceHref, visible, director }: {
   const [folderForm, setFolderForm] = useState<"new" | SeriesProject>();
   const [folderName, setFolderName] = useState("");
   const [folderCode, setFolderCode] = useState("");
+  const [folderRoot, setFolderRoot] = useState("");
+  const [folderBusy, setFolderBusy] = useState(false);
+  const [renameTarget, setRenameTarget] = useState<{ project: SeriesProject; episode?: ProjectEpisode }>();
+  const [renameTitle, setRenameTitle] = useState("");
+  const [renameCode, setRenameCode] = useState("");
+  const [renameBusy, setRenameBusy] = useState(false);
+  const [renameError, setRenameError] = useState("");
   const [folderError, setFolderError] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<{ projectId: string; episodeId?: string }>();
   const [deleteError, setDeleteError] = useState("");
@@ -128,17 +137,27 @@ export function Workspace({ surfaceHref, visible, director }: {
         .replace(/^\[场\d+\]\s*|^#+\s+/, "").trim().slice(0, 60) || "新系列";
       const inheritedStyle = projectStyle(restored);
       const style = input.style.trim() || inheritedStyle;
+      const workspaceRoot = input.workspaceRoot?.trim() || restored?.workspaceRoot || "";
+      const seasonTitle = restored?.title || title;
       const allocated = [...restored?.episodes ?? []];
       const entries = (split ?? [{ title: production?.title || "", script: input.script }]).map(source => {
         const code = nextEpisodeCode(allocated);
         if (production && code !== input.episodeId) throw new Error("集号已变更，请重新生成制作提案。");
         const id = crypto.randomUUID();
-        const request = { ...input, episodeId: code, style, script: source.script };
+        const request = { ...input, episodeId: code, style, script: source.script, workspaceRoot: workspaceRoot || undefined };
         const episode: ProjectEpisode = { id, code, title: source.title || `第 ${Number(code.slice(1))} 集`,
           template: "engine", script: source.script, outputKey: `${code}-${id}` };
         allocated.push(episode);
         return { episode, request };
       });
+      if (workspaceRoot) {
+        try {
+          await Promise.all(entries.map(({ episode }) =>
+            prepareWorkspace({ root: workspaceRoot, season: seasonTitle, episode: episode.code })));
+        } catch (failure) {
+          throw new Error(failure instanceof Error ? `工作区创建失败：${failure.message}` : "工作区创建失败。");
+        }
+      }
       const plans = await Promise.all(entries.map(({ request }) => previewEnginePlan(request)));
       const current = readProjects();
       const destination = current.find(project => project.id === existingId);
@@ -148,8 +167,9 @@ export function Workspace({ surfaceHref, visible, director }: {
       if (created.some(episode => usedCodes.has(episode.code.toLowerCase()))) {
         throw new Error("集号已变更，请重新生成计划。");
       }
-      const project = destination ? { ...destination, style: destination.style || inheritedStyle || style, episodes: [...destination.episodes, ...created] }
-        : { id: crypto.randomUUID(), title, style, episodes: created };
+      const project = destination ? { ...destination, title: destination.title, workspaceRoot: workspaceRoot || destination.workspaceRoot,
+        style: destination.style || inheritedStyle || style, episodes: [...destination.episodes, ...created] }
+        : { id: crypto.randomUUID(), title, workspaceRoot: workspaceRoot || undefined, style, episodes: created };
       const next = destination ? current.map(entry => entry.id === destination.id ? project : entry) : [...current, project];
       const savedKeys: string[] = [];
       try {
@@ -185,15 +205,16 @@ export function Workspace({ surfaceHref, visible, director }: {
     setFolderForm(current || project || "new");
     setFolderName("");
     setFolderCode(nextEpisodeCode((current ?? project)?.episodes));
+    setFolderRoot((current ?? project)?.workspaceRoot ?? "");
     setFolderError("");
   };
 
-  const submitFolder = (event: FormEvent) => {
+  const submitFolder = async (event: FormEvent) => {
     event.preventDefault();
     const title = folderName.trim();
     const code = folderCode.trim();
-    if (!title || !/^[A-Za-z0-9_-]{1,32}$/.test(code)) {
-      setFolderError("请填写名称和有效集号。");
+    if (!title || !/^[\p{L}\p{N}_-]{1,32}$/u.test(code)) {
+      setFolderError("请填写名称和有效集号（集号可含文字、字母、数字、横线或下划线）。");
       return;
     }
     if (!folderForm) return;
@@ -207,22 +228,86 @@ export function Workspace({ surfaceHref, visible, director }: {
       setFolderError("此系列已使用该集号。");
       return;
     }
-    const episodeId = crypto.randomUUID();
-    const episode: ProjectEpisode = { id: episodeId, code, title: folderForm === "new" ? "第 1 集" : title,
-      template: "engine", outputKey: `${code}-${episodeId}` };
-    const project: SeriesProject = destination ? { ...destination, episodes: [...destination.episodes, episode] }
-      : { id: crypto.randomUUID(), title, episodes: [episode] };
-    const next = destination ? current.map(entry => entry.id === project.id ? project : entry) : [...current, project];
-    try { saveProjects(next); }
-    catch { setFolderError("当前浏览器无法保存项目。"); return; }
-    setProjects(next);
-    setFolderForm(undefined);
-    openProjectEpisode(project, episode);
+    setFolderBusy(true);
+    try {
+      const workspaceRoot = folderRoot.trim() || destination?.workspaceRoot || "";
+      if (workspaceRoot) {
+        await prepareWorkspace({ root: workspaceRoot, season: (destination ?? { title }).title.trim() || title, episode: code });
+      }
+      const episodeId = crypto.randomUUID();
+      const episode: ProjectEpisode = { id: episodeId, code, title: folderForm === "new" ? "第 1 集" : title,
+        template: "engine", outputKey: `${code}-${episodeId}` };
+      const project: SeriesProject = destination
+        ? { ...destination, workspaceRoot: workspaceRoot || undefined, episodes: [...destination.episodes, episode] }
+        : { id: crypto.randomUUID(), title, workspaceRoot: workspaceRoot || undefined, episodes: [episode] };
+      const next = destination ? current.map(entry => entry.id === project.id ? project : entry) : [...current, project];
+      saveProjects(next);
+      setProjects(next);
+      setFolderForm(undefined);
+      openProjectEpisode(project, episode);
+    } catch (failure) {
+      setFolderError(failure instanceof Error ? failure.message : "工作区创建失败。");
+    } finally {
+      setFolderBusy(false);
+    }
   };
 
   const askToDelete = (projectId: string, episode?: string) => {
     setDeleteError("");
     setDeleteTarget({ projectId, episodeId: episode });
+  };
+  const openRenameProject = (project: SeriesProject) => {
+    setRenameTarget({ project });
+    setRenameTitle(project.title);
+    setRenameCode("");
+    setRenameError("");
+  };
+  const openRenameEpisode = (project: SeriesProject, episode: ProjectEpisode) => {
+    setRenameTarget({ project, episode });
+    setRenameTitle(episode.title);
+    setRenameCode(episode.code);
+    setRenameError("");
+  };
+  const submitRename = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!renameTarget) return;
+    const title = renameTitle.trim();
+    const code = renameCode.trim();
+    if (!title || (renameTarget.episode && !/^[\p{L}\p{N}_-]{1,32}$/u.test(code))) {
+      setRenameError("请填写名称，集号可含文字、字母、数字、横线或下划线。");
+      return;
+    }
+    const current = readProjects();
+    const stored = current.find(entry => entry.id === renameTarget.project.id);
+    if (!stored) { setRenameError("项目已移除。"); return; }
+    const episode = renameTarget.episode;
+    if (episode && stored.episodes.some(row => row.id !== episode.id && row.code.toLowerCase() === code.toLowerCase())) {
+      setRenameError("此系列已使用该集号。");
+      return;
+    }
+    setRenameBusy(true);
+    try {
+      if (stored.workspaceRoot) {
+        await renameWorkspace({
+          root: stored.workspaceRoot,
+          oldSeason: stored.title,
+          newSeason: title,
+          ...(episode ? { oldEpisode: episode.code, newEpisode: code } : {}),
+        });
+      }
+      const project = episode
+        ? { ...stored, title, episodes: stored.episodes.map(row => row.id === episode.id ? { ...row, title, code } : row) }
+        : { ...stored, title };
+      const next = current.map(entry => entry.id === project.id ? project : entry);
+      saveProjects(next);
+      setProjects(next);
+      setRenameTarget(undefined);
+      setRenameError("");
+    } catch (failure) {
+      setRenameError(failure instanceof Error ? failure.message : "重命名失败。");
+    } finally {
+      setRenameBusy(false);
+    }
   };
   const confirmDelete = () => {
     if (!deleteTarget) return;
@@ -250,11 +335,14 @@ export function Workspace({ surfaceHref, visible, director }: {
   const projectMenu = <section id="workspace-projects" className="workspace-projects glass" aria-label="系列项目" popover="auto" ref={projectsPopover}
     onToggle={event => { if (event.target === event.currentTarget && event.newState === "closed") setDeleteTarget(undefined); }}>
     <div className="project-menu-heading"><strong>系列项目</strong>
-      <Button type="button" variant="ghost" className="icon-button" aria-label="新建系列项目" onClick={() => openFolderForm()}><Plus size={16} /></Button>
+      <Button type="button" variant="ghost" className="project-create-season" onClick={() => openFolderForm()}>
+        <Plus size={15} />新建季
+      </Button>
     </div>
     {projects.map(project => <ProjectFolder key={project.id} title={project.title} episodes={project.episodes} activeId={activeEpisode?.id}
       onOpen={episode => { closeProjects(); openProjectEpisode(project, episode); }} onAdd={() => openFolderForm(project)} onOpenRun={chooseRun}
       onDeleteProject={() => askToDelete(project.id)} onDelete={episode => askToDelete(project.id, episode.id)}
+      onRenameProject={() => openRenameProject(project)} onRenameEpisode={episode => openRenameEpisode(project, episode)}
       confirmation={deleteTarget?.projectId === project.id ? confirmation : undefined} />)}
     <div className="project-menu-heading project-run-heading"><strong>后端任务</strong>
     </div>
@@ -282,13 +370,21 @@ export function Workspace({ surfaceHref, visible, director }: {
     <WorkspaceShell editing={editingOpen || isPrevisPage}
       hidden={!boardVisible}>
       {boardVisible && !editingOpen && !isPrevisPage && projectMenu}
-      {boards.map(({ project, episode, href, onSurface }) => <EngineWorkspace key={episode.id}
+      {!activeEpisode ? <section className="workspace-empty-canvas">
+        <h1>先创建一个画布</h1>
+        <p>节点必须属于一个单集。请先新建系列项目或单集，再进入画布添加节点。</p>
+        <div>
+          <Button type="button" variant="primary" onClick={() => openFolderForm()}>新建系列项目</Button>
+          {projects.map(project => <Button type="button" variant="ghost" key={project.id}
+            onClick={() => openFolderForm(project)}>在「{project.title}」新建单集</Button>)}
+        </div>
+      </section> : boards.map(({ project, episode, href, onSurface }) => <EngineWorkspace key={episode.id}
         id={episode.id} code={episode.code || "E01"} title={project?.title.trim() || "工作台"}
         presetType={enginePreset(episode.template)} canvasHref={href} canvasHeading={onSurface ? canvasHeading : null}
         sourceScript={episode.script} textModels={catalog.data?.textModels}
         imageServices={[...catalog.data?.imageServices ?? [], ...catalog.data?.canvasImageModels ?? []]}
         mediaModels={catalog.data?.canvasMediaModels} visionModels={catalog.data?.canvasVisionModels}
-        series={project && { key: project.id, title: project.title, style: projectStyle(project), episodes: project.episodes }}
+        series={project && { key: project.id, title: project.title, style: projectStyle(project), workspaceRoot: project.workspaceRoot, episodes: project.episodes }}
         visible={onSurface && boardVisible}
         previs={onSurface && isPrevisPage ? { nodeId: previsNodeId, shotId: previsShotId } : undefined}
         editing={onSurface && editingOpen ? { nodeId: editingNodeId, onClose: closeEditing } : undefined}
@@ -312,8 +408,34 @@ export function Workspace({ surfaceHref, visible, director }: {
       <form className="run-form" onSubmit={submitFolder}>
         <label>{folderForm === "new" ? "系列名称" : "单集名称"}<WrappingInput value={folderName} onValueChange={setFolderName} maxLength={80} required /></label>
         <label>{folderForm === "new" ? "首集集号" : "集号"}<input value={folderCode} onChange={event => setFolderCode(event.target.value)} maxLength={32} required /></label>
+        <label>工作区文件夹（选填）<div className="workspace-folder-input">
+          <input value={folderRoot} onChange={event => setFolderRoot(event.target.value)} placeholder="例如 D:\AI\短剧工作区" />
+          <Button type="button" variant="ghost" disabled={folderBusy} onClick={() => {
+            const api = (window as Window & { pywebview?: { api?: { window_action?: (action: string) => Promise<boolean | string> } } })
+              .pywebview?.api?.window_action;
+            if (!api) { setFolderError("当前浏览器环境不能打开系统文件夹选择器，请直接填写路径。"); return; }
+            void api("choose-folder").then(path => { if (typeof path === "string" && path) setFolderRoot(path); }).catch(() => undefined);
+          }}>选择…</Button>
+        </div></label>
+        <p className="run-hint">会自动创建「季 / 集 / 角色、场景、道具、白模、首帧、视频、对白、配乐、成片、封面」图片和音视频文件夹；剧本、分镜等文字产物留在画布。</p>
         {folderError && <p className="form-error" role="alert">{folderError}</p>}
-        <div className="form-actions"><Button type="submit" variant="primary">创建</Button></div>
+        <div className="form-actions"><Button type="submit" variant="primary" disabled={folderBusy}>
+          {folderBusy ? "正在创建工作区…" : "创建"}</Button></div>
+      </form>
+    </Modal>
+    <Modal open={!!renameTarget} onOpenChange={open => { if (!open && !renameBusy) setRenameTarget(undefined); }}
+      title={renameTarget?.episode ? "重命名单集" : "重命名系列项目"}>
+      <form className="run-form" onSubmit={submitRename}>
+        <label>{renameTarget?.episode ? "单集名称" : "系列名称"}
+          <WrappingInput value={renameTitle} onValueChange={setRenameTitle} maxLength={80} required />
+        </label>
+        {renameTarget?.episode && <label>集号<input value={renameCode} onChange={event => setRenameCode(event.target.value)} maxLength={32} required /></label>}
+        {renameTarget?.project.workspaceRoot && <p className="run-hint">工作区里的「{renameTarget.project.title}」文件夹会一起改名。</p>}
+        {renameError && <p className="form-error" role="alert">{renameError}</p>}
+        <div className="form-actions">
+          <Button type="button" variant="ghost" disabled={renameBusy} onClick={() => setRenameTarget(undefined)}>取消</Button>
+          <Button type="submit" variant="primary" disabled={renameBusy}>{renameBusy ? "保存中…" : "保存"}</Button>
+        </div>
       </form>
     </Modal>
     <Modal open={!!runId} onOpenChange={open => { if (!open) replaceWorkspaceLocation(withOpenDirector(canvasHref)); }}

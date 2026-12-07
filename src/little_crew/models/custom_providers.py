@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -63,7 +64,17 @@ REQUIRED = ("id", "task", "endpoint", "path", "bodyTemplate", "responsePath")
 
 
 def _warn(msg: str) -> None:
-    print(f"  ⚠️ 自定义供应商：{msg}")
+    """告警打到 stdout；**编码失败不能反噬业务**（2026-12-05 桌面版 GBK 事故）。"""
+    message = f"  ⚠️ 自定义供应商：{msg}"
+    stream = sys.stdout
+    try:
+        print(message)
+    except (UnicodeEncodeError, AttributeError, OSError, ValueError):
+        try:
+            encoding = getattr(stream, "encoding", None) or "utf-8"
+            stream.write(message.encode(encoding, "replace").decode(encoding, "replace") + "\n")
+        except Exception:                                    # noqa: BLE001
+            pass
 
 
 def resolve_path(path: str | Path | None = None) -> Path:

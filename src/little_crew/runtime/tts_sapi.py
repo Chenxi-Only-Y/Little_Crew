@@ -18,6 +18,8 @@
 """
 from __future__ import annotations
 
+from little_crew.runtime import process_runner
+
 import subprocess
 import tempfile
 import wave
@@ -55,7 +57,7 @@ def synth(text: str, out_wav, *, voice: str = "", rate: int = 0,
                 .replace("{rate}", str(r)) \
                 .replace("{out}", str(out).replace("'", "''"))
     try:
-        p = subprocess.run(
+        p = process_runner.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
             input=text, capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=timeout)
@@ -96,10 +98,11 @@ def available_voices() -> list[str]:
               "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
               "$s.GetInstalledVoices()|%{$_.VoiceInfo.Name};$s.Dispose()")
     try:
-        p = subprocess.run(["powershell", "-NoProfile", "-NonInteractive",
+        p = process_runner.run(["powershell", "-NoProfile", "-NonInteractive",
                             "-Command", script],
                            capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=TIMEOUT_S)
     except Exception:                                         # noqa: BLE001
         return []
     return [x.strip() for x in (p.stdout or "").splitlines() if x.strip()]
+

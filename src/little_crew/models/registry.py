@@ -52,6 +52,7 @@
 from __future__ import annotations
 
 import os
+import sys
 
 from little_crew.config import breeze_tts_endpoint
 from little_crew.models.spec import (
@@ -605,6 +606,7 @@ def _video_models() -> list[ModelSpec]:
                 # ⚠️ 本机实测硬上限：12 秒必 OOM，且**降分辨率无效**
                 # （瓶颈是注意力序列长度，不是像素数）
                 max_duration_s=10.0,
+                min_duration_s=4.0,
                 supports_reference_image=True,
                 supports_multi_reference=True,   # ref2v 走 COMFY_AUTOGROW_V3 动态端口
                 native_audio=True,
@@ -641,6 +643,7 @@ def _video_models() -> list[ModelSpec]:
             capability=Capability(
                 max_resolution=(1280, 704),
                 max_duration_s=5.04,          # 121 帧 @ 24fps
+                min_duration_s=4.0,
                 video_modes=("video.i2v",),
                 native_audio=False,
             ),
@@ -739,6 +742,25 @@ def _audio_models() -> list[ModelSpec]:
 # 组装
 # ==========================================================================
 
+def _warn_line(message: str) -> None:
+    """把告警写 stderr，但**编码失败不能反噬业务**。
+
+    2026-12-05 桌面版事故：打包进程的 stderr 是 GBK，告警里的 ``⚠`` 无法编码，
+    ``print`` 抛 UnicodeEncodeError；而这条告警发生在模型目录构建期（被
+    ``/v1/settings``、``/v1/providers`` 请求触发），于是设置页一直「正在读取配置」。
+    这里降级为替换字符，再不行就静默丢弃 —— 告警不值得让一个接口 500。
+    """
+    stream = sys.stderr
+    try:
+        print(message, file=stream)
+    except (UnicodeEncodeError, AttributeError, OSError, ValueError):
+        try:
+            encoding = getattr(stream, "encoding", None) or "utf-8"
+            stream.write(message.encode(encoding, "replace").decode(encoding, "replace") + "\n")
+        except Exception:                                    # noqa: BLE001
+            pass
+
+
 def build_default_registry(*, with_custom: bool = True) -> ModelRegistry:
     """构建模型目录：**内置 + 自定义供应商**（2026-11-13）。
 
@@ -750,7 +772,6 @@ def build_default_registry(*, with_custom: bool = True) -> ModelRegistry:
     if with_custom:
         try:
             import os as _os
-            import sys
 
             if str(_os.environ.get("LITTLE_CREW_CUSTOM_PROVIDERS", "1")) != "0":
                 from little_crew.models.custom_providers import (
@@ -766,10 +787,10 @@ def build_default_registry(*, with_custom: bool = True) -> ModelRegistry:
                         continue
                     specs.append(s)
                 for msg in problems:
-                    print(f"  ⚠️ 自定义供应商：{msg}", file=sys.stderr)
+                    _warn_line(f"  ⚠️ 自定义供应商：{msg}")
         except Exception as exc:                              # noqa: BLE001
             # 配置坏了不该让整个平台起不来 —— 但要让人看见
-            print(f"  ⚠️ 自定义供应商加载失败（已忽略）：{type(exc).__name__}: {exc}", file=sys.stderr)
+            _warn_line(f"  ⚠️ 自定义供应商加载失败（已忽略）：{type(exc).__name__}: {exc}")
     return ModelRegistry(specs)
 
 

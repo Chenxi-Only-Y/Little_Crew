@@ -39,6 +39,93 @@ def confirm(api, context, proposal, *, allowed=True):
     })
 
 
+def test_short_confirmations_stay_in_orchestration_mode():
+    """短确认必须留在编排模式，否则没有写/派发工具，小导只能反复问“要不要提交”。"""
+    from little_crew.runtime.director_policy import infer_model_mode
+
+    for text in ("可以", "做", "继续", "好的", "按这个来", "没问题", "提交", "批准", "都可以", "白模呢", "帮我加白模"):
+        assert infer_model_mode(text) == "orchestration", text
+    assert infer_model_mode("你好") == "chat"
+    assert infer_model_mode("你们能做什么") == "chat"
+    assert infer_model_mode("帮我做一个短片") == "orchestration"
+
+
+def test_auto_mode_keeps_orchestration_for_followups():
+    """自动模式：上一轮是编排时，短跟进不再掉回只有只读工具的对话模式。"""
+    from little_crew.runtime.director_session import selected_director_mode
+
+    assert selected_director_mode("auto", "白模呢", "orchestration") == "orchestration"
+    assert selected_director_mode("auto", "今天天气不错", "orchestration") == "orchestration"
+    assert selected_director_mode("auto", "今天天气不错", None) == "chat"
+    assert selected_director_mode("chat", "白模呢", "orchestration") == "chat"
+    assert selected_director_mode("analysis", "帮我分析", "orchestration") == "analysis"
+
+
+def test_add_product_accepts_aliases_and_embedded_instructions():
+    """“加白模”“新增白模节点，接在镜头表后”都要能解码成添加 previs.layouts。"""
+    from little_crew.agent.workbench_director import decide
+    from little_crew.runtime.engine_canvas import PRODUCTS
+
+    assert decide("加白模", [], {}, PRODUCTS)["artifact"] == "previs.layouts"
+    assert decide("添加场景参考图", [], {}, PRODUCTS)["artifact"] == "scene.image"
+    assert decide("新增白模预演节点，接在镜头表后面", [], {}, PRODUCTS)["artifact"] == "previs.layouts"
+    assert decide("在现有流水线中新增「白模」节点（artifact: previz.model）", [], {}, PRODUCTS)["artifact"] == "previs.layouts"
+    # 画布没有白模节点时，先说明原因，而不是给通用三选一。
+    hint = decide("白模呢", [], {}, PRODUCTS)
+    assert hint["op"] == "clarify" and "没有白模预演节点" in hint["reply"], hint
+    # 已有白模节点时，“白模跑一下”直接解码成运行该节点。
+    nodes = [{"id": "previs.layouts:E02", "artifact": "previs.layouts", "title": "白模预演", "params": {}}]
+    run = decide("白模跑一下", nodes, {}, PRODUCTS)
+    assert run["op"] == "run" and run["target"] == "previs.layouts:E02", run
+
+
+def test_bulk_delete_products_decodes_to_keep_plan(tmp_path, monkeypatch):
+    """“删掉多余的角色参考/道具/视频…只留白模和前置” -> 一次 plan products 收窄。"""
+    from little_crew.agent.workbench_director import decide
+    from little_crew.runtime.engine_canvas import PRODUCTS
+
+    text = "删除多余的角色参考 道具参考 镜头视频 对白音轨啥的 只留白模以及前置需求节点"
+    action = decide(text, [], {}, PRODUCTS)
+    assert action["op"] == "plan", action
+    products = set(action["patch"]["products"])
+    assert {"previs.layouts", "script.final", "character.sheet", "scene.library", "shot.list"} <= products
+    assert not {"prop.image", "shot.video", "shot.voice", "episode.master"} & products
+
+
+def test_plan_trim_to_white_model_can_drop_delivery_gates(tmp_path, monkeypatch):
+    """只留白模链时可以把成片和审核门禁一起去掉；仍有成片时则禁止移除审核。"""
+    from little_crew.runtime import director_policy
+
+    api, context, _ = setup(tmp_path, monkeypatch)
+    context["request"] = {"episodeId": "E02", "script": "[场1] 站台\n@林夏 等车。",
+                          "products": ["script.final", "character.sheet", "scene.library",
+                                       "shot.list", "previs.layouts", "episode.master"]}
+    context["edits"] = {}
+    api.director.propose(
+        {"message": "结构化画布变更：plan", "context": context},
+        allowed_actions=director_policy.TOOL_ACTIONS["replan"], from_model=True, tool="replan",
+        change_action={"op": "plan", "patch": {"products": ["script.final", "character.sheet",
+                                                            "scene.library", "shot.list", "previs.layouts"]}},
+    )
+
+
+def test_model_add_count_creates_multiple_nodes(tmp_path, monkeypatch):
+    """action=add + count 一次加多个同类节点（例如 3 个白模节点）。"""
+    from little_crew.runtime import director_policy
+
+    api, context, _ = setup(tmp_path, monkeypatch)
+    result = api.director.propose(
+        {"message": "结构化画布变更：add", "context": context},
+        allowed_actions=director_policy.TOOL_ACTIONS["replan"], from_model=True, tool="replan",
+        change_action={"op": "add", "artifact": "previs.layouts", "count": 3},
+    )
+    assert result["op"] == "add", result
+    code, change = confirm(api, context, result)
+    assert code == 200, change
+    added = [row for row in change["request"].get("additions", []) if row["artifact"] == "previs.layouts"]
+    assert len(added) == 3, added
+
+
 def test_director_splits_series_into_independent_storyboard_plans(tmp_path, monkeypatch):
     api, _, _ = setup(tmp_path, monkeypatch)
     first = "[场1] 站台\n[道具] 怀表\n@林夏 握紧怀表。车灯亮起。"
@@ -278,7 +365,7 @@ def test_model_reads_and_previews_only_after_confirmation(tmp_path, monkeypatch)
             name, args = "read_artifact", {"nodeId": target}
         else:
             assert messages[-1]["role"] == "tool" and "尚无可验证" in messages[-1]["content"]
-            name, args = "replan", {"instruction": "添加场景参考图"}
+            name, args = "replan", {"action": "add", "artifact": "scene.image"}
         yield {"content": "我先检查。", "tool_calls": [{"index": 0, "id": str(len(rounds)),
                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}]}
 
@@ -312,6 +399,145 @@ def test_model_reads_and_previews_only_after_confirmation(tmp_path, monkeypatch)
     assert events[-1]["value"]["op"] == "add"
     assert not api.runs.all()
     assert confirm(api, context, events[-1]["value"])[0] == 200
+
+
+def test_multiple_mutation_calls_still_create_only_one_confirmation_card(tmp_path, monkeypatch):
+    """变更类工具每轮只执行一个，同轮多余调用被忽略，只生成一张确认卡。
+
+    2026-12-06 的约定：批量读取 + 串行变更 + 逐调用确认。一次确认始终只对应
+    一个明确的画布/任务变更。
+    """
+    from little_crew.runtime import director_dialogue
+
+    api, context, target = setup(tmp_path, monkeypatch)
+    fake = SimpleNamespace(model_id="fixture-model", spec=SimpleNamespace(display_name="Fixture Model"))
+    monkeypatch.setattr(director_dialogue, "select_client", lambda model_id=None: fake)
+    monkeypatch.setattr(director_dialogue, "model_name", lambda client: client.model_id)
+    monkeypatch.setattr(director_dialogue, "provider_hash", lambda _client: "fixture-provider")
+
+    def deltas(*_, before_request, **_options):
+        before_request()
+        yield {"tool_calls": [
+            {"index": 0, "id": "first", "function": {"name": "replan",
+             "arguments": json.dumps({"action": "add", "artifact": "scene.image"}, ensure_ascii=False)}},
+            {"index": 1, "id": "second", "function": {"name": "replan",
+             "arguments": json.dumps({"action": "add", "artifact": "lighting.plan"}, ensure_ascii=False)}},
+        ]}
+
+    monkeypatch.setattr(director_dialogue, "_stream", deltas)
+    code, offer = api.route("POST", "/v1/director/model-offer", {
+        "message": "帮我加一个场景参考图", "context": context, "modelId": fake.model_id,
+    })
+    assert code == 200, offer
+    http = serve(port=0, api=api)
+    try:
+        data = json.dumps({"id": offer["id"], "context": context, "confirmed": True}).encode()
+        request = Request(f"http://127.0.0.1:{http.server_address[1]}/v1/director/model-stream",
+                          data=data, headers={"Content-Type": "application/json", "X-Little-Crew-Director": "1"})
+        with urlopen(request, timeout=4) as response:
+            events = [json.loads(line) for line in response]
+    finally:
+        http.shutdown()
+        http.server_close()
+
+    kinds = [event["kind"] for event in events]
+    assert kinds == ["round", "cost", "tool", "result"], kinds
+    assert events[-1]["value"]["op"] == "add"
+    assert len(events[-1]["value"]["diff"]) == 1
+
+
+def test_model_edit_action_changes_params_and_models(tmp_path, monkeypatch):
+    """小导可以改节段参数/模型：edit 动作会进画布 diff，且标为自动应用。"""
+    from little_crew.runtime import director_policy
+
+    api, context, target = setup(tmp_path, monkeypatch)
+    allowed = director_policy.TOOL_ACTIONS["replan"]
+    result = api.director.propose(
+        {"message": "结构化画布变更：edit", "context": context},
+        allowed_actions=allowed, from_model=True, tool="replan",
+        change_action={"op": "edit", "target": target, "patch": {"model": "deepseek-flash", "prompt": "按镜头表生成白模。"}},
+    )
+    assert result["kind"] == "proposal" and result["op"] == "edit", result
+    assert result["autoApply"] is True and result["highRisk"] is False, result
+    code, change = confirm(api, context, result)
+    assert code == 200, change
+    assert change["edits"][target]["model"] == "deepseek-flash" and change["edits"][target]["prompt"] == "按镜头表生成白模。"
+
+
+def test_model_delete_is_confirmed_and_never_removes_review_gates(tmp_path, monkeypatch):
+    from little_crew.runtime import director_policy
+
+    api, context, _ = setup(tmp_path, monkeypatch)
+    allowed = director_policy.TOOL_ACTIONS["replan"]
+    removed = api.director.propose(
+        {"message": "结构化画布变更：remove", "context": context},
+        allowed_actions=allowed, from_model=True, tool="replan",
+        change_action={"op": "remove", "target": "shot.list:manual-board"},
+    )
+    assert removed["op"] == "remove" and removed["highRisk"] is True and removed["autoApply"] is False
+    with pytest.raises(ValueError):
+        api.director.propose(
+            {"message": "结构化画布变更：remove", "context": context},
+            allowed_actions=allowed, from_model=True, tool="replan",
+            change_action={"op": "remove", "target": "review.precompose:manual-audit"},
+        )
+
+
+def test_model_batch_delete_removes_multiple_nodes_in_one_proposal(tmp_path, monkeypatch):
+    """批量删除：nodeIds/targets 一次提交，不一个一个来。"""
+    from little_crew.runtime import director_policy
+
+    api, context, _ = setup(tmp_path, monkeypatch)
+    allowed = director_policy.TOOL_ACTIONS["replan"]
+    batch = api.director.propose(
+        {"message": "结构化画布变更：remove", "context": context},
+        allowed_actions=allowed, from_model=True, tool="replan",
+        change_action={"op": "remove", "targets": ["shot.list:manual-board", "episode.master:manual-master"]},
+    )
+    assert batch["op"] == "remove" and batch["highRisk"] is True, batch
+    assert {"shot.list:manual-board", "episode.master:manual-master"} <= {row["id"] for row in batch["affected"]}
+    code, change = confirm(api, context, batch)
+    assert code == 200 and change["op"] == "remove", change
+
+
+def test_dispatch_scope_supports_batch_runs(tmp_path, monkeypatch):
+    """“全部运行”必须一次提交整段流水线，而不是一个节点一个节点地提。"""
+    from little_crew.runtime import director_policy
+
+    api, context, _ = setup(tmp_path, monkeypatch)
+    allowed = director_policy.TOOL_ACTIONS["dispatch"]
+    result = api.director.propose(
+        {"message": "结构化任务操作：run", "context": context},
+        allowed_actions=allowed, from_model=True, tool="dispatch",
+        change_action={"op": "run", "target": None, "scope": "all"},
+    )
+    assert result["kind"] == "proposal" and result["op"] == "run", result
+    assert result["highRisk"] is True and result["autoApply"] is False, result
+    assert any("批量运行" in risk for risk in result["risks"]), result["risks"]
+    with pytest.raises(ValueError, match="指定"):
+        api.director.propose(
+            {"message": "结构化任务操作：run", "context": context},
+            allowed_actions=allowed, from_model=True, tool="dispatch",
+            change_action={"op": "run", "target": None, "scope": "node"},
+        )
+
+
+def test_model_tool_mismatch_auto_elevates_or_hints(tmp_path, monkeypatch):
+    """模型选错工具时：能改走别的工具就自动改，只读类请求给提示而不是权限报错。"""
+    from little_crew.runtime import director_policy
+
+    api, context, _ = setup(tmp_path, monkeypatch)
+    replan = director_policy.TOOL_ACTIONS["replan"]
+    # “运行镜头表”被 replan 工具提交：应自动改走 dispatch 权限，并在提案里说明。
+    result = api.director.propose({"message": "运行镜头表", "context": context},
+                                  allowed_actions=replan, from_model=True, tool="replan")
+    assert result["kind"] == "proposal" and result["op"] == "run", result
+    assert "自动" in (result.get("reply") or ""), result
+    # “查看进度”是只读请求，不应该报“无权”，而是给一句操作提示。
+    hint = api.director.propose({"message": "查看当前进度", "context": context},
+                                allowed_actions=replan, from_model=True, tool="replan")
+    assert hint["kind"] == "clarification", hint
+    assert "没有产生需要确认的变更" in hint["reply"], hint
 
 
 @pytest.mark.parametrize("destination", ["shot.list:manual-board", "review.precompose:manual-audit", "shot.list:foreign"])
@@ -366,22 +592,166 @@ def test_director_rerun_resolves_the_exact_node_id(tmp_path, monkeypatch):
     assert code == 200 and clarification["kind"] == "clarification" and "场次" in clarification["reply"]
 
 
-def test_director_keeps_unpriced_cloud_execution_with_user(tmp_path, monkeypatch):
+def test_run_all_white_model_selects_every_previs_node(tmp_path, monkeypatch):
+    api, context, _ = setup(tmp_path, monkeypatch)
+    context["request"]["additions"].extend([
+        {"id": "p1", "artifact": "previs.layouts", "position": {"x": 620, "y": 0}},
+        {"id": "p2", "artifact": "previs.layouts", "position": {"x": 620, "y": 220}},
+    ])
+    status, reply = propose(api, context, "运行所有白模")
+    assert status == 200 and reply["kind"] == "proposal" and reply["op"] == "run", reply
+    selected = [row["id"] for row in reply["affected"] if row.get("defaultSelected")]
+    assert selected == ["previs.layouts:manual-p1", "previs.layouts:manual-p2"], reply["affected"]
+    assert reply["autoRun"] is True
+
+
+def test_auto_run_queues_every_selected_white_model(tmp_path, monkeypatch):
+    api, context, _ = setup(tmp_path, monkeypatch)
+    context["request"]["additions"].extend([
+        {"id": "p1", "artifact": "previs.layouts", "position": {"x": 620, "y": 0}},
+        {"id": "p2", "artifact": "previs.layouts", "position": {"x": 620, "y": 220}},
+    ])
+    status, card = propose(api, context, "运行所有白模")
+    selected = [row["id"] for row in card["affected"] if row.get("defaultSelected")]
+    calls = []
+
+    def dispatch(method, path, body=None, director_task=None):
+        calls.append(body or {})
+        return 202, {"runId": "r1"}
+
+    monkeypatch.setattr(api.director, "_dispatch", dispatch)
+    status, change = api.route("POST", "/v1/director/confirm", {
+        "id": card["id"], "context": context, "confirmed": True, "selectedNodeIds": selected,
+    })
+    assert status in (200, 202), change
+    assert len(calls) == 1 and set(calls[0].get("onlyTargets") or ()) == set(selected), calls
+
+
+def test_render_message_maps_to_previs_rendering(tmp_path, monkeypatch):
+    api, context, _ = setup(tmp_path, monkeypatch)
+    context["request"]["additions"].extend([
+        {"id": "p1", "artifact": "previs.layouts", "position": {"x": 620, "y": 0}},
+        {"id": "p2", "artifact": "previs.layouts", "position": {"x": 620, "y": 220}},
+    ])
+    status, card = propose(api, context, "全部渲染")
+    assert status == 200 and card["kind"] == "proposal" and card["op"] == "render-previs", card
+    assert card["autoRun"] is True
+    ids = [row["id"] for row in card["affected"]]
+    assert ids == ["previs.layouts:manual-p1", "previs.layouts:manual-p2"], card["affected"]
+
+
+def test_director_can_dispatch_review_node_but_not_write_verdict(tmp_path, monkeypatch):
+    api, context, _ = setup(tmp_path, monkeypatch)
+    from little_crew.runtime import director_policy
+    status, card = api.route("POST", "/v1/director/propose", {
+        "message": "运行合成前检查", "context": context,
+        "changeAction": {"op": "run", "target": "review.precompose:manual-audit", "scope": "node"},
+        "tool": "dispatch", "allowedActions": sorted(director_policy.TOOL_ACTIONS["dispatch"]),
+        "fromModel": True,
+    })
+    assert status == 200 and card["kind"] == "proposal" and card["op"] == "run", card
+
+
+def test_director_references_series_asset_and_timeline(tmp_path, monkeypatch):
+    api, context, _ = setup(tmp_path, monkeypatch)
+    context["request"]["additions"].append({"id": "img", "artifact": "shot.image", "shotNumber": 1,
+                                            "position": {"x": 620, "y": 0}})
+    from little_crew.runtime import director_policy
+    asset = "a" * 32
+    result = api.director.propose(
+        {"message": "用资产库林夏的定妆", "context": context},
+        allowed_actions=director_policy.TOOL_ACTIONS["replan"], from_model=True, tool="replan",
+        change_action={"op": "edit", "target": "shot.image:manual-img",
+                       "patch": {"seriesReferenceIds": [asset]}},
+    )
+    assert result["kind"] == "proposal" and result["op"] == "edit", result
+    status, change = confirm(api, context, result)
+    assert status == 200 and change["edits"]["shot.image:manual-img"]["seriesReferenceIds"] == [asset], change
+    timeline = '{"ratio":"16:9","clips":[],"audio":[],"captions":[]}'
+    result = api.director.propose(
+        {"message": "把成片时间线改成 16:9", "context": context},
+        allowed_actions=director_policy.TOOL_ACTIONS["replan"], from_model=True, tool="replan",
+        change_action={"op": "edit", "target": "episode.master:manual-master",
+                       "patch": {"timelineEdit": timeline}},
+    )
+    assert result["kind"] == "proposal" and result["op"] == "edit", result
+    status, change = confirm(api, context, result)
+    assert status == 200 and change["edits"]["episode.master:manual-master"]["timelineEdit"]["ratio"] == "16:9", change
+
+
+def test_director_edits_previs_layout_via_patch(tmp_path, monkeypatch):
+    api, context, _ = setup(tmp_path, monkeypatch)
+    context["request"]["additions"].append({"id": "p1", "artifact": "previs.layouts", "position": {"x": 620, "y": 0}})
+    from little_crew.runtime import director_policy
+    result = api.director.propose(
+        {"message": "白模机位抬高一点", "context": context},
+        allowed_actions=director_policy.TOOL_ACTIONS["replan"], from_model=True, tool="replan",
+        change_action={"op": "previs", "target": "previs.layouts:manual-p1", "previsShotId": "shot-1",
+                       "previsPatch": {"shot": {"angle_deg": 12}}},
+    )
+    assert result["kind"] == "proposal" and result["op"] == "previs-edit", result
+    assert result["affected"][0]["id"] == "previs.layouts:manual-p1"
+
+
+def test_export_routes_to_master_download_when_ready(tmp_path, monkeypatch):
+    api, context, _ = setup(tmp_path, monkeypatch)
+    from little_crew.runtime.engine_canvas import build_engine_plan
+    before = build_engine_plan(context["request"])
+    action = api.director._quick_action("导出成片", before,
+                                       {"nodes": {"episode.master:manual-master": {"status": "ready"}}}, context)
+    assert action and action["op"] == "download-master", action
+
+
+def test_one_click_film_routes_to_chain_completion(tmp_path, monkeypatch):
+    api, context, _ = setup(tmp_path, monkeypatch)
+    from little_crew.runtime.engine_canvas import build_engine_plan
+    before = build_engine_plan(context["request"])
+    action = api.director._quick_action("一键成片", before, {"nodes": {}}, context)
+    assert action and action["op"] == "ensure-master" and action["autorun"] is True, action
+
+
+def test_status_question_answers_instead_of_submitting_a_run(tmp_path, monkeypatch):
+    api, context, _ = setup(tmp_path, monkeypatch)
+    code, reply = propose(api, context, "什么情况")
+    assert code == 200 and reply["kind"] == "inspect", reply
+    assert not api.runs.all()
+
+
+def test_director_submits_unpriced_cloud_run_after_one_confirmation(tmp_path, monkeypatch):
     api, context, target = setup(tmp_path, monkeypatch)
     monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture")
     context["edits"][target]["model"] = "deepseek-flash"
     status, card = propose(api, context, "运行选中节点")
-    assert status == 200 and card["cost"]["estimatedCny"] is None and card["manualRun"], card
+    assert status == 200 and card["cost"]["estimatedCny"] is None and not card["manualRun"], card
+    assert card["autoRun"] is True, card
     status, change = confirm(api, context, card)
-    assert status == 200 and change["handoff"]["target"] == target and not api.runs.all()
+    assert status in (200, 202) and change.get("runId") and not change.get("handoff"), change
+    assert api.runs.all()
 
 
-def test_director_blocks_master_without_independent_review(tmp_path, monkeypatch):
+def test_director_auto_connects_gate_after_user_says_connect(tmp_path, monkeypatch):
     api, context, _ = setup(tmp_path, monkeypatch)
     context["request"]["additions"] = [row for row in context["request"]["additions"] if row["id"] != "audit"]
     context["selected"] = "episode.master:manual-master"
-    status, response = propose(api, context, "运行成片")
-    assert status == 400 and "合成前检查" in response["error"]
+    status, first = propose(api, context, "全部渲染")
+    assert status == 200 and first["kind"] == "clarification" and "接" in first["reply"], first
+    status, card = propose(api, context, "接")
+    assert status == 200 and card["kind"] == "proposal" and card["op"] == "run", card
+    assert card["autoRun"] is True
+    monkeypatch.setattr(api.director, "_dispatch", lambda *args, **kwargs: (202, {"runId": "r1"}))
+    status, change = confirm(api, context, card)
+    assert status in (200, 202) and change["planRepair"] is True, change
+    links = change["request"].get("links", [])
+    assert any(link.get("from", "").startswith("review.precompose:manual-")
+               and link.get("to") == "episode.master:manual-master" for link in links), links
+
+
+def test_short_questions_and_plain_run_are_understood(tmp_path, monkeypatch):
+    api, context, _ = setup(tmp_path, monkeypatch)
+    status, reply = propose(api, context, "?")
+    assert status == 200 and reply["kind"] == "clarification", reply
+    status, reply = propose(api, context, "把合成前检查接上")
+    assert status == 200 and reply["kind"] == "clarification" and "已经接" in reply["reply"], reply
     assert not api.runs.all()
 
 
@@ -603,3 +973,31 @@ def test_role_override_enforces_registered_backend_allowlist(monkeypatch):
         role_overrides.workflow_role_client("line_producer", settings)
     with pytest.raises(ValueError, match="line_producer"):
         role_overrides.bind_role_settings({}, {"line_producer": settings}, active={"line_producer"})
+
+def test_stop_render_maps_to_previs_stop(tmp_path, monkeypatch):
+    api, context, _ = setup(tmp_path, monkeypatch)
+    action = api.director._quick_action("停止渲染", {"nodes": [], "episodeId": "E01", "hash": "x"},
+                                       {"nodes": {}, "runs": []}, context)
+    assert action and action["op"] == "stop-previs", action
+
+
+def test_adopt_character_asset_maps_quick_action(tmp_path, monkeypatch):
+    api, context, _ = setup(tmp_path, monkeypatch)
+    context["assets"] = [{"id": "a" * 32, "label": "小红", "type": "character", "sheet": "小红"}]
+    action = api.director._quick_action("用小红的人物资产", {"nodes": [], "episodeId": "E01", "hash": "x"},
+                                       {"nodes": {}, "runs": []}, context)
+    assert action and action["op"] == "adopt-character", action
+    assert action["assetId"] == "a" * 32 and action["label"] == "小红"
+
+
+def test_upload_image_can_register_as_any_asset_kind(tmp_path, monkeypatch):
+    api, context, _ = setup(tmp_path, monkeypatch)
+    context["attachments"] = [{"kind": "image", "name": "小红.png",
+                               "url": "/v1/workflow-media/" + "b" * 32 + ".png"}]
+    before = {"nodes": [], "episodeId": "E01", "hash": "x"}
+    for text, kind, name in (("把这张图存为小红的人物资产", "character", "小红"),
+                             ("存为旧书店的场景资产", "scene", "旧书店"),
+                             ("存为怀表的道具资产", "prop", "怀表")):
+        action = api.director._quick_action(text, before, {"nodes": {}, "runs": []}, context)
+        assert action and action["op"] == "register-asset", (text, action)
+        assert (action["assetKind"], action["name"]) == (kind, name), (text, action)

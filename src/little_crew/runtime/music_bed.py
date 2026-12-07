@@ -25,6 +25,8 @@
 """
 from __future__ import annotations
 
+from little_crew.runtime import process_runner
+
 import subprocess
 from pathlib import Path
 
@@ -91,7 +93,7 @@ def generate_bed(seconds: float, out_wav, *, ffmpeg: str = "ffmpeg",
            "-i", "anullsrc=r=48000:cl=mono",
            "-af", af, "-ac", "1", "-ar", "48000", str(out)]
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True,
+        p = process_runner.run(cmd, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=timeout)
     except Exception as e:                                    # noqa: BLE001
         return {"ok": False, "path": "", "error": f"{type(e).__name__}: {e}",
@@ -120,3 +122,4 @@ def resolve(seconds: float, out_dir, *, mood: str = "",
     r["note"] = ("没有音乐素材，用程序生成的和弦垫音 —— **这不是配乐**，"
                  "只是填掉无对白的空白")
     return r
+

@@ -608,8 +608,25 @@ class _Handlers:
             run.emit("提示", note="whiteModel 仅 ComfyUI 通道生效；API 走 HTTP 通道，本次忽略")
 
         run.emit("剧本与分镜")
-        res = runner.run(source, limit=limit,
-                         on_progress=lambda *a, **k: run.emit("渲染中"))
+        try:
+            res = runner.run(source, limit=limit,
+                             on_progress=lambda *a, **k: run.emit("渲染中"))
+        except Exception as _exc_run:
+            from little_crew.runtime.episode import StopRequested as _Stop
+            if not isinstance(_exc_run, _Stop):
+                raise
+            from little_crew.runtime.partial_report import write_partial as _write_partial
+
+            _pth = _write_partial(out, episode_id=str(body.get("episodeId") or ""),
+                                  title=str(body.get("title") or ""),
+                                  stage=getattr(runner, "stage", ""),
+                                  reason=str(_exc_run),
+                                  trace=getattr(runner, "trace", {}),
+                                  started_at=getattr(runner, "_t0", None))
+            run.emit("已中断", reason=str(_exc_run), partialReport=str(_pth))
+            return {"ok": False, "interrupted": True, "cancelled": True,
+                    "reason": str(_exc_run) or "用户中断", "partialReport": str(_pth),
+                    "stage": getattr(runner, "stage", "")}
         # ---- 交付落盘 ----
         #
         # ⚠️ 与 CLI / demo 共用同一份实现（审计 M-28）。这里原来**一个字都不写** ——
@@ -832,6 +849,40 @@ class ApiServer:
                 health["workbenchIdentity"] = self.workbench_id
             return 200, health
 
+        if method == "POST" and parts == ["v1", "script-file", "read"]:
+            try:
+                raw = body.get("path")
+                if not isinstance(raw, str) or not raw.strip():
+                    raise ValueError("请填写剧本文件路径")
+                path = Path(raw).expanduser()
+                if not path.is_absolute():
+                    raise ValueError("剧本文件必须是绝对路径")
+                path = path.resolve()
+                if path.suffix.lower() not in {".txt", ".md", ".text"} or not path.is_file():
+                    raise ValueError("请选择 TXT 或 Markdown 剧本文件")
+                if path.stat().st_size > 2 * 1024 * 1024:
+                    raise ValueError("剧本文件不能超过 2 MB")
+                text = path.read_text(encoding="utf-8", errors="replace")
+                return 200, {"path": str(path), "text": text}
+            except (OSError, ValueError) as exc:
+                return 400, {"error": str(exc)}
+
+        if parts == ["v1", "workspaces", "prepare"] or parts == ["v1", "workspaces", "collect"] or parts == ["v1", "workspaces", "rename"]:
+            from little_crew.runtime import workspace_folders
+
+            try:
+                if method != "POST":
+                    return 405, {"error": "只支持 POST"}
+                if parts[-1] == "prepare":
+                    return 200, workspace_folders.prepare(body.get("root"), body.get("season"), body.get("episode", ""))
+                if parts[-1] == "rename":
+                    return 200, workspace_folders.rename(body.get("root"), body.get("oldSeason"), body.get("newSeason"),
+                                                         body.get("oldEpisode", ""), body.get("newEpisode", ""))
+                return 200, workspace_folders.collect(body.get("root"), body.get("season"), body.get("episode"),
+                                                      body.get("entries"), resolve_out(out_root() / "_workflow_media"))
+            except (OSError, ValueError) as exc:
+                return 400, {"error": str(exc)}
+
         if parts[:2] == ["v1", "series-assets"]:
             from little_crew.runtime import series_assets
 
@@ -851,6 +902,8 @@ class ApiServer:
                     series_dir = episode_series_dir(body)
                     if "removeId" in body:
                         series_assets.remove(series_dir, body["removeId"])
+                    elif "renameId" in body:
+                        series_assets.rename(series_dir, body["renameId"], body.get("title"))
                     else:
                         series_assets.archive(series_dir, resolve_out(out_root() / "_workflow_media"),
                                               body.get("episode"), body.get("entries"))
@@ -884,7 +937,7 @@ class ApiServer:
             result = render_preview(body, media_root)
             if series_dir:
                 series_assets.archive(series_dir, media_root, body.get("episode"),
-                                      [{"title": f"白模预演 · {result['shotId']}", "type": "previs.preview", "value": result}])
+                                      [{"title": f"白模预演 · {result['shotId']}", "type": "previs.preview", "value": result}], auto=True)
             return 200, result
 
         if method == "POST" and parts == ["v1", "previs", "project"]:
@@ -897,7 +950,7 @@ class ApiServer:
             if series_dir:
                 series_assets.archive(series_dir, resolve_out(out_root() / "_workflow_media"), body.get("episode"),
                                       [{"title": "白模 Blender 工程", "type": "previs.project", "value": result}],
-                                      project_root=project_root)
+                                      project_root=project_root, auto=True)
             return 200, result
 
         if parts in (["v1", "previs", "health"], ["v1", "previs", "render"]):
@@ -1125,7 +1178,7 @@ class ApiServer:
                 result = execute_node_workflow(body, media_root=media_root, render_image=self._workflow_image, text_revisions=revisions)
                 if series_dir:
                     entries = [{**row, "title": row["type"]} for row in result["nodes"].values() if row["status"] == "ready"]
-                    series_assets.archive(series_dir, media_root, body.get("episode"), entries)
+                    series_assets.archive(series_dir, media_root, body.get("episode"), entries, auto=True)
                 return 200, result
             except ValueError as exc:
                 return 400, {"error": str(exc)}
@@ -1205,7 +1258,7 @@ class ApiServer:
                 result = self.handlers.shot(body, backend=be, render=bool(body.get("render")))
                 if series_dir and result.get("image"):
                     series_assets.archive(series_dir, resolve_out(out_root() / "_workflow_media"), body.get("episode"),
-                                          [{"title": body.get("assetTitle", "画布出图"), "type": "canvas.image", "value": result}])
+                                          [{"title": body.get("assetTitle", "画布出图"), "type": "canvas.image", "value": result}], auto=True)
                 return 200, result
             except ValueError as e:
                 return 400, {"error": str(e)}

@@ -62,8 +62,8 @@ def main() -> int:
 
     print(); print("D. 多场分配（按优先级削）")
     scenes = [
-        {"sceneId": "S01", "sceneSeconds": 30, "priority": 5},
-        {"sceneId": "S02", "sceneSeconds": 30, "priority": 1},
+        {"sceneId": "S01", "sceneSeconds": 60, "priority": 5},
+        {"sceneId": "S02", "sceneSeconds": 60, "priority": 1},
     ]
     free = allocate(scenes)
     check("D1 不封顶时不动任何场", free["trimmed"] is False, str(free["totalIdeal"]))
@@ -106,8 +106,8 @@ def main() -> int:
     # 语义反转守卫：当前约定 priority=1 是**最低**优先级。
     # 若有人把 1 改成"最高"，这条断言会失败 —— 这正是它存在的意义。
     guard = [
-        {"sceneId": "S09", "sceneSeconds": 30, "priority": 1},
-        {"sceneId": "S08", "sceneSeconds": 30, "priority": 5},
+        {"sceneId": "S09", "sceneSeconds": 60, "priority": 1},
+        {"sceneId": "S08", "sceneSeconds": 60, "priority": 5},
     ]
     rg = allocate(guard, global_shot_cap=allocate(guard)["totalIdeal"] - 1)
     check("F2 ★★★ priority=1 是「最低」-> 第一个被削的是 S09",

@@ -60,3 +60,20 @@
   max-height: 52vh; overflow: auto; margin: 0; padding: 14px; border-radius: 10px;
   background: #11181d; white-space: pre-wrap; overflow-wrap: anywhere;
 }
+
+/* 资产库按产物类型二次筛选 */
+.series-library-categories { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 4px; }
+.series-library-categories button {
+  min-height: 28px; padding: 3px 10px; border: 1px solid #ffffff1a; border-radius: 999px;
+  background: transparent; color: var(--lc-color-muted); font-size: 12px; cursor: pointer;
+}
+.series-library-categories button:hover { color: var(--lc-color-text); border-color: #ffffff33; }
+.series-library-categories button[aria-pressed="true"] {
+  color: var(--lc-button-solid-ink); background: var(--lc-button-solid); border-color: transparent;
+}
+
+/* 图片卡片改为站内预览；复制/重命名/粘贴相关样式 */
+button.series-library-image { width: 100%; padding: 0; border: 0; cursor: zoom-in; text-align: left; }
+.series-asset-preview-dialog { display: grid; gap: 12px; }
+.series-asset-preview-media { display: grid; place-items: center; min-height: 220px; max-height: 62vh; overflow: auto; border-radius: 10px; background: #090e14; }
+.series-asset-preview-media img { display: block; max-width: 100%; max-height: 62vh; object-fit: contain; }

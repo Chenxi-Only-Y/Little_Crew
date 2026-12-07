@@ -31,6 +31,8 @@ H3 单镜实测 **约 340 秒**纯生成（640×384 / 8 步 / 107 帧）。
 """
 from __future__ import annotations
 
+from little_crew.runtime import process_runner
+
 import subprocess
 import sys
 from pathlib import Path
@@ -157,7 +159,7 @@ def video_exit(shot: VideoShot, *, seconds: float = DEFAULT_SECONDS) -> dict[str
 def render_videos(renderer: Any, backend: Any, shots: Sequence[VideoShot], *,
                   seconds: float = DEFAULT_SECONDS, steps: int = DEFAULT_STEPS,
                   seed_base: int = 0,
-                  on_progress: Any = None) -> tuple[dict[str, bytes], list[dict]]:
+                  on_progress: Any = None, cancel: Any = None) -> tuple[dict[str, bytes], list[dict]]:
     """逐镜渲染，返回 ``({shotId: 片段字节}, [失败记录])``。
 
     **一镜失败不中断其余** —— 与整集渲染的语义一致（部分成功是常态）。
@@ -166,6 +168,8 @@ def render_videos(renderer: Any, backend: Any, shots: Sequence[VideoShot], *,
     ok: dict[str, bytes] = {}
     failures: list[dict] = []
     for i, shot in enumerate(shots):
+        if cancel is not None and cancel():
+            raise process_runner.ProcessCancelled("任务已取消")
         # 先过一遍视频出口编译：校验（提示词/首帧）+ 内容哈希（进证据链）。
         # 编译失败**不阻断**（本条路径仍可用模板直调），但要留痕。
         _exit = video_exit(shot, seconds=seconds)
@@ -228,7 +232,7 @@ def concat_clips(ffmpeg: Any, clips: Sequence[Path], out: Path, *,
                    encoding="utf-8")
     cmd = [str(ffmpeg), "-y", "-f", "concat", "-safe", "0",
            "-i", str(lst), "-c", "copy", str(out)]
-    r = subprocess.run(cmd, capture_output=True, text=True,
+    r = process_runner.run(cmd, capture_output=True, text=True,
                        encoding="utf-8", errors="replace")
     if r.returncode != 0:
         raise RuntimeError(f"ffmpeg concat 失败：{(r.stderr or '')[-600:]}")
@@ -253,3 +257,4 @@ def audio_constraint(shot_id: str, *, enforcement: str = "hard") -> dict[str, An
         "assertion": {"op": "audio_track_present"},
         "enforcement": enforcement,
     }
+

@@ -125,3 +125,7 @@
   .timeline-track-labels span { padding-inline: 4px; }
   .timeline-tracks { grid-template-columns: 59px minmax(0, 1fr); }
 }
+
+.timeline-now { min-width: 0; max-width: 42%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--lc-color-focus); font-size: 12px; }
+.timeline-playhead { width: 2px; box-shadow: 0 0 0 1px #00000055; }
+.timeline-playhead::before { width: 7px; height: 9px; }

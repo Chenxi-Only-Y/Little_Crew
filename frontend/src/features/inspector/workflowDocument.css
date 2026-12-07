@@ -115,3 +115,43 @@ textarea.workflow-inline-text {
   .workflow-script-index button > :last-child { max-width: 12em; }
   .workflow-script-pages { border-left: 0; padding: 23px; }
 }
+
+/* 分镜表：动作/表演/对白结构化列，行可展开节拍详情 */
+.storyboard-view { overflow-x: auto; }
+.storyboard-table { min-width: 860px; display: flex; flex-direction: column; border: 1px solid #ffffff14; border-radius: 10px; overflow: hidden; }
+.storyboard-row {
+  display: grid; grid-template-columns: 46px minmax(220px, 1.6fr) 72px 64px minmax(108px, .8fr) 52px minmax(170px, 1.2fr);
+  align-items: stretch; border-top: 1px solid #ffffff0d; background: #0f1117;
+}
+.storyboard-row:first-child { border-top: 0; }
+.storyboard-row--head { background: #191c26; color: #aeb5c8; font-size: 12px; letter-spacing: .04em; }
+.storyboard-row > span { display: flex; align-items: flex-start; min-width: 0; padding: 8px 9px; border-left: 1px solid #ffffff0b; line-height: 1.6; }
+.storyboard-row > span:first-child { border-left: 0; }
+.storyboard-row--head > span { padding: 7px 9px; color: #8c94a8; font-weight: 600; }
+.storyboard-row[data-open] { background: #151a26; }
+.storyboard-shot-index { justify-content: center; padding: 6px !important; }
+.storyboard-shot-index button {
+  width: 30px; height: 26px; border: 0; border-radius: 6px; background: #ffffff0b; color: #cbd2e4;
+  font: inherit; font-size: 12px; cursor: pointer;
+}
+.storyboard-shot-index button:hover, .storyboard-shot-index button[aria-expanded="true"] { background: #35405a; color: #fff; }
+.storyboard-scene { color: #dfe4f0; }
+.storyboard-performance { color: #d5dbea; }
+.storyboard-special { color: #e9b36c; font-style: normal; }
+.storyboard-detail { padding: 12px 14px 14px 55px; border-top: 1px dashed #ffffff12; background: #0c0f15; }
+.storyboard-detail dl { display: grid; gap: 6px; margin: 0; }
+.storyboard-detail dl > div { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 8px; }
+.storyboard-detail dt { color: #8e96a9; font-size: 12px; }
+.storyboard-detail dd { margin: 0; color: #cdd4e4; font-size: 13px; line-height: 1.7; }
+.storyboard-detail dd > span { display: inline-block; margin-right: 12px; }
+@media (max-width: 720px) {
+  .storyboard-row { grid-template-columns: 40px minmax(160px, 1.4fr) 58px 54px minmax(84px, .7fr) 44px minmax(110px, 1fr) minmax(140px, 1.1fr); }
+  .storyboard-row > span { padding: 7px; }
+  .storyboard-detail { padding-left: 14px; }
+}
+
+/* 适配窄面板：保证“表演/对白”列可见，不横向溢出 */
+.storyboard-table { min-width: 0; width: 100%; }
+.storyboard-row { grid-template-columns: 42px minmax(140px, 1.4fr) 56px 52px minmax(82px, .7fr) 44px minmax(108px, 1fr) minmax(130px, 1.1fr); }
+.storyboard-row > span { padding: 8px 7px; }
+.storyboard-row--head > span { padding: 7px; }

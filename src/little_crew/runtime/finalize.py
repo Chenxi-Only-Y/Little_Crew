@@ -23,6 +23,8 @@
 """
 from __future__ import annotations
 
+from little_crew.runtime import process_runner
+
 import subprocess
 from pathlib import Path
 
@@ -149,7 +151,7 @@ def build(images, shots, out_mp4, *, audio: str = "", srt: str = "",
 def _media_seconds(path: str, ffmpeg: str) -> float:
     """读媒体时长（ffmpeg -i 的 Duration 行）。读不到返回 0。"""
     try:
-        p = subprocess.run([ffmpeg, "-hide_banner", "-i", path],
+        p = process_runner.run([ffmpeg, "-hide_banner", "-i", path],
                            capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=60)
     except Exception:                                         # noqa: BLE001
@@ -167,7 +169,7 @@ def _media_seconds(path: str, ffmpeg: str) -> float:
 
 def _run(cmd, timeout) -> dict:
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True,
+        p = process_runner.run(cmd, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=timeout)
     except Exception as e:                                    # noqa: BLE001
         return {"code": -1, "err": f"{type(e).__name__}: {e}"}
@@ -181,3 +183,4 @@ def _fail(kind: str, why: str) -> dict:
             "trimmedByAudio": False, "trimmedSeconds": 0.0,
             "drift": 0.0, "hasAudio": False,
             "subtitles": "none", "segments": 0, "size": 0}
+

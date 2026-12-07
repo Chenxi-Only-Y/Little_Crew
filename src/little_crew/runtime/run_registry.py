@@ -261,8 +261,12 @@ class RunRegistry:
                         run.result = out
                     run.error = error
                     run.finished_at = time.time()
-                    state = RunState.FAILED if error else RunState.SUCCEEDED
-                    run.emit("失败" if error else "完成", state=state, error=error)
+                    interrupted = isinstance(out, Mapping) and bool(
+                        out.get("interrupted") or out.get("cancelled"))
+                    state = RunState.INTERRUPTED if interrupted else (
+                        RunState.FAILED if error else RunState.SUCCEEDED)
+                    run.emit("已中断" if interrupted else ("失败" if error else "完成"),
+                             state=state, error=error)
                     run.state = state
                     self._active_workdirs.pop(run.run_id, None)
                     self._read_workdirs.pop(run.run_id, None)

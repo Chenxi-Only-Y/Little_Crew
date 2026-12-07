@@ -122,6 +122,8 @@ class Capability:
 
     max_resolution: tuple[int, int] | None = None
     max_duration_s: float | None = None
+    #: 模型原生最短时长（秒）。未知时为 None —— 调用方回退到平台范围。
+    min_duration_s: float | None = None
     #: 中文文字渲染能力（0~1）。某些模型渲染中文招牌/信件会糊成乱码。
     chinese_text_score: float = 0.0
     supports_negative_prompt: bool = False
@@ -141,6 +143,7 @@ class Capability:
         return {
             "maxResolution": list(self.max_resolution) if self.max_resolution else None,
             "maxDurationS": self.max_duration_s,
+            "minDurationS": self.min_duration_s,
             "chineseTextScore": self.chinese_text_score,
             "supportsNegativePrompt": self.supports_negative_prompt,
             "supportsReferenceImage": self.supports_reference_image,

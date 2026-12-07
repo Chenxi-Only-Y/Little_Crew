@@ -21,6 +21,8 @@
 """
 from __future__ import annotations
 
+from little_crew.runtime import process_runner
+
 import json
 import subprocess
 from pathlib import Path
@@ -147,7 +149,7 @@ def build(rows, out_wav, *, ffmpeg: str = "ffmpeg", ambient: bool = True,
             "-filter_complex", ";".join(filters), "-map", "[out]",
             "-ac", "1", "-ar", "48000", "-t", f"{dur:.3f}", str(_render_path)])
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True,
+        p = process_runner.run(cmd, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=300)
     except Exception as e:                                    # noqa: BLE001
         return {"ok": False, "seconds": 0.0, "error": f"{type(e).__name__}: {e}",
@@ -224,7 +226,7 @@ def loudnorm_measure(wav, *, ffmpeg: str = "ffmpeg",
     import json as _json
 
     try:
-        p = subprocess.run(
+        p = process_runner.run(
             [ffmpeg, "-hide_banner", "-nostats", "-i", str(wav),
              "-af", (f"loudnorm=I={target_lufs}:TP={target_tp}:LRA=11:"
                      "print_format=json"),
@@ -261,7 +263,7 @@ def loudnorm_apply(src, dst, measured: dict, *, ffmpeg: str = "ffmpeg",
               f"measured_thresh={m.get('input_thresh', -34)}:"
               f"offset={m.get('target_offset', 0)}:linear=true:"
               "print_format=summary")
-        p = subprocess.run([ffmpeg, "-y", "-hide_banner", "-nostats",
+        p = process_runner.run([ffmpeg, "-y", "-hide_banner", "-nostats",
                             "-i", str(src), "-af", af,
                             "-ar", "48000", "-ac", "1", str(dst)],
                            capture_output=True, text=True, encoding="utf-8",
@@ -282,7 +284,7 @@ def loudness_db(wav, *, ffmpeg: str = "ffmpeg") -> float:
     听感却差 10 dB —— 那正是归一要解决的问题。
     """
     try:
-        p = subprocess.run([ffmpeg, "-hide_banner", "-nostats", "-i", str(wav),
+        p = process_runner.run([ffmpeg, "-hide_banner", "-nostats", "-i", str(wav),
                             "-af", "ebur128=peak=true", "-f", "null", "-"],
                            capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=180)
@@ -306,7 +308,7 @@ def loudness_db(wav, *, ffmpeg: str = "ffmpeg") -> float:
 def peak_db(wav, *, ffmpeg: str = "ffmpeg") -> float:
     """用 ffmpeg 的 volumedetect 测峰值（dBFS）。测不到返回 0。"""
     try:
-        p = subprocess.run([ffmpeg, "-hide_banner", "-i", str(wav),
+        p = process_runner.run([ffmpeg, "-hide_banner", "-i", str(wav),
                             "-af", "volumedetect", "-f", "null", "-"],
                            capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=120)
@@ -319,3 +321,4 @@ def peak_db(wav, *, ffmpeg: str = "ffmpeg") -> float:
             except (IndexError, ValueError):
                 return 0.0
     return 0.0
+

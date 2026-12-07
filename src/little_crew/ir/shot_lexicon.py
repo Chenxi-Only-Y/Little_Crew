@@ -70,6 +70,18 @@ CAMERA_MOVES: dict[str, tuple[str, str]] = {
     "long_take": ("long take, uninterrupted shot", "长镜头，一镜到底"),
 }
 
+#: 机位角度（规范名 → 英文片段, 中文片段）
+CAMERA_ANGLES: dict[str, tuple[str, str]] = {
+    "eye_level": ("eye-level angle, neutral perspective", "平视，中性视角"),
+    "high_angle": ("high angle, looking down at subject", "俯拍，摄影机高于人物"),
+    "low_angle": ("low angle, looking up at subject", "仰拍，摄影机低于人物"),
+    "over_shoulder": ("over-the-shoulder shot", "过肩镜头，从肩后看"),
+    "pov": ("point of view shot, first person", "主观镜头，人物视角"),
+    "bird_eye": ("bird's-eye view, overhead", "鸟瞰，正上方俯视"),
+    "worm_eye": ("worm's-eye view, ground level looking up", "蚁视，贴地仰拍"),
+    "dutch_angle": ("dutch angle, tilted horizon", "荷兰角，画面倾斜"),
+}
+
 #: 动态幅度（补充自 Vidu/官方提示词指南的"动态幅度"）
 MOTION_AMPLITUDES: dict[str, tuple[str, str]] = {
     "small": ("subtle motion, minimal camera movement", "小幅动态，镜头稳定"),
@@ -145,6 +157,18 @@ _AMP_ALIASES: dict[str, str] = {
     "大": "large", "大幅": "large", "大动态": "large", "快速运动": "large",
 }
 
+_ANGLE_ALIASES: dict[str, str] = {
+    **{k: k for k in CAMERA_ANGLES},
+    "平视": "eye_level", "水平": "eye_level", "eye": "eye_level",
+    "俯拍": "high_angle", "俯视": "high_angle", "高角度": "high_angle",
+    "仰拍": "low_angle", "仰视": "low_angle", "低角度": "low_angle",
+    "过肩": "over_shoulder", "过肩镜头": "over_shoulder", "ots": "over_shoulder",
+    "主观": "pov", "第一人称": "pov",
+    "鸟瞰": "bird_eye", "顶拍": "bird_eye", "上帝视角": "bird_eye",
+    "蚁视": "worm_eye", "贴地": "worm_eye",
+    "荷兰角": "dutch_angle", "倾斜": "dutch_angle",
+}
+
 
 def _norm(v: Any) -> str:
     return re.sub(r"[\s\-]+", "_", str(v or "").strip().lower())
@@ -166,6 +190,14 @@ def canonical_shot_size(value: Any) -> str:
 
 def canonical_move(value: Any) -> str:
     return _canon(CAMERA_MOVES, _MOVE_ALIASES, value)
+
+
+def canonical_angle(value: Any) -> str:
+    return _canon(CAMERA_ANGLES, _ANGLE_ALIASES, value)
+
+
+def canonical_special(value: Any) -> str:
+    return _canon(SPECIAL_SHOTS, {k: k for k in SPECIAL_SHOTS}, value)
 
 
 def canonical_motion_amplitude(value: Any) -> str:
@@ -194,8 +226,16 @@ def amplitude_prompt(value: Any, language: str = "en") -> str:
     return _prompt(MOTION_AMPLITUDES, value, language, canonical_motion_amplitude)
 
 
-def validate_shot_terms(*, shot_size: Any = "", move: Any = "",
-                        amplitude: Any = "") -> dict[str, str]:
+def angle_prompt(value: Any, language: str = "en") -> str:
+    return _prompt(CAMERA_ANGLES, value, language, canonical_angle)
+
+
+def special_prompt(value: Any, language: str = "en") -> str:
+    return _prompt(SPECIAL_SHOTS, value, language, canonical_special)
+
+
+def validate_shot_terms(*, shot_size: Any = "", move: Any = "", amplitude: Any = "",
+                        angle: Any = "", special: Any = "") -> dict[str, str]:
     """严格校验（未知即抛）；返回归一结果，供写入 IR 前检查。"""
     out = {}
     if str(shot_size or "").strip():
@@ -204,4 +244,8 @@ def validate_shot_terms(*, shot_size: Any = "", move: Any = "",
         out["cameraMove"] = canonical_move(move)
     if str(amplitude or "").strip():
         out["motionAmplitude"] = canonical_motion_amplitude(amplitude)
+    if str(angle or "").strip():
+        out["cameraAngle"] = canonical_angle(angle)
+    if str(special or "").strip():
+        out["special"] = canonical_special(special)
     return out

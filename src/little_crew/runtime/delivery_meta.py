@@ -27,6 +27,8 @@ mp4 容器元数据 | **隐式标识**：`comment` 写入 AI 标识 + 署名 + �
 
 from __future__ import annotations
 
+from little_crew.runtime import process_runner
+
 import json
 import shutil
 import subprocess
@@ -49,7 +51,7 @@ def _ffmpeg() -> str:
 
 def _run(cmd: list[str], *, timeout: int = 120) -> tuple[bool, str]:
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True,
+        p = process_runner.run(cmd, capture_output=True, text=True,
                            timeout=timeout, encoding="utf-8", errors="replace")
         return p.returncode == 0, (p.stderr or p.stdout or "")[-400:]
     except Exception as e:                                    # noqa: BLE001
@@ -321,3 +323,4 @@ def build_delivery_meta(*, workdir: Path, episode_id: str,
         json.dumps({"kind": "delivery.meta", "episodeId": episode_id, **meta},
                    ensure_ascii=False, indent=2), encoding="utf-8")
     return meta
+

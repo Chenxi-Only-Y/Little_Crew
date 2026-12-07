@@ -49,7 +49,7 @@ PROJECT_SLUG = "little-crew"
 PACKAGE_NAME = "little_crew"
 
 #: 应用版本。发行时同步 Python 和前端的包元数据。
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 
 #: 版本阶段。用于运行时行为分支（如 alpha 阶段打印更激进的告警）
 #:
@@ -60,7 +60,7 @@ VERSION_STAGE = "beta"
 
 #: PEP 440 规范化后的版本。规范用连字符（alpha.1），
 #: 而 Python 打包体系要求用点（a1）；两者指向同一版本。
-PEP440_VERSION = "0.9.0"
+PEP440_VERSION = "0.9.1"
 
 #: 兼容惯例：与本模块 VERSION 保持同步
 __version__ = VERSION

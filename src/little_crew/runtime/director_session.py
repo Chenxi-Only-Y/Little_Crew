@@ -21,6 +21,21 @@ _ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
 _PENDING_LIMIT = 32
 
 
+def selected_director_mode(requested: str, message: str, prior: str | None) -> str:
+    """自动模式选档（2026-12-06）：短跟进沿用上一轮的「编排」。
+
+    ``白模呢`` / ``可以`` / ``继续`` 这类消息本身不含任务关键词，旧逻辑会判成
+    「对话」——对话模式只有只读工具，小导就无法加节点或运行，只能反复问。
+    用户显式选了模式时仍严格按用户的选择。
+    """
+    if requested != "auto":
+        return requested
+    inferred = director_policy.infer_model_mode(message)
+    if inferred == "chat" and prior == "orchestration":
+        return "orchestration"
+    return inferred
+
+
 class SessionConflict(ValueError):
     pass
 
@@ -40,6 +55,7 @@ class DirectorSessions:
         self._series_dir = series_dir
         self._lock = RLock()
         self._active: dict[tuple[str, str], Event] = {}
+        self._queued: dict[str, list[dict]] = {}
 
     @staticmethod
     def _session(db, session_id: str):
@@ -319,6 +335,15 @@ class DirectorSessions:
         signature = digest(body)
         message = director_policy.redact(message)
         with self._lock:
+            busy = any(owner == session_id for owner, _ in self._active)
+            if busy:
+                queue = self._queued.setdefault(session_id, [])
+                if len(queue) >= 8:
+                    raise SessionConflict("排队消息已满，请等当前任务完成后再发。")
+                queue.append(body)
+                return 202, {"kind": "clarification", "risk": "low", "queued": True,
+                             "reply": "当前任务还在处理，这条要求已排队；完成后会自动继续。"}
+        with self._lock:
             with self.journal.connect(write=True) as db:
                 row = self._session(db, session_id)
                 prior = db.execute("SELECT signature, response FROM requests WHERE session = ? AND key = ?",
@@ -367,7 +392,21 @@ class DirectorSessions:
                         request["message"], snapshot, waiting, force_model=force_model, attached=bool(references), pending=pending,
                     )
                     request["message"] = normalized
-                    selected_mode = requested_mode if requested_mode != "auto" else director_policy.infer_model_mode(normalized)
+                    prior_mode = None
+                    if requested_mode == "auto":
+                        last_mode = db.execute(
+                            "SELECT payload FROM events WHERE session = ? AND kind = 'mode' ORDER BY seq DESC LIMIT 1",
+                            (session_id,)).fetchone()
+                        if last_mode:
+                            try:
+                                prior_mode = json.loads(last_mode["payload"]).get("directorMode")
+                            except (TypeError, ValueError):
+                                prior_mode = None
+                    selected_mode = selected_director_mode(requested_mode, normalized, prior_mode)
+                    strategy = body.get("directorStrategy")
+                    if strategy not in {"auto", "fast", "smart"}:
+                        strategy = "auto"
+                    self.journal.append(db, session_id, {"kind": "mode", "directorMode": selected_mode})
                     read_only_result = None
                     if conversational is not None:
                         reply = conversational
@@ -391,9 +430,25 @@ class DirectorSessions:
                         reply = {"kind": "clarification", "modelSuggested": True,
                                  "reply": "我可以先帮你查出处。要结合这些材料做综合分析，可以选一个小导模型。",
                                  "awaiting": {"kind": "direction", "topic": digest(normalized)}}
+                    elif strategy == "smart" and prefer_model and requested_mode != "chat" and intent == "task" and not pending:
+                        # 智能模式：任务类消息直接交给模型理解/决策，本地规则只保留控制与只读快路径。
+                        reply = self._model_reply(db, row, context, request, body, references, mode=selected_mode)
                     else:
-                        reply = self.harness.propose(request, node_references=bindings,
-                            allowed_actions=director_policy.READ_ACTIONS if requested_mode == "chat" else None)
+                        try:
+                            reply = self.harness.propose(request, node_references=bindings,
+                                allowed_actions=director_policy.READ_ACTIONS if requested_mode == "chat" else None)
+                        except ValueError as exc:
+                            # 本地规则解析不了时，别把内部错误扔给用户：有模型就交给模型理解。
+                            if prefer_model and requested_mode in ("auto", "chat") and strategy != "fast":
+                                fallback = str(exc)
+                                reply = self._model_reply(db, row, context, request, body, references,
+                                                          mode=selected_mode, fallback=fallback)
+                            elif strategy == "fast":
+                                reply = director_conversation.clarification(
+                                    "快速模式下我没理解这句话。可以说得更具体（哪个节点、要改什么/运行什么），"
+                                    "或者把执行策略切到「智能」让我用模型理解。")
+                            else:
+                                raise
                         if reply["kind"] == "proposal":
                             reply = self._save_card(db, row, context, reply)
                         else:
@@ -403,7 +458,7 @@ class DirectorSessions:
                         if reply.get("awaiting") == {"kind": "direction"} and reply.get("modelSuggested"):
                             reply["awaiting"]["topic"] = digest(normalized.rstrip("。！？!? "))
                     reply = director_conversation.vary_clarification(reply, waiting)
-                    if (prefer_model and requested_mode in ("auto", "chat") and not body.get("runId")
+                    if (prefer_model and strategy != "fast" and requested_mode in ("auto", "chat") and not body.get("runId")
                             and (intent in {"smalltalk", "meta"} or reply["kind"] == "inspect")):
                         fallback = reply
                         if fallback["kind"] == "inspect":
@@ -413,7 +468,9 @@ class DirectorSessions:
                             read_only_result = fallback
                         elif reply["kind"] != "offer" and fallback["kind"] == "inspect":
                             reply = fallback
-                    elif prefer_model and reply.get("modelSuggested"):
+                    elif prefer_model and strategy != "fast" and not reply.get("localOnly") and (reply.get("modelSuggested") or (
+                            selected_mode == "orchestration" and reply["kind"] == "clarification"
+                            and not reply.get("refusing"))):
                         fallback = reply
                         reply = self._model_reply(db, row, context, request, body, references, mode=selected_mode, fallback=fallback["reply"])
                         if reply["kind"] == "clarification" and fallback.get("awaiting"):
@@ -431,7 +488,7 @@ class DirectorSessions:
                     if reply.get("reply"):
                         self.journal.append(db, session_id, {"kind": "answer", "reply": reply["reply"], "messageId": key,
                                                              **{key: reply[key] for key in ("choices", "sources") if key in reply}})
-                if reply["kind"] == "offer" and reply.get("risk") == "low":
+                if reply["kind"] == "offer" and reply.get("risk") == "low" and reply.get("directorMode") == "chat":
                     _, started = self.confirm(session_id, {"actionId": reply["id"], "expectedPlanVersion": row["version"],
                                                             "idempotencyKey": key, "decision": "approve"}, automatic=True)
                     reply = {"kind": "model-running", "directorMode": "chat", "model": reply["model"], **started,
@@ -513,8 +570,10 @@ class DirectorSessions:
                 return result
             start = monotonic()
             try:
-                status_code, change = self.harness.apply({"id": action_id, "context": context, "confirmed": True},
-                                                         prepared=proposal, manual_confirmation=not automatic)
+                status_code, change = self.harness.apply(
+                    {"id": action_id, "context": context, "confirmed": True,
+                     **({"selectedNodeIds": body.get("selectedNodeIds")} if body.get("selectedNodeIds") else {})},
+                    prepared=proposal, manual_confirmation=not automatic)
             except ValueError as exc:
                 status_code, change = 400, {"error": str(exc)}
             run_id = change.get("runId") if change.get("op") in ("run", "retry", "rework") else None
@@ -634,6 +693,23 @@ class DirectorSessions:
                 if state == "completed":
                     self._remember(db, self._session(db, session_id), {"id": action_id},
                                    {"op": "model-dialogue", "state": state}, model=proposal.change["model"])
+            Thread(target=self._drain_queue, args=(session_id,), daemon=True,
+                   name="little-crew-queue").start()
+
+    def _drain_queue(self, session_id: str) -> None:
+        """当前任务结束后，自动处理排队中的补充要求。"""
+        with self._lock:
+            if any(owner == session_id for owner, _ in self._active):
+                return
+            queue = self._queued.get(session_id) or []
+            if not queue:
+                return
+            body = queue.pop(0)
+        try:
+            self.message(session_id, body)
+        except Exception as exc:                               # noqa: BLE001
+            self.journal.emit(session_id, {"kind": "error",
+                                           "reply": f"排队消息处理失败：{str(exc)[:200]}"})
 
     def has_active_work(self) -> bool:
         with self._lock:

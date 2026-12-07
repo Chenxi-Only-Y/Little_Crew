@@ -1,6 +1,6 @@
 # 项目结构与配置规范
 
-适用于 **0.9.0**。项目源码位于 `D:\AI\ds.8\Little_Crew`。与项目无关的工具、临时脚本和材料放在仓库外的 `D:\AI\ds.8\附加脚本`。
+适用于 **0.9.1**。项目源码位于 `D:\AI\ds.8\Little_Crew`。与项目无关的工具、临时脚本和材料放在仓库外的 `D:\AI\ds.8\附加脚本`；代码审计脚本与报告放 `D:\AI\ds.8\审计脚本`；API 凭据放 `D:\AI\ds.8\api key`。工作区根只保留这四个目录。
 
 ## 目录职责
 
@@ -41,6 +41,8 @@
 ## 版本号
 
 - 应用版本从 `src/little_crew/version.py` 读取。发布时同步 `pyproject.toml`、`config/project.toml`、`frontend/package.json` 和锁文件里的根包条目，以及 README、文档索引与变更记录。
-- `python tests/bump_version.py 0.9.0 0.9.0` 可核对当前版本的一致性。
+- `python tests/bump_version.py 0.9.1 0.9.1` 可核对当前版本的一致性。
 - Python 包使用 PEP 440 写法，前端包使用 npm 的 SemVer 格式。
 - IR、编译规则、能力目录和 ComfyUI 接口协议各自维护版本，变更时评估缓存。模型、权重、引擎版本保存在规格与产物证据中。
+
+

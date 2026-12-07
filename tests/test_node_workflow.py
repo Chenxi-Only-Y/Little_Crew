@@ -162,6 +162,23 @@ def test_canvas_previs_defaults_to_articulated_subjects_and_keeps_motion():
     assert control["form"] == "figure" and "motion" not in control
 
 
+def test_storyboard_splits_multi_scene_script_into_batches():
+    """镜头多时按场分批生成，避免整集 JSON 撞输出上限。"""
+    from types import SimpleNamespace
+
+    from little_crew.agent.roles.storyboard_artist import StoryboardArtistLlm
+
+    plan = {"scenes": [{"sceneId": f"S0{i}", "shotBudget": 4} for i in range(1, 6)]}
+    draft = SimpleNamespace(episode_id="E01", title="夜班便利店",
+                            scenes=tuple({"scene_id": f"S0{i}", "text": "便利店夜班。"} for i in range(1, 6)))
+    artist = StoryboardArtistLlm(client=object(), plan=plan)
+    batches = artist._scene_batches(draft)
+    assert len(batches) >= 2, batches
+    assert sum(len(batch.scenes) for batch in batches) == 5
+    single = SimpleNamespace(episode_id="E01", title="单场", scenes=(draft.scenes[0],))
+    assert artist._scene_batches(single) == [single]
+
+
 def test_shot_direction_reaches_downstream_prompts_with_legacy_shots(tmp_path):
     from pathlib import Path
     from types import SimpleNamespace

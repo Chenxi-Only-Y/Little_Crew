@@ -38,6 +38,7 @@
 from __future__ import annotations
 
 from little_crew import net as _net
+from little_crew.agent import cancellation
 
 import json
 import os
@@ -449,7 +450,20 @@ class LlmClient:
 
         self._apply_model_parameters(body, backend.path, reasoning_effort=reasoning_effort)
         url = backend.endpoint.rstrip("/") + backend.path
-        reply = self._post_with_retry(url, body, timeout_s or self.timeout_s)
+        if cancellation.current() is not None:
+            # P1（2026-12-06）：有取消上下文时改走流式请求 —— 每收到一个
+            # chunk 检查一次，取消后立即断开，而不是等整段生成完。
+            try:
+                reply = self._stream_chat(url, body, timeout_s or self.timeout_s)
+            except LLMError as exc:
+                status = (exc.detail or {}).get("status") if isinstance(exc.detail, Mapping) else None
+                if exc.kind == "http" and status in {400, 404, 405, 415, 422}:
+                    # 极少数供应商不支持 SSE：回退非流式，别让整条链路因此失败。
+                    reply = self._post_with_retry(url, body, timeout_s or self.timeout_s)
+                else:
+                    raise
+        else:
+            reply = self._post_with_retry(url, body, timeout_s or self.timeout_s)
         self.calls += 1
         note_usage(self.model_id, getattr(reply, "usage", {}) or {},
                    "llm.json" if json_mode else "llm")
@@ -627,7 +641,8 @@ class LlmClient:
     def chat_json(self, prompt: str, *, system: str = "",
                   temperature: float | None = None,
                   what: str = "输出",
-                  reasoning_effort: str | None = None) -> dict[str, Any]:
+                  reasoning_effort: str | None = None,
+                  retry: bool = True) -> dict[str, Any]:
         """`chat` + `extract_json`。**启用严格 JSON 模式**。
 
         ⚠️ 严格模式要求提示词里出现 "json" 字样（部分厂商的硬性要求）。
@@ -636,22 +651,103 @@ class LlmClient:
         否则模型会返回一个合法但无用的 `{}`。
         """
         hint = "" if "json" in prompt.lower() else "\n\n请以 JSON 格式输出。"
-        options = {"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}
-        reply = self.chat(prompt + hint, system=system, temperature=temperature, json_mode=True, **options)
         from little_crew.models.template import extract_path
+        options = {"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}
 
-        stop = extract_path(reply.raw, "choices.0.finish_reason") or reply.raw.get("stop_reason")
-        if stop in ("content_filter", "refusal") or extract_path(reply.raw, "choices.0.message.refusal"):
-            raise LLMError("content-blocked", f"模型服务拦截或拒绝输出{what}")
+        def once(text: str, *, effort: str | None, temperature: float | None) -> dict[str, Any]:
+            extra = {"reasoning_effort": effort} if effort is not None else {}
+            reply = self.chat(text, system=system, temperature=temperature, json_mode=True, **extra)
+            stop = extract_path(reply.raw, "choices.0.finish_reason") or reply.raw.get("stop_reason")
+            if stop in ("content_filter", "refusal") or extract_path(reply.raw, "choices.0.message.refusal"):
+                raise LLMError("content-blocked", f"模型服务拦截或拒绝输出{what}")
+            try:
+                return extract_json(reply.text, what=what)
+            except LLMError as exc:
+                if stop in ("length", "max_tokens"):
+                    raise LLMError("output-limit", f"模型{what}达到输出上限，未返回完整 JSON",
+                                   detail={"finishReason": stop}) from exc
+                raise
+
         try:
-            return extract_json(reply.text, what=what)
+            return once(prompt + hint, effort=reasoning_effort, temperature=temperature)
         except LLMError as exc:
-            if stop in ("length", "max_tokens"):
-                raise LLMError("output-limit", f"模型{what}达到输出上限，未返回完整 JSON",
-                               detail={"finishReason": stop}) from exc
-            raise
+            # 所有岗位通用的兜底：一次降载重试（关推理、降温、要求省略可选字段）。
+            # 避免每个角色各自实现，导致有的岗位 JSON 截断后直接失败。
+            if not retry or exc.kind not in {"bad-json", "output-limit"}:
+                raise
+            compact = ("\n\n上一次输出不完整或不是合法 JSON。请直接输出一个完整、可解析的 JSON 对象："
+                       "省略可选字段，缩短每项描述，不要输出分析/Markdown，并确保所有括号闭合。")
+            try:
+                return once(prompt + hint + compact, effort="none",
+                            temperature=0.2 if temperature is None else min(float(temperature), 0.2))
+            except LLMError:
+                raise exc if exc.kind == "output-limit" else exc
 
     # ---- 内部 ----------------------------------------------------------
+
+    def _stream_chat(self, url: str, body: Mapping[str, Any], timeout_s: int) -> LLMReply:
+        """SSE 流式请求；每个 chunk 检查取消上下文。"""
+        payload = json.dumps({**body, "stream": True}, ensure_ascii=False).encode("utf-8")
+        backend = self.spec.backends[0]
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream",
+                   "Authorization": f"Bearer {self.api_key}"}
+        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        insecure = bool(getattr(backend, "insecure_tls", False))
+        started = time.perf_counter()
+        text = ""
+        finish = ""
+        usage: dict[str, Any] = {}
+        served = ""
+        try:
+            with backend_slot(backend, self.model_id):
+                with _net.urlopen(req, timeout=timeout_s, insecure=insecure) as resp:
+                    for raw in resp:
+                        if cancellation.cancelled():
+                            raise LLMError("cancelled", "模型调用已被用户取消", retryable=False)
+                        line = raw.decode("utf-8", errors="replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            packet = json.loads(data)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(packet.get("usage"), dict):
+                            usage = packet["usage"]
+                        if packet.get("model"):
+                            served = str(packet["model"])
+                        if "error" in packet:
+                            raise LLMError("http", f"流式响应错误：{str(packet['error'])[:200]}", retryable=False)
+                        for choice in packet.get("choices") or []:
+                            delta = choice.get("delta") or {}
+                            part = delta.get("content")
+                            if isinstance(part, str):
+                                text += part
+                            if choice.get("finish_reason"):
+                                finish = str(choice["finish_reason"])
+                            if text and len(text.encode("utf-8")) > MAX_OUTPUT_TOKENS * 8:
+                                raise LLMError("output-limit", "流式模型输出超过允许长度", retryable=False)
+        except LLMError:
+            raise
+        except urllib.error.HTTPError as e:
+            raw = ""
+            try:
+                raw = e.read().decode("utf-8", errors="replace")
+            except Exception:                                  # noqa: BLE001
+                pass
+            raise LLMError("http", f"HTTP {e.code} {e.reason} —— {_brief(raw)}",
+                           retryable=(e.code == 429 or 500 <= e.code < 600),
+                           detail={"status": e.code, "url": url, "body": raw[:600]}) from e
+        except Exception as e:                                  # noqa: BLE001
+            low = str(e).lower()
+            raise LLMError("timeout" if "timed out" in low else "network",
+                           f"{type(e).__name__}: {e}", retryable=True, detail={"url": url}) from e
+        obj = {"choices": [{"message": {"content": text}, "finish_reason": finish}],
+               "usage": usage, "model": served}
+        return LLMReply(text=text, model=self.model_id, served_model=served,
+                        usage=usage, elapsed_s=round(time.perf_counter() - started, 2), raw=obj)
 
     def _post(self, url: str, body: Mapping[str, Any],
               timeout_s: int) -> LLMReply:

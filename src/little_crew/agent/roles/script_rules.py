@@ -35,6 +35,7 @@ from little_crew.agent.shot_direction import PROP_DECLARATION, blocking_action, 
 
 from little_crew.agent.messages import (
     MAX_SHOT_SECONDS,
+    MIN_SHOT_SECONDS,
     COMPLETENESS_PENALTY_PER_SCENE,
     Dimension,
     IssueLocation,
@@ -606,7 +607,7 @@ class StoryboardArtistRules:
                         size, move = "full", "pull_out" if j == 0 else "push_in"
                     move = blocking_camera(desc) or move
                     characters = re.sub(r"[@\s，、。！？：；「」]", "", desc)
-                    seconds = round(min(MAX_SHOT_SECONDS, max(2.5, 1.5 + len(characters) / 5)), 1)
+                    seconds = round(min(MAX_SHOT_SECONDS, MIN_SHOT_SECONDS + 0.5 * j), 1)
                 shots.append(Shot(
                     frm="storyboard_artist", to="cinematographer", stage="storyboard",
                     shot_id=f"SH-{draft.episode_id}-{sid[-3:]}-{j + 1:03d}",
@@ -678,8 +679,8 @@ class ReviewBoardRules:
                 severity=Severity.BLOCKER,
                 dimension=D.FEASIBILITY,
                 location=IssueLocation(scene=s.scene_id, shot=s.shot_id),
-                problem=f"{s.shot_id} 时长 {s.duration_sec:.1f}s 超过硬上限 "
-                        f"{MAX_SHOT_SECONDS:.0f}s（本机 H3 实测会 OOM）",
+                problem=f"{s.shot_id} 时长 {s.duration_sec:.1f}s 超过平台上限 "
+                        f"{MAX_SHOT_SECONDS:.0f}s",
                 suggestion=f"把 {s.shot_id} 拆成两个镜头",
             ))
             hints.append(RepairHint(

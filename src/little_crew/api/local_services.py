@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import atexit
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -285,3 +287,41 @@ def launch(key: str, program: Program, out: Path) -> RunningService:
         service = RunningService(program, process, port, monotonic() + 180)
         _RUNNING[key] = service
         return service
+
+
+def stop(key: str) -> bool:
+    """停止由应用启动的本机服务：先整组 SIGTERM/CTRL_BREAK，超时再强杀整棵进程树。"""
+    with _LOCK:
+        service = _RUNNING.pop(key, None)
+    if service is None:
+        return False
+    process = service.process
+    if process.poll() is not None:
+        return True
+    try:
+        if os.name == "nt" and hasattr(subprocess, "CTRL_BREAK_EVENT"):
+            process.send_signal(subprocess.CTRL_BREAK_EVENT)
+        else:
+            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        process.wait(timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                               capture_output=True, timeout=10)
+            else:
+                os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return True
+
+
+def stop_all() -> None:
+    for key in list(_RUNNING):
+        try:
+            stop(key)
+        except Exception:                                  # noqa: BLE001
+            pass
+
+
+atexit.register(stop_all)

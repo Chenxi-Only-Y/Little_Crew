@@ -1,4 +1,5 @@
 import json
+import threading
 from time import monotonic, sleep
 from types import SimpleNamespace
 from urllib.request import Request, urlopen
@@ -74,6 +75,19 @@ def test_p0_uses_current_canvas_without_writing_production(board, text, target, 
     _, state = api.route("GET", path(session, "state"), {})
     assert state["planVersion"] == session["planVersion"] and not state["pending"]
     assert state["snapshot"]["nodeCount"] == 2
+
+
+def test_messages_are_queued_while_director_is_busy(board):
+    api, canvas = board
+    session = create(api, canvas)
+    api.director_sessions._active[(session["id"], "busy")] = threading.Event()
+    try:
+        code, reply = message(api, session, "查看状态", key="queued-1")
+        assert code == 202 and reply.get("queued") is True, reply
+        assert len(api.director_sessions._queued[session["id"]]) == 1
+    finally:
+        api.director_sessions._active.clear()
+        api.director_sessions._queued.clear()
 
 
 @pytest.mark.parametrize("text,expected", [
@@ -194,7 +208,7 @@ def test_fast_cloud_dialogue_and_confirmed_analysis_have_distinct_tool_permissio
     assert code == 200 and offer["modelId"] == "strong" and offer["risk"] == "confirm" and offer["maxCostCny"] is None
     assert len(calls) == 1 and approval(api, session, offer)[0] == 202
     analysis = events_for(offer["id"])
-    assert calls[1][:3] == ("strong", "analysis", 3000)
+    assert calls[1][:3] == ("strong", "analysis", 4096)
     assert any(event["kind"] == "error" and "许可范围" in event["reply"] for event in analysis)
     assert not api.runs.all()
 
@@ -251,6 +265,53 @@ def test_short_message_compacts_large_attachments_in_each_chat_round(board, monk
     rounds = [event for event in events if event["kind"] == "round"]
     assert len(rounds) == 2 and all(event["inputBytes"] <= event["maxInputTokens"] for event in rounds)
     assert next(event for event in events if event.get("message") == question and event["kind"] == "user")["attachments"][0] == notes[0]
+
+
+def test_parallel_read_tool_calls_all_execute_in_one_round(board, monkeypatch):
+    """模型在同一轮返回多个只读工具调用时，全部执行并合并结果。
+
+    2026-12-06 修复前这里会抛“每轮只能提出一个工具调用。”并把整轮判为失败；
+    现在只读工具（read_*）同轮批量执行，动作类工具仍保持一次一个。
+    """
+    api, canvas = board
+    session = create(api, canvas)
+    client = SimpleNamespace(model_id="deepseek-flash", spec=SimpleNamespace(display_name="Mock"))
+    calls = []
+
+    def model(_client, messages, *, before_request, **_options):
+        before_request()
+        calls.append(messages)
+        if len(calls) == 1:
+            yield {"tool_calls": [
+                {"index": 0, "id": "first", "function": {"name": "read_state", "arguments": "{}"}},
+                {"index": 1, "id": "second", "function": {"name": "read_plan", "arguments": "{}"}},
+            ]}
+        else:
+            yield {"content": "已经看过画布了。"}
+
+    monkeypatch.setattr(director_dialogue, "select_client", lambda model_id=None: client)
+    monkeypatch.setattr(director_dialogue, "model_name", lambda model: model.model_id)
+    monkeypatch.setattr(director_dialogue, "provider_hash", lambda _: "fixture")
+    monkeypatch.setattr(director_dialogue, "_stream", model)
+
+    code, started = message(api, session, "现在画布上有什么？", directorMode="chat", useModel=True)
+    assert code == 200 and started["kind"] == "model-running", started
+    deadline = monotonic() + 4
+    while True:
+        events = api.route("GET", path(session, "audit"), {})[1]["events"]
+        if done := next((event for event in events if event["kind"] == "done"), None):
+            break
+        assert monotonic() < deadline
+        sleep(.025)
+
+    assert done["state"] == "completed", done
+    assert len(calls) == 2, events
+    tools = [event["tool"] for event in events if event["kind"] == "tool"]
+    assert tools == ["read_state", "read_plan"], tools
+    assert not any(event["kind"] == "error" for event in events), events
+    tool_ids = [message["tool_call_id"] for message in calls[1] if message.get("role") == "tool"]
+    assert tool_ids == ["first", "second"], tool_ids
+    assert "ignoredToolCalls" not in json.dumps(calls[1], ensure_ascii=False)
 
 
 def test_dialogue_routes_meta_and_keeps_clarification_across_turns(board, monkeypatch):
@@ -684,3 +745,8 @@ def test_journal_redacts_pasted_credentials_and_replays_rich_messages(board):
     assert inspection["value"]["target"] == canvas["selected"]
     assert sources["sources"][0]["title"] == "样例剧本"
     assert artifact["runId"] == "recorded-run"
+
+
+
+
+

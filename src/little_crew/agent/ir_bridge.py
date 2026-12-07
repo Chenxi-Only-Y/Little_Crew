@@ -35,6 +35,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from little_crew.agent.messages import (
     MAX_CHARACTERS_PER_SHOT,
     MAX_SHOT_SECONDS,
+    MIN_SHOT_SECONDS,
     Shot,
     ShotList,
 )
@@ -272,18 +273,44 @@ def shot_to_ir(
     # 再取片段；未知值保留原文（不静默丢字段）。
     from little_crew.ir.shot_lexicon import (
         amplitude_prompt as _amp_prompt,
+        angle_prompt as _angle_prompt,
         canonical_move as _canon_move,
         canonical_shot_size as _canon_size,
         move_prompt as _move_prompt,
         shot_size_prompt as _size_prompt,
+        special_prompt as _special_prompt,
+    )
+    from little_crew.ir.visual_language import (
+        color_fragment as _color_fragment,
+        lighting_fragment as _lighting_fragment,
+        recipe_fragment as _recipe_fragment,
+        style_fragment as _style_fragment,
     )
 
     size_txt = _size_prompt(shot.shot_size, language=str(lang.value))
     if size_txt:
         parts.append(size_txt)
+    angle_txt = _angle_prompt(getattr(shot, "camera_angle", ""), language=str(lang.value))
+    if angle_txt:
+        parts.append(angle_txt)
     move_txt = _move_prompt(shot.camera_movement, language=str(lang.value))
     if move_txt:
         parts.append(move_txt)
+    special_txt = _special_prompt(getattr(shot, "special", ""), language=str(lang.value))
+    if special_txt:
+        parts.append(special_txt)
+    if getattr(shot, "angle_deg", None):
+        parts.append(f"angle {float(shot.angle_deg):g}°")
+    if getattr(shot, "lens_mm", None):
+        parts.append(f"{int(shot.lens_mm)}mm lens")
+    if getattr(shot, "lighting", ""):
+        parts.append(_lighting_fragment(shot.lighting))
+    if getattr(shot, "color_preset", ""):
+        parts.append(_color_fragment(shot.color_preset))
+    if getattr(shot, "style_preset", ""):
+        parts.append(_style_fragment(shot.style_preset))
+    if getattr(shot, "camera_recipe", ""):
+        parts.append(_recipe_fragment(shot.camera_recipe))
     _amp_raw = str(getattr(shot, "motion_amplitude", "") or "")
     amp_txt = _amp_prompt(_amp_raw, language=str(lang.value)) if _amp_raw else ""
     if amp_txt:
@@ -430,14 +457,14 @@ def shot_to_ir(
         "description": f"本镜产出必须为 {w}x{h}",
     })
 
-    # ② 时长必须在上限内 —— 超过模型硬上限的镜头无法生成
+    # ② 时长必须在平台范围内（4–15 秒）；具体视频后端可能另有更小单段上限
     dur = float(getattr(shot, "duration_sec", 0.0) or 0.0)
     if dur > 0:
         constraints.append({
             "ref": f"cr_dur_{shot.shot_id}",
-            "assertion": {"op": "duration_within", "max": MAX_SHOT_SECONDS},
+            "assertion": {"op": "duration_within", "min": MIN_SHOT_SECONDS, "max": MAX_SHOT_SECONDS},
             "enforcement": "hard",
-            "description": f"时长不得超过 {MAX_SHOT_SECONDS:g} 秒（模型硬上限）",
+            "description": f"时长需在 {MIN_SHOT_SECONDS:g}~{MAX_SHOT_SECONDS:g} 秒（平台范围）",
         })
 
     # ③ 同框角色数上限 —— 超过会把身份锁定能力摊薄

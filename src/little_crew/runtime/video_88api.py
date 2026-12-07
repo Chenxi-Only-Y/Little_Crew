@@ -15,6 +15,7 @@ from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from little_crew import net
+from little_crew.agent.cancellation import cancelled
 from little_crew.runtime.node_workflow_media import ffmpeg_run, publish_media
 from little_crew.runtime.video_operator import fit_video_frame
 
@@ -57,10 +58,30 @@ def validate_inputs(title: str, modes: list[str], *, has_images: bool, has_video
         raise ValueError(f"{title} 不支持{purpose}")
 
 
+def _check_cancelled() -> None:
+    if cancelled():
+        from little_crew.runtime.process_runner import ProcessCancelled
+        raise ProcessCancelled("运行已停止")
+
+
 def _asset_url(url: object) -> str:
     if isinstance(url, str) and len(url) <= 8192 and not any(char.isspace() or char == "\\" for char in url):
         parsed = urlsplit(url)
         if parsed.scheme == "https" and parsed.netloc == ASSET_HOST and parsed.path.startswith("/media/"):
+            return url
+    raise ValueError("88api 返回了未受支持的媒体地址")
+
+
+def _download_url(url: object) -> str:
+    """88api 的产物会落在供应商的对象存储（火山 TOS 签名地址），不限于 assets 域名。"""
+    try:
+        return _asset_url(url)
+    except ValueError:
+        pass
+    if isinstance(url, str) and len(url) <= 8192 and not any(char.isspace() or char == "\\" for char in url):
+        parsed = urlsplit(url)
+        if (parsed.scheme == "https" and parsed.netloc.endswith(".volces.com")
+                and parsed.path.lower().endswith((".mp4", ".mov", ".m4v"))):
             return url
     raise ValueError("88api 返回了未受支持的媒体地址")
 
@@ -160,8 +181,10 @@ def _request_body(model: str, prompt: str, seconds: float, height: int, *, image
 
 def _poll(origin: str, key: str, task_id: str) -> str:
     deadline = time.monotonic() + 3600
+    _check_cancelled()
     time.sleep(4)
     while time.monotonic() < deadline:
+        _check_cancelled()
         try:
             result = _json_request(origin, "/v1/videos/" + quote(task_id, safe=""), key)
         except HTTPError as error:
@@ -173,7 +196,7 @@ def _poll(origin: str, key: str, task_id: str) -> str:
         else:
             status = str(result.get("status") or "").lower()
             if status == "completed":
-                return _asset_url(result.get("url") or result.get("video_url") or result.get("result_url"))
+                return _download_url(result.get("url") or result.get("video_url") or result.get("result_url"))
             if status in {"failed", "cancelled", "canceled", "expired"}:
                 raise _TaskFailed(f"88api 视频任务 {task_id} 未完成（{status}）")
         time.sleep(15)
@@ -181,11 +204,13 @@ def _poll(origin: str, key: str, task_id: str) -> str:
 
 
 def _download(url: str, path: Path) -> None:
-    parsed = urlsplit(_asset_url(url))
+    parsed = urlsplit(_download_url(url))
     request = Request(parsed.geturl())
+    _check_cancelled()
     with _open(request, 120) as response, path.open("wb") as destination:
         size = 0
         while data := response.read(1024 * 1024):
+            _check_cancelled()
             size += len(data)
             if size > _MAX_DOWNLOAD:
                 raise ValueError("88api 返回的视频超过工作台下载上限")
@@ -193,6 +218,7 @@ def _download(url: str, path: Path) -> None:
 
 
 def _submit(origin: str, key: str, body: dict, images: tuple[Path, ...], video: Path | None, pending: Path) -> str:
+    _check_cancelled()
     lock = _SUBMISSION_LOCKS[int(pending.stem[:2], 16) % len(_SUBMISSION_LOCKS)]
     with lock:
         if pending.is_file():

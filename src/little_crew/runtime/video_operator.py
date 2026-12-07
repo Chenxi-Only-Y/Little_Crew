@@ -24,8 +24,11 @@
 """
 from __future__ import annotations
 
+from little_crew.runtime import process_runner
+
 import hashlib
 import subprocess
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -36,11 +39,41 @@ BACKENDS = ("kenburns", "h3", "cloud")
 
 #: 兼容旧版 H3 地址覆盖。未指定时使用已配置的外置生成服务。
 H3_URL_ENV = "LITTLE_CREW_H3_URL"
-#: H3 单镜最长秒数（**实测 12s 必 OOM**，见 local-gen 技能文档）
+#: H3 单镜最长秒数的**兜底值**。真实上限以模型注册表 `capability.max_duration_s`
+#: 为准（见 `backend_duration_limit`）；12s 在任何分辨率都 OOM 是实测事实。
 H3_MAX_SECONDS = 10
+
+#: 视频后端 -> 平台模型目录里的模型 id。单段时长上限由模型自己声明，
+#: 不写死在后端代码里（2026-12-06）。
+BACKEND_MODELS = {"h3": "minimax-h3"}
 
 #: 云后端需要的环境变量名（留空 = 未配置）
 CLOUD_ENV = "LITTLE_CREW_VIDEO_ENDPOINT"
+
+
+@lru_cache(maxsize=8)
+def backend_duration_limit(backend: str) -> float | None:
+    """读取后端对应模型声明的单段时长上限（秒）；未声明时返回 None。"""
+    model_id = BACKEND_MODELS.get(backend)
+    if not model_id:
+        return None
+    try:
+        from little_crew.models.registry import build_default_registry
+
+        spec = build_default_registry(with_custom=False).get(model_id)
+    except Exception:                                  # noqa: BLE001
+        return None
+    if spec is None or spec.capability is None:
+        return None
+    return spec.capability.max_duration_s
+
+
+def duration_limit(backend: str) -> float | None:
+    """对外：某后端当前的单段时长上限；H3 模型未注册时退回兜底值。"""
+    limit = backend_duration_limit(backend)
+    if limit is None and backend == "h3":
+        return float(H3_MAX_SECONDS)
+    return limit
 
 
 def available_backends() -> list[str]:
@@ -172,7 +205,7 @@ def render(image, out_path, *, duration: float, size=(768, 1024), fps: int = 24,
            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
            str(out)]
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True,
+        p = process_runner.run(cmd, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=timeout)
     except Exception as e:                                    # noqa: BLE001
         return {"ok": False, "seconds": 0.0, "bytes": 0, "sha256": "",
@@ -218,7 +251,7 @@ def render_all(shots, images, out_dir, **kw) -> dict:
 
 def _seconds(path: Path, ffmpeg: str) -> float:
     try:
-        p = subprocess.run([ffmpeg, "-hide_banner", "-i", str(path)],
+        p = process_runner.run([ffmpeg, "-hide_banner", "-i", str(path)],
                            capture_output=True, text=True, encoding="utf-8",
                            errors="replace", timeout=60)
     except Exception:                                         # noqa: BLE001
@@ -244,7 +277,7 @@ def _export_h3_clip(image, out: Path, *, duration: float, fps: int, size: tuple[
         exported = Path(directory) / "export.mp4"
         filters = f"{fit_video_frame(size)},fps={fps},tpad=stop_mode=clone:stop_duration={duration}"
         try:
-            process = subprocess.run(
+            process = process_runner.run(
                 [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                  "-protocol_whitelist", "file", "-f", "mov", "-i", str(source),
                  "-map", "0:V:0", "-map", "0:a:0?", "-vf", filters, "-af", "apad",
@@ -291,8 +324,9 @@ def _render_h3_job(image, out_path, *, duration: float, fps: int = 24,
     dur = float(duration or 0)
     if dur <= 0:
         return _err("duration 必须 > 0")
-    if dur > H3_MAX_SECONDS:
-        return _err(f"H3 单镜最多 {H3_MAX_SECONDS}s（实测 12s 必 OOM），收到 {dur}s")
+    limit = duration_limit("h3")
+    if limit is not None and dur > limit:
+        return _err(f"H3 单镜最多 {limit:g}s（模型声明上限；实测 12s 必 OOM），收到 {dur}s")
     if not _h3_ready():
         return _err(f"H3 服务不可达（{_h3_url()}）；先启动 local-ai/media 服务")
 
@@ -355,3 +389,4 @@ def _render_h3_job(image, out_path, *, duration: float, fps: int = 24,
 def _err(msg: str) -> dict:
     return {"ok": False, "seconds": 0.0, "bytes": 0, "sha256": "",
             "backend": "h3", "error": str(msg)[:220]}
+

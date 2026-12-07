@@ -546,3 +546,182 @@
   .engine-actions { max-width: calc(100% - 24px); flex-wrap: wrap; justify-content: end; }
   .engine-image-numbers { column-gap: 10px; }
 }
+
+/* ---------------------------------------------------------------------------
+ * 简约风 v3（2026-12-05）：只解决「字号层级 / 空隙 / 区分度」，不改交互结构。
+ * 关键结构变化只有一处：底部产物与模型工具条移出滚动区，始终可见。
+ * ------------------------------------------------------------------------- */
+.engine-inspector:has(> .engine-panel-tabs) {
+  width: min(520px, calc(100vw - 44px));
+  border: 1px solid #ffffff14; border-radius: 8px;
+  background: #0d0f13f7; box-shadow: 0 14px 38px #00000070;
+}
+.engine-panel-tabs { gap: 18px; padding: 0 16px; border-bottom: 1px solid #ffffff12; }
+.engine-panel-tabs button { min-height: 38px; gap: 6px; font-size: 12px; letter-spacing: .04em; color: #7f8a91; }
+.engine-panel-tabs button svg { width: 15px; height: 15px; opacity: .75; }
+.engine-panel-tabs button:is([aria-pressed="true"], [aria-expanded="true"]) { color: #ffffff; }
+.engine-panel-tabs .engine-collapse-panel { color: #6f7a81; }
+.engine-panel-body { padding: 10px 16px 12px; gap: 0; border-top: 0; max-height: min(44vh, 380px); }
+.engine-inspector-fields { gap: 14px; padding: 2px 0 0; }
+.engine-input-content { display: contents; }
+.engine-inspector-fields > * + * { border-top: 1px solid #ffffff0d; padding-top: 12px; }
+.engine-input-content > * + * { border-top: 1px solid #ffffff0d; padding-top: 12px; }
+.engine-section { display: grid; gap: 6px; min-width: 0; }
+.engine-section-title {
+  display: block; margin: 0 0 2px;
+  color: #6d787f; font-size: 10px; font-weight: 600; letter-spacing: .18em; line-height: 1.4;
+}
+.engine-input-section { display: grid; gap: 6px; min-width: 0; }
+.engine-reference-controls { gap: 10px; }
+.engine-reference-strip { gap: 9px; }
+.engine-reference-add { width: 46px; height: 46px; border: 1px dashed #ffffff2b; border-radius: 6px; background: transparent; color: #9aa5ab; }
+.engine-reference-add:not(:disabled):hover { background: #ffffff10; color: #ffffff; }
+.engine-reference-add svg { width: 18px; height: 18px; }
+.engine-reference-thumb { width: 46px; height: 46px; }
+.engine-reference-thumb img { border-radius: 5px; }
+.engine-inline-composer .engine-inline-prompt {
+  min-height: 88px; padding: 2px 0 4px;
+  border: 0; border-bottom: 1px solid #ffffff16; border-radius: 0; background: transparent;
+  font-size: 13.5px; line-height: 1.65;
+}
+.engine-inline-composer .engine-inline-prompt::placeholder { color: #6f7a81; font-size: 12.5px; }
+.engine-inline-composer .engine-inline-prompt:focus-visible { border-bottom-color: #ffffff45; outline: none; }
+.engine-input-mode { gap: 16px; margin: 2px 0 0; color: #6d787f; font-size: 10px; letter-spacing: .12em; }
+.engine-input-mode > div { gap: 16px; }
+.engine-input-mode button { min-height: 22px; padding: 1px 0; font-size: 12px; letter-spacing: .02em; color: #b7c1c6; }
+.engine-inspector details > summary { padding: 2px 0; color: #8a959c; font-size: 11.5px; letter-spacing: .03em; }
+.engine-inspector details > summary::after { content: "›"; float: right; color: #5f6a70; }
+.engine-inspector details[open] > summary::after { content: "⌄"; }
+.engine-inspector details > textarea { margin-top: 8px; }
+.engine-inspector :where(textarea, select, input:not([type="file"])) {
+  border: 0; border-bottom: 1px solid #ffffff16; border-radius: 0; background: transparent;
+  padding: 4px 1px; font-size: 13px;
+}
+.engine-inspector :where(textarea, select, input:not([type="file"])):focus-visible { border-bottom-color: #ffffff45; outline: none; }
+.engine-inspector .engine-field { gap: 5px; font-size: 11px; letter-spacing: .06em; color: #7b868d; }
+.engine-inspector :is(.engine-model-settings, .engine-parameter-fields) label.engine-field {
+  grid-template-columns: minmax(0, 32%) minmax(0, 1fr); align-items: center;
+  padding: 8px 0; border-bottom: 1px solid #ffffff0d;
+}
+.engine-inspector :is(.engine-model-settings, .engine-parameter-fields) label.engine-field:last-child { border-bottom: 0; }
+.engine-inspector :is(.engine-model-settings, .engine-parameter-fields) .engine-field > :is(select, input, textarea) {
+  border-bottom: 0; padding-inline: 0; font-size: 13px; color: #e7edef;
+}
+.engine-input-footer { margin: 0; padding: 11px 16px 12px; border-top: 1px solid #ffffff12; background: #0b0d10; gap: 10px 16px; }
+.engine-product-trigger { padding: 2px 0; color: #7f8a91; font-size: 11px; letter-spacing: .03em; }
+.engine-product-trigger:not(:disabled):hover { background: transparent; color: #dfe7e9; }
+.engine-compact-models { flex-basis: 100%; gap: 8px 16px; }
+.engine-compact-model-label { font-size: 10px; letter-spacing: .1em; color: #6d787f; margin-bottom: 2px; }
+.engine-model-trigger { font-size: 12.5px; color: #dfe7e9; padding: 3px 0; border-bottom: 1px solid #ffffff18; }
+.engine-model-trigger:not(:disabled):hover, .engine-compact-model:has(:popover-open) .engine-model-trigger { background: transparent; }
+.engine-inspector .engine-image-number > span { font-size: 10.5px; letter-spacing: .06em; color: #7b868d; }
+.engine-parameter-fields .engine-image-numbers { display: grid; gap: 10px; padding: 2px 0 8px; }
+
+/* ---------------------------------------------------------------------------
+ * 简约风 v4（2026-12-05）：底部工具条重排。
+ * 产物选择固定在左下角（带「产物」小标签），模型选择固定在右下角；
+ * 工具条始终可见、不随内容滚动。
+ * ------------------------------------------------------------------------- */
+.engine-inspector:has(> .engine-panel-tabs) { overflow: hidden; }
+.engine-input-footer {
+  display: flex; align-items: flex-end; justify-content: space-between;
+  gap: 14px; padding: 10px 16px 12px;
+  border-top: 1px solid #ffffff12; background: #0a0c0f;
+}
+.engine-input-footer > .engine-product-footer { flex: 0 0 auto; display: grid; gap: 2px; margin-right: auto; }
+.engine-input-footer > .engine-product-footer::before {
+  content: "产物"; color: #6d787f; font-size: 10px; font-weight: 600;
+  letter-spacing: .16em; line-height: 1.4;
+}
+.engine-input-footer .engine-product-trigger { padding: 2px 0; color: #dfe7e9; font-size: 12px; letter-spacing: .01em; }
+.engine-input-footer .engine-product-trigger svg { width: 14px; height: 14px; opacity: .65; }
+.engine-input-footer > .engine-compact-models {
+  flex: 0 1 auto; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: flex-end;
+  gap: 8px 14px; margin-left: auto; flex-basis: auto; max-width: min(100%, 360px);
+}
+.engine-input-footer > .engine-compact-models .engine-compact-model { flex: 1 1 96px; max-width: 170px; }
+.engine-input-footer .engine-compact-model-label { margin-bottom: 3px; font-size: 10px; letter-spacing: .1em; color: #6d787f; }
+.engine-input-footer .engine-model-trigger { font-size: 12px; color: #dfe7e9; }
+@media (max-width: 560px) {
+  .engine-input-footer { flex-wrap: wrap; }
+  .engine-input-footer > .engine-compact-models { max-width: 100%; justify-content: flex-start; }
+}
+
+/* ---------------------------------------------------------------------------
+ * 简约风 v5（2026-12-05 二轮反馈）：先解决“糊成一团”的三个来源：
+ * 1) 半透明面板透出画布节点高光 → 幽灵圆角框，改不透明；
+ * 2) 描述区只有下边线，看起来像大块空白 → 改成紧凑的浅色书写框；
+ * 3) 每组之间的发丝线太多 → 去掉大部分分隔线，用 18px 留白分组。
+ * ------------------------------------------------------------------------- */
+.engine-inspector:has(> .engine-panel-tabs) {
+  width: min(560px, calc(100vw - 44px));
+  background: #0e1014;            /* 不透明，避免透出下方节点的高光轮廓 */
+  backdrop-filter: none;
+  border: 1px solid #ffffff14;
+  border-radius: 8px;
+  box-shadow: 0 16px 40px #00000080;
+}
+.engine-panel-body { padding: 14px 16px 16px; max-height: min(46vh, 400px); }
+.engine-inspector-fields { gap: 18px; padding: 0; }
+.engine-inspector-fields > * + *,
+.engine-input-content > * + * { border-top: 0; padding-top: 0; }
+.engine-section-title {
+  margin: 0 0 6px; color: #6f7a81; font-size: 10.5px; letter-spacing: .08em;
+}
+.engine-section { gap: 0; }
+.engine-input-section { gap: 6px; }
+.engine-reference-controls { gap: 12px; }
+.engine-reference-strip { gap: 10px; }
+.engine-inline-composer .engine-inline-prompt {
+  min-height: 68px; height: auto; padding: 9px 11px;
+  border: 1px solid #1b2027; border-radius: 6px; background: #111419;
+  color: #e8eef0; font-size: 13px; line-height: 1.6; resize: vertical;
+}
+.engine-inline-composer .engine-inline-prompt::placeholder { color: #68737a; font-size: 12.5px; line-height: 1.6; }
+.engine-inline-composer .engine-inline-prompt:focus-visible {
+  border-color: #3b4750; outline: none;
+}
+.engine-input-mode {
+  gap: 12px; margin: 0; color: #6f7a81; font-size: 10.5px; letter-spacing: .06em;
+}
+.engine-input-mode > div { gap: 12px; }
+.engine-input-mode button {
+  min-height: 24px; padding: 0; font-size: 12px; letter-spacing: 0; color: #aeb9bf;
+}
+.engine-input-mode button[aria-pressed="true"] { color: #ffffff; }
+.engine-inspector details > summary {
+  padding: 0; color: #8a959c; font-size: 11.5px; letter-spacing: .02em;
+}
+.engine-inspector details > summary::after { content: "›"; float: right; color: #5f6a70; }
+.engine-inspector details[open] > summary::after { content: "⌄"; }
+.engine-inspector details > textarea { margin-top: 10px; }
+.engine-inspector :where(textarea, select, input:not([type="file"])) {
+  border: 0; border-radius: 0; background: transparent; padding: 3px 0; font-size: 13px;
+}
+.engine-inspector :where(textarea, select, input:not([type="file"])):focus-visible { outline: none; }
+.engine-inspector .engine-field { gap: 6px; font-size: 10.5px; letter-spacing: .04em; color: #7b868d; }
+.engine-input-footer {
+  padding: 12px 16px 13px; gap: 12px 18px;
+  border-top: 1px solid #ffffff12; background: #0b0d10;
+}
+.engine-input-footer > .engine-product-footer::before { letter-spacing: .08em; font-size: 10px; color: #6f7a81; }
+.engine-input-footer .engine-product-trigger { font-size: 12.5px; color: #e3eaec; }
+.engine-input-footer > .engine-compact-models {
+  max-width: min(100%, 400px); gap: 10px 18px;
+}
+.engine-input-footer > .engine-compact-models .engine-compact-model { flex: 1 1 110px; max-width: 200px; }
+.engine-input-footer .engine-compact-model-label { margin-bottom: 4px; font-size: 10px; letter-spacing: .08em; color: #6f7a81; }
+.engine-input-footer .engine-model-trigger { font-size: 12.5px; color: #e3eaec; }
+
+.engine-visual-selects { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.engine-visual-selects .engine-field { gap: 4px; }
+.engine-visual-selects select { width: 100%; min-width: 0; padding: 7px 8px; border: 1px solid #ffffff1f; border-radius: 7px; background: #121620; color: #dbe2ee; font: inherit; }
+.engine-visual-selects select:focus-visible { outline: 1px solid #aab9ff; outline-offset: 1px; }
+@media (max-width: 640px) { .engine-visual-selects { grid-template-columns: minmax(0, 1fr); } }
+
+/* 2026-12-07：产物菜单改成更舒展的列表，减少小卡片感，强化主/次字号。 */
+.engine-reference-menu { width: min(260px, calc(100vw - 16px)); padding: 10px; border-radius: 15px; }
+.engine-reference-menu button { min-height: 44px; padding: 10px 12px; border-radius: 10px; font-size: 14px; gap: 10px; }
+.engine-reference-menu button[aria-current="true"] { font-weight: 600; }
+.engine-reference-menu small { font-size: 11px; letter-spacing: .01em; }
+.engine-product-menu button { padding-block: 11px; }

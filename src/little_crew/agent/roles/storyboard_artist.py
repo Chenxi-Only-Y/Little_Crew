@@ -31,6 +31,7 @@ from typing import Any, Mapping, Sequence
 from little_crew.agent.llm import LLMError, LlmClient
 from little_crew.agent.messages import (
     MAX_SHOT_SECONDS,
+    MIN_SHOT_SECONDS,
     Shot,
     ShotList,
 )
@@ -57,7 +58,10 @@ def _legal_vocab() -> dict[str, tuple[str, ...]]:
     `episode.py` 改为从那里引用。
     """
     from little_crew.agent.messages import PREVIS_ACTIONS
-    from little_crew.ir.shot_lexicon import CAMERA_MOVES, SHOT_SIZES
+    from little_crew.ir.shot_lexicon import CAMERA_ANGLES, CAMERA_MOVES, MOTION_AMPLITUDES, SHOT_SIZES, SPECIAL_SHOTS
+    from little_crew.ir.visual_language import (
+        ANGLE_PRESETS, COLOR_PRESETS, LIGHTING_PRESETS, MOVE_RECIPES, STYLE_PRESETS,
+    )
 
     # 用 dict.fromkeys 去重并**保序**：轮换表里有重复项
     # （`MOVE_CYCLE` 的 `static` 出现两次），直接喂给提示词会让
@@ -70,6 +74,13 @@ def _legal_vocab() -> dict[str, tuple[str, ...]]:
     return {
         "shotSize": tuple(SHOT_SIZES),
         "cameraMovement": tuple(CAMERA_MOVES),
+        "cameraAngle": tuple(CAMERA_ANGLES),
+        "special": tuple(SPECIAL_SHOTS),
+        "motionAmplitude": tuple(MOTION_AMPLITUDES),
+        "lighting": tuple(LIGHTING_PRESETS),
+        "colorPreset": tuple(COLOR_PRESETS),
+        "stylePreset": tuple(STYLE_PRESETS),
+        "cameraRecipe": tuple(MOVE_RECIPES),
         "action": uniq(PREVIS_ACTIONS),
     }
 
@@ -77,17 +88,32 @@ def _legal_vocab() -> dict[str, tuple[str, ...]]:
 LEGAL_VOCAB = _legal_vocab()
 _SHOT_FIELDS = {
     "sceneId": {"type": "string"},
-    **{key: {"type": "string", "enum": list(values)} for key, values in LEGAL_VOCAB.items()},
-    "durationSec": {"type": "number", "exclusiveMinimum": 0, "maximum": MAX_SHOT_SECONDS},
+    **{key: {"type": "string", "enum": list(values)} for key, values in LEGAL_VOCAB.items()
+       if key not in {"cameraAngle", "special", "motionAmplitude", "lighting", "colorPreset",
+                      "stylePreset", "cameraRecipe"}},
+    "durationSec": {"type": "number", "minimum": MIN_SHOT_SECONDS, "maximum": MAX_SHOT_SECONDS},
     "characters": {"type": "array", "items": {"type": "string"}},
     "description": {"type": "string", "minLength": 1},
+}
+_OPTIONAL_SHOT_FIELDS = {
+    "cameraAngle": {"type": "string", "enum": list(LEGAL_VOCAB["cameraAngle"])},
+    "special": {"type": "string", "enum": list(LEGAL_VOCAB["special"])},
+    "motionAmplitude": {"type": "string", "enum": list(LEGAL_VOCAB["motionAmplitude"])},
+    "lighting": {"type": "string", "enum": list(LEGAL_VOCAB["lighting"])},
+    "colorPreset": {"type": "string", "enum": list(LEGAL_VOCAB["colorPreset"])},
+    "stylePreset": {"type": "string", "enum": list(LEGAL_VOCAB["stylePreset"])},
+    "cameraRecipe": {"type": "string", "enum": list(LEGAL_VOCAB["cameraRecipe"])},
+    "angleDeg": {"type": "number", "minimum": 0, "maximum": 90},
+    "lensMm": {"type": "number", "minimum": 8, "maximum": 300},
+    "transition": {"type": "string", "enum": ["cut", "fade", "dissolve", "match_cut", "jump_cut", "wipe"]},
+    "cutOnAction": {"type": "boolean"},
 }
 STORYBOARD_SCHEMA = {
     "type": "object",
     "required": ["shots"],
     "properties": {"shots": {"type": "array", "items": {
         "type": "object", "required": list(_SHOT_FIELDS),
-        "properties": {**_SHOT_FIELDS, "direction": {"type": "object"}},
+        "properties": {**_SHOT_FIELDS, **_OPTIONAL_SHOT_FIELDS, "direction": {"type": "object"}},
     }}},
 }
 _INCOMPLETE_STORYBOARD = {
@@ -103,10 +129,20 @@ def _system_prompt() -> str:
 
 ## 硬约束（来自平台能力，**不是偏好**，违反会被驳回）
 
-· **每个镜头时长 ≤ {MAX_SHOT_SECONDS:.0f} 秒** —— 本机视频模型超过它就显存溢出。
-· **每个场次至少 2 个镜头** —— 单镜一场形不成节奏。
+· **每个镜头时长 {MIN_SHOT_SECONDS:.0f}–{MAX_SHOT_SECONDS:.0f} 秒** —— 这是平台排期范围；具体视频后端可能另有更小的单段上限（如本机 H3 10 秒），那是后端限制，不改变分镜时长。
+· **每个场次至少 1 个镜头，通常按场配额分配** —— 配额只够 1 镜时允许单镜过场，不要为了凑镜数违反场时长配额。
 · `shotSize` 只能取：{", ".join(v["shotSize"])}
 · `cameraMovement` 只能取：{", ".join(v["cameraMovement"])}
+· `cameraAngle` 可选，只能取：{", ".join(v["cameraAngle"])}
+· `special` 可选，只能取：{", ".join(v["special"])}
+· `motionAmplitude` 可选，只能取：{", ".join(v["motionAmplitude"])}
+· `lighting` 可选，只能取：{", ".join(v["lighting"])}
+· `colorPreset` 可选，只能取：{", ".join(v["colorPreset"])}
+· `stylePreset` 可选，只能取：{", ".join(v["stylePreset"])}
+· `cameraRecipe` 可选，只能取：{", ".join(v["cameraRecipe"])}
+· `angleDeg` 可选，0–90 的数字；`lensMm` 可选，8–300 的数字
+· `transition` 可选，只能取：cut / fade / dissolve / match_cut / jump_cut / wipe
+· `cutOnAction` 可选，布尔值：是否在动作过程中切镜
 · `action` 只能取：{", ".join(v["action"])}
 · 同一场次内**不要连排相同景别** —— 视觉会疲劳。
 
@@ -117,6 +153,10 @@ def _system_prompt() -> str:
 · 关键动作给 `push_in` / `truck_left` / `handoff`；静场用 `static`；
   紧张用 `whip_pan` / `handheld`，抒情用 `slow_motion` / `orbit`，
   空间揭示用 `rise` / `crane_up` / `aerial`。
+· 不要把每一镜都写成固定机位；同一场里至少安排一次景别变化和一次角度变化。
+· 对话戏优先拍“说话人 → 听者反应 → 手部/道具细节”，不要从头到尾只拍说话的人。
+· 动作要写“预备 → 执行 → 跟随”，切镜尽量落在动作过程中（`cutOnAction: true`），
+  不要等人物站定再切。
 · `description` 是**给文生图模型的画面描述**：写清景别、光线、人物动作、
   环境细节。**不要写镜头术语**（那些已经由字段表达了），要写**看得见的东西**。
 · 人物名必须与剧本里出现的一致。sceneId 必须逐字使用本次剧本标注的场次 ID。
@@ -129,6 +169,17 @@ def _system_prompt() -> str:
       "sceneId": "<剧本中的场次 ID>",
       "shotSize": "medium",
       "cameraMovement": "static",
+      "cameraAngle": "eye_level",
+      "special": "",
+      "motionAmplitude": "medium",
+      "angleDeg": 0,
+      "lensMm": 50,
+      "lighting": "side_45",
+      "colorPreset": "neutral",
+      "stylePreset": "live_action",
+      "cameraRecipe": "",
+      "transition": "cut",
+      "cutOnAction": false,
       "action": "stand",
       "durationSec": 5.0,
       "characters": ["林晚"],
@@ -154,7 +205,9 @@ class StoryboardArtistLlm:
                  temperature: float = 1.3, max_shots: int = 40,
                  plan: Mapping[str, Any] | None = None,
                  lighting: Mapping[str, Any] | None = None,
-                 art: Mapping[str, Any] | None = None, pace: str = "", strict_schema: bool = False) -> None:
+                 art: Mapping[str, Any] | None = None,
+                 visual: Mapping[str, Any] | None = None,
+                 pace: str = "", strict_schema: bool = False) -> None:
         self.client = client or LlmClient("deepseek-flash")
         self.temperature = temperature
         self.max_shots = max_shots
@@ -175,6 +228,8 @@ class StoryboardArtistLlm:
         #: 与 `lighting` 刻意分开：灯光问「光怎么打」，美术问「东西是什么样」。
         #: 实测两者单独注入时各自逐项兑现，合在一起会互相稀释。
         self.art = dict(art or {})
+        #: **项目视觉圣经**（画风 / 灯光 / 色彩）。所有镜头沿用，除非剧情明确要求变化。
+        self.visual = dict(visual or {})
         #: 上一轮的预算偏差（测试与证据用）
         self.budget_deviations: list[str] = []
         self.calls = 0
@@ -201,19 +256,28 @@ class StoryboardArtistLlm:
             return CallResult.fail("F-INPUT", "分镜师未收到定稿剧本")
 
         # 并发安全：本次调用的白名单/处置指令**只走参数**，不改实例状态
-        prompt = self._build_prompt(
-            draft, allowed=_allowed_from_payload, rework_hint=_rework)
         try:
             system = STORYBOARD_SYSTEM
             if self.strict_schema:
                 system += "\n\n输出 JSON Schema：\n" + json.dumps(STORYBOARD_SCHEMA, ensure_ascii=False)
-            data = self._generate_storyboard(prompt, system)
+            # 2026-12-06：镜头多时按场分批，避免一次写完整集 JSON 被输出上限截断。
+            batches = self._scene_batches(draft)
+            shots: list[Any] = []
+            problems: list[str] = []
+            data: Any = {}
+            for batch in batches:
+                prompt = self._build_prompt(batch, allowed=_allowed_from_payload, rework_hint=_rework)
+                data = self._generate_storyboard(prompt, system)
+                part, batch_problems = self._to_shots(data, batch)
+                shots.extend(part)
+                problems.extend(batch_problems)
+                if batch_problems:
+                    break
         except LLMError as e:
             return CallResult.fail(f"F-LLM-{e.kind.upper()}",
                                    f"分镜师调用失败：{e}",
                                    escalate=not e.retryable)
 
-        shots, problems = self._to_shots(data, draft)
         if problems:
             # ⚠️ **不静默夹紧。** 把违规明说出来 —— 静默修正会让
             # "提示词没守约束"永远看不见，而那正是要修的东西。
@@ -268,6 +332,7 @@ class StoryboardArtistLlm:
                 "agent": self.agent_id,
                 "shotCount": len(shots),
                 "sceneCount": len(draft.scenes),
+                "batches": len(batches),
                 "budgetDeviations": list(self.budget_deviations),
                 "hasPlan": bool(self.plan),
                 "servedModel": (self.client.call_log[-1].get("servedModel")
@@ -279,12 +344,64 @@ class StoryboardArtistLlm:
 
     # ---- 内部 ----------------------------------------------------------
 
+    def _scene_batches(self, draft: Any) -> list[Any]:
+        """按场把剧本切成几批，每批约 12 镜以内，避免整集 JSON 被截断。"""
+        scenes = tuple(getattr(draft, "scenes", ()) or ())
+        if len(scenes) <= 1:
+            return [draft]
+        budgets = {str(s.get("sceneId") or ""): int(s.get("shotBudget") or 0)
+                   for s in (self.plan.get("scenes") or ())}
+        estimates: list[int] = []
+        for scene in scenes:
+            sid = str(scene.get("scene_id") or scene.get("id") or "")
+            estimate = budgets.get(sid) or 0
+            if not estimate:
+                estimate = max(2, min(6, round(len(str(scene.get("text") or "")) / 80)))
+            estimates.append(max(2, estimate))
+        if sum(estimates) <= 12:
+            return [draft]
+        batches: list[Any] = []
+        current: list[Any] = []
+        count = 0
+        for scene, estimate in zip(scenes, estimates):
+            if current and count + estimate > 12:
+                batches.append(self._subset_draft(draft, current))
+                current, count = [], 0
+            current.append(scene)
+            count += estimate
+        if current:
+            batches.append(self._subset_draft(draft, current))
+        return batches or [draft]
+
+    @staticmethod
+    def _subset_draft(draft: Any, scenes: list[Any]) -> Any:
+        import copy
+        import dataclasses
+
+        try:
+            return dataclasses.replace(draft, scenes=tuple(scenes))
+        except Exception:                                      # noqa: BLE001
+            sub = copy.copy(draft)
+            object.__setattr__(sub, "scenes", tuple(scenes))
+            return sub
+
     def _build_prompt(self, draft: Any, *, allowed: Any = None,
                       rework_hint: Any = None) -> str:
         v = LEGAL_VOCAB
         lines = [f"【本集】{getattr(draft, 'episode_id', '')} "
                  f"《{getattr(draft, 'title', '')}》",
                  f"【共 {len(draft.scenes)} 场 —— 每场至少 2 镜】", ""]
+        if self.visual:
+            from little_crew.ir.visual_language import color_fragment, lighting_fragment, style_fragment
+
+            visual_bits = [
+                style_fragment(self.visual.get("stylePreset", "")),
+                lighting_fragment(self.visual.get("lighting", "")),
+                color_fragment(self.visual.get("colorPreset", "")),
+            ]
+            lines += ["【项目视觉圣经 —— 所有镜头默认沿用】",
+                      "；".join(bit for bit in visual_bits if bit) or "按项目画风统一处理",
+                      "每镜的 stylePreset / lighting / colorPreset 默认填项目值；只有剧情明确要求变化时才换。", ""]
         for sc in draft.scenes:
             sid = str(sc.get("scene_id") or sc.get("id") or "?")
             cast = "、".join(str(c) for c in (sc.get("characters") or ()))
@@ -417,8 +534,8 @@ class StoryboardArtistLlm:
         lines += [
             f"请为以上 {len(draft.scenes)} 场切分镜。总镜头数不超过 "
             f"{self.max_shots}。",
-            f"⚠️ 每镜 ≤ {MAX_SHOT_SECONDS:.0f} 秒（硬顶），但**以各场配额的单镜上限为准**；"
-            f"每场 ≥ 2 镜。",
+            f"⚠️ 每镜 {MIN_SHOT_SECONDS:.0f}~{MAX_SHOT_SECONDS:.0f} 秒（平台范围），但**以各场配额的单镜上下限为准**；"
+            f"场配额只够 1 镜时允许单镜过场。",
             "⚠️ 每场还要满足**总时长上限**：把该场所有镜头时长加起来，不得超过配额。",
             f"⚠️ shotSize 只能取 {list(v['shotSize'])}；",
             f"   cameraMovement 只能取 {list(v['cameraMovement'])}；",
@@ -428,8 +545,10 @@ class StoryboardArtistLlm:
         return "\n".join(lines)
 
     def _generate_storyboard(self, prompt: str, system: str) -> dict[str, Any]:
+        # 分镜表自带“失败后带修正提示再试一次”的逻辑；内部通用重试关闭，避免重复消耗调用。
+        strict = {"retry": False} if isinstance(self.client, LlmClient) else {}
         try:
-            return self.client.chat_json(prompt, system=system, temperature=self.temperature, what="分镜表")
+            return self.client.chat_json(prompt, system=system, temperature=self.temperature, what="分镜表", **strict)
         except LLMError as exc:
             if not self.strict_schema or exc.kind not in _INCOMPLETE_STORYBOARD:
                 raise
@@ -438,15 +557,21 @@ class StoryboardArtistLlm:
             "\n\n上一次未返回完整分镜表。请从头直接输出一个完整 JSON 对象。"
             "保留同一剧本的全部场次、镜头硬约束及必填字段。画面描述用简短句子，"
             "方向和动作字段只留可执行的信息，不要输出分析、解释或 Markdown。输出前闭合所有括号。"
+            "如果镜头较多，优先保证 JSON 完整：可省略可选的 direction 字段，"
+            "每个 description 控制在 40 字以内，不要重复剧本原文。"
         )
-        options = {"reasoning_effort": "none"} if isinstance(self.client, LlmClient) else {}
+        options = {"reasoning_effort": "none", "retry": False} if isinstance(self.client, LlmClient) else {}
         try:
-            return self.client.chat_json(prompt, system=system + correction, temperature=self.temperature,
+            return self.client.chat_json(prompt, system=system + correction,
+                                         temperature=min(float(self.temperature), 0.3),
                                          what="分镜表", **options)
         except LLMError as exc:
             if exc.kind not in _INCOMPLETE_STORYBOARD:
                 raise
-            raise LLMError(exc.kind, "已自动重试 1 次，" + _INCOMPLETE_STORYBOARD[exc.kind],
+            raise LLMError(exc.kind,
+                           "已自动重试 1 次，" + _INCOMPLETE_STORYBOARD[exc.kind]
+                           + "（常见原因：一次生成的镜头太多被输出上限截断，或模型没按 JSON 输出；"
+                             "可减少镜头数、把推理档位调到「关闭/低」，或换更强的文本模型）",
                            detail=exc.detail) from exc
 
     def _to_shots(self, data: Mapping[str, Any],
@@ -474,9 +599,14 @@ class StoryboardArtistLlm:
             if self.strict_schema and (
                 not _SHOT_FIELDS.keys() <= s.keys()
                 or any(not isinstance(s[key], str) for key in ("sceneId", "shotSize", "cameraMovement", "action", "description"))
-                or type(s["durationSec"]) not in (int, float) or not 0 < s["durationSec"] <= MAX_SHOT_SECONDS
+                or type(s["durationSec"]) not in (int, float) or not MIN_SHOT_SECONDS <= s["durationSec"] <= MAX_SHOT_SECONDS
                 or not isinstance(s["characters"], list)
                 or not all(isinstance(name, str) for name in s["characters"])
+                or any(key in s and s[key] not in v[key] for key in _OPTIONAL_SHOT_FIELDS if key in LEGAL_VOCAB)
+                or ("transition" in s and not isinstance(s["transition"], str))
+                or ("cutOnAction" in s and type(s["cutOnAction"]) is not bool)
+                or ("angleDeg" in s and type(s["angleDeg"]) not in (int, float))
+                or ("lensMm" in s and type(s["lensMm"]) not in (int, float))
                 or ("direction" in s and not isinstance(s["direction"], Mapping))
             ):
                 problems.append(f"第 {idx} 项不符合镜头 JSON Schema")
@@ -499,14 +629,64 @@ class StoryboardArtistLlm:
             if action not in v["action"]:
                 problems.append(f"{sid} 第 {idx} 项 action={action!r} 非法")
                 continue
+            angle = str(s.get("cameraAngle") or s.get("camera_angle") or "eye_level")
+            if angle not in v["cameraAngle"]:
+                problems.append(f"{sid} 第 {idx} 项 cameraAngle={angle!r} 非法")
+                continue
+            special = str(s.get("special") or "")
+            if special and special not in v["special"]:
+                problems.append(f"{sid} 第 {idx} 项 special={special!r} 非法")
+                continue
+            amplitude = str(s.get("motionAmplitude") or s.get("motion_amplitude") or "medium")
+            if amplitude not in v["motionAmplitude"]:
+                problems.append(f"{sid} 第 {idx} 项 motionAmplitude={amplitude!r} 非法")
+                continue
+            transition = str(s.get("transition") or "cut")
+            if transition not in _OPTIONAL_SHOT_FIELDS["transition"]["enum"]:
+                problems.append(f"{sid} 第 {idx} 项 transition={transition!r} 非法")
+                continue
+            cut_on_action = s.get("cutOnAction", False)
+            if type(cut_on_action) is not bool:
+                problems.append(f"{sid} 第 {idx} 项 cutOnAction 必须是布尔值")
+                continue
+            lighting = str(s.get("lighting") or "")
+            if lighting and lighting not in v["lighting"]:
+                problems.append(f"{sid} 第 {idx} 项 lighting={lighting!r} 非法")
+                continue
+            color = str(s.get("colorPreset") or "")
+            if color and color not in v["colorPreset"]:
+                problems.append(f"{sid} 第 {idx} 项 colorPreset={color!r} 非法")
+                continue
+            style = str(s.get("stylePreset") or "")
+            if style and style not in v["stylePreset"]:
+                problems.append(f"{sid} 第 {idx} 项 stylePreset={style!r} 非法")
+                continue
+            recipe = str(s.get("cameraRecipe") or "")
+            if recipe and recipe not in v["cameraRecipe"]:
+                problems.append(f"{sid} 第 {idx} 项 cameraRecipe={recipe!r} 非法")
+                continue
+            from little_crew.ir.visual_language import lens_for_size
+            try:
+                angle_deg = float(s.get("angleDeg") if s.get("angleDeg") is not None else 0)
+                lens_mm = int(s.get("lensMm") if s.get("lensMm") is not None else lens_for_size(size))
+            except (TypeError, ValueError):
+                problems.append(f"{sid} 第 {idx} 项 angleDeg/lensMm 不是数字")
+                continue
+            if not 0 <= angle_deg <= 90:
+                problems.append(f"{sid} 第 {idx} 项 angleDeg={angle_deg} 超出 0–90")
+                continue
+            if not 8 <= lens_mm <= 300:
+                problems.append(f"{sid} 第 {idx} 项 lensMm={lens_mm} 超出 8–300")
+                continue
 
             try:
                 dur = float(s.get("durationSec") or s.get("duration_sec") or 5.0)
             except (TypeError, ValueError):
                 problems.append(f"{sid} 第 {idx} 项 durationSec 不是数字")
                 continue
-            if not isfinite(dur) or dur <= 0:
-                problems.append(f"{sid} 第 {idx} 项 durationSec={dur} 非正")
+            if not isfinite(dur) or dur < MIN_SHOT_SECONDS:
+                problems.append(
+                    f"{sid} 第 {idx} 项时长 {dur}s 低于平台下限 {MIN_SHOT_SECONDS:.0f}s")
                 continue
             if dur > MAX_SHOT_SECONDS:
                 problems.append(
@@ -534,6 +714,17 @@ class StoryboardArtistLlm:
                 scene_id=sid,
                 shot_size=size,
                 camera_movement=move,
+                camera_angle=angle,
+                special=special,
+                motion_amplitude=amplitude,
+                transition=transition,
+                cut_on_action=cut_on_action,
+                angle_deg=round(angle_deg, 2),
+                lens_mm=lens_mm,
+                lighting=lighting,
+                color_preset=color,
+                style_preset=style,
+                camera_recipe=recipe,
                 action=action,
                 duration_sec=round(dur, 2),
                 characters=characters,

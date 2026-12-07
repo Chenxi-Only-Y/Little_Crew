@@ -4,12 +4,13 @@ import type { CharacterState } from "@aora-bot/react";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AudioLines, Check, ChevronDown, ChevronUp, Download, FolderOpen, Globe, MousePointer2, Play, Plus, SlidersHorizontal, TextCursorInput, Upload, UsersRound, Video, X } from "lucide-react";
 import catalog from "../../../../contracts/engines.json";
-import { listSeriesCharacters, readJson, saveSeriesCharacter, seriesAssetsKey, seriesCharactersKey, uploadWorkflowAudio, uploadWorkflowFrame, uploadWorkflowVideo,
+import { listSeriesAssets, listSeriesCharacters, readJson, renderPrevisPreview, saveSeriesCharacter, seriesAssetsKey, seriesCharactersKey, updateSeriesAssets, uploadWorkflowAudio, uploadWorkflowFrame, uploadWorkflowVideo,
+  collectWorkspace,
   type CanvasImageChoice, type CanvasMediaModels, type CanvasModelChoice, type CanvasVisionModels, type CharacterReference, type NodeWorkflowResult,
-  type PrevisLayout, type ReferencePromptDetails, type WebReferenceResult } from "../../shared/api/client";
+  type PrevisEdit, type PrevisLayout, type ReferencePromptDetails, type WebReferenceResult } from "../../shared/api/client";
 import { Button, Modal } from "../../shared/ui/primitives";
 import type { Board, Position } from "../../shared/workspace";
-import { openWorkspaceLocation, replaceWorkspaceLocation, withOpenDirector, workspaceEditingHref, workspacePrevisHref,
+import { openWorkspaceLocation, replaceWorkspaceLocation, startWindowDrag, withOpenDirector, workspaceEditingHref, workspacePrevisHref,
   type DirectorView } from "../../app/AppNavigation";
 import { ProductionCanvas } from "./ProductionCanvas";
 import { EnginePicker, type EngineOption } from "./EnginePicker";
@@ -25,7 +26,7 @@ import { SeriesAssetLibrary, type SeriesContext } from "./SeriesAssetLibrary";
 import { WebReferenceSearch } from "./WebReferenceSearch";
 import { TimelineEditor, TimelineHeader, type TimelineEdit, type TimelineSource } from "./TimelineEditor";
 import { planDisplay } from "../canvas/planBoard";
-import { previsLayouts, previsRenderedMedia, workflowAudio, workflowClip, workflowImage } from "../canvas/nodeWorkflow";
+import { applyPrevisEdit, previsLayouts, previsRenderedMedia, previsRevision, workflowAudio, workflowClip, workflowImage } from "../canvas/nodeWorkflow";
 import type { PrevisSession } from "./graphDraft";
 import { workflowPorts } from "./workflowContracts";
 import { PrevisPage, type LivePrevis, type PrevisGenerated } from "../inspector/PrevisPage";
@@ -91,8 +92,7 @@ const modelLabels = {
   voiceModel: "语音模型", musicModel: "配乐执行方式", visionModel: "视觉抽检模型", revisionModel: "改图模型", promptModel: "创意提示词模型",
 } as const;
 type ModelField = keyof typeof modelLabels;
-type Control = keyof typeof numberControls | keyof typeof textControls | ModelField | "videoResolution" | "prompt" | "vision" | "adoptReference";
-type WebReferenceSource = Pick<WebReferenceResult, "title" | "url">;
+type Control = keyof typeof numberControls | keyof typeof textControls | ModelField | "videoResolution" | "prompt" | "vision" | "adoptReference" | "stylePreset" | "lighting" | "colorPreset";type WebReferenceSource = Pick<WebReferenceResult, "title" | "url">;
 type NodeEdit = Partial<Record<ReferenceKind | keyof typeof textControls | ModelField | "prompt" | "seriesAssetId" | "seriesRevision", string> &
   Record<keyof typeof numberControls, number> & {
     promptTemperature: number; promptEffort: Effort;
@@ -101,7 +101,27 @@ type NodeEdit = Partial<Record<ReferenceKind | keyof typeof textControls | Model
     webReferenceSources: Record<string, WebReferenceSource>;
     timelineEdit: TimelineEdit;
     sourceText: string; inputMode: "linked" | "manual"; videoResolution: string; textRevision: string;
+  stylePreset: string; lighting: string; colorPreset: string;
   }>;
+const visualStyleOptions = [
+  { value: "game_cg", label: "次世代游戏CG" }, { value: "anime_3d", label: "二次元三维漫剧" },
+  { value: "live_action", label: "影视真人写实" }, { value: "oil_painting", label: "厚重油画" },
+  { value: "cold_cinema", label: "冷调电影" }, { value: "jp_healing", label: "日系治愈胶片" },
+  { value: "dunhuang", label: "敦煌壁画" }, { value: "new_chinese", label: "新中式平涂" },
+  { value: "guofeng_anime", label: "治愈动画" }, { value: "oriental_ink", label: "写意东方" },
+  { value: "korean_webtoon", label: "清新韩漫" }, { value: "retro_opera", label: "复古戏曲" },
+  { value: "hk_film", label: "港式胶片" },
+];
+const visualLightingOptions = [
+  { value: "front", label: "顺光" }, { value: "side_45", label: "侧光45°" },
+  { value: "rembrandt_45", label: "伦勃朗侧后45°" }, { value: "backlit", label: "逆光轮廓" },
+  { value: "top", label: "顶光" }, { value: "bottom", label: "底光" },
+];
+const visualColorOptions = [
+  { value: "warm_gold", label: "暖金" }, { value: "neutral", label: "中性写实" },
+  { value: "cool_cyan", label: "冷青" }, { value: "premium_gray", label: "高级灰" },
+  { value: "ink_cyan", label: "单色墨青" }, { value: "blood_red", label: "血红" },
+];
 function outputResolution(value?: string) {
   return Object.entries(catalog.videoOutputResolutions).find(([tier, dimensions]) =>
     tier === value || dimensions.join("x") === value)?.[0] ?? "480p";
@@ -622,8 +642,9 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
     return latestDraft.current;
   }, [storageKey]);
   const history = useCanvasHistory(id);
+  const planEpisodeId = /^[A-Za-z0-9_-]{1,32}$/.test(code) ? code : "EP" + id.replace(/-/g, "").slice(0, 20);
   const [form, setForm] = useState<PlanRequest>(() => draft.request ?? {
-    ...initialEnginePlanRequest(code, presetType), style: series?.style ?? "", script: sourceScript ?? "",
+    ...initialEnginePlanRequest(planEpisodeId, presetType), style: series?.style ?? "", script: sourceScript ?? "",
   });
   const [runConfirmOpen, setRunConfirmOpen] = useState(false);
   const [scriptPlanning, setScriptPlanning] = useState(false);
@@ -644,6 +665,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
   const [canvasPicker, setCanvasPicker] = useState<{ nodeId: string; error?: string }>();
   const [webSearchNode, setWebSearchNode] = useState<string>();
   const creatingTimeline = useRef(false);
+  const previsRenderStop = useRef(false);
   const [nodeTool, setNodeTool] = useState<{ id: string; tool: InspectorTab } | undefined>(() =>
     selected ? { id: selected, tool: "prompt" } : undefined);
   const [createdNodeId, setCreatedNodeId] = useState<string>();
@@ -662,6 +684,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
   const [storyboardNotice, setStoryboardNotice] = useState("");
   const triedHistoryRecovery = useRef(false);
   const bootstrapped = useRef(false);
+  const seededModels = useRef(false);
 
   function setDraft(change: (current: Draft) => Draft, remember = false) {
     const before = readLatestDraft();
@@ -800,8 +823,12 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
   const seriesKey = series?.key ?? "";
   const hasSeriesReferences = Object.values(draft.edits).some(edit => edit.seriesAssetId || edit.seriesReferenceIds?.length);
   const seriesCatalog = useQuery({
-    queryKey: seriesCharactersKey(seriesKey), enabled: !!seriesKey && hasSeriesReferences, retry: false,
+    queryKey: seriesCharactersKey(seriesKey), enabled: !!seriesKey && (hasSeriesReferences || !!showrunner?.open), retry: false,
     queryFn: () => listSeriesCharacters(seriesKey, true),
+  });
+  const seriesAssetCatalog = useQuery({
+    queryKey: seriesAssetsKey(seriesKey), enabled: !!seriesKey && !!showrunner?.open, retry: false,
+    queryFn: () => listSeriesAssets(seriesKey),
   });
   const seriesReferences = useMemo(() => new Map(seriesCatalog.data?.assets.map(asset => [asset.id, asset])), [seriesCatalog.data]);
   const saveCharacter = useMutation({
@@ -1141,6 +1168,45 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
   const liveResults = currentRun?.result && draft.runId && !versionsQuery.isPending
     ? checkedRunResults(currentRun.result, draft, nodeVersions) : undefined;
   const nodesById = useMemo(() => new Map(plan?.nodes.map(node => [node.id, node])), [plan]);
+  const collectedWorkspace = useRef("");
+  useEffect(() => {
+    const root = series?.workspaceRoot;
+    if (!root || !plan || !draft.results) return;
+    const entries = Object.entries(draft.results).flatMap(([nodeId, row]) => {
+      if (!row || row.status !== "ready" || row.value == null) return [];
+      const node = nodesById.get(nodeId);
+      const type = node?.artifact ?? row.type;
+      if (!type) return [];
+      return [{ type, title: node?.title ?? type, value: row.value }];
+    });
+    if (!entries.length) return;
+    const signature = JSON.stringify(entries);
+    if (signature === collectedWorkspace.current) return;
+    collectedWorkspace.current = signature;
+    void collectWorkspace({ root, season: series.title, episode: code, entries }).catch(() => {
+      collectedWorkspace.current = "";
+    });
+  }, [code, draft.results, nodesById, plan, series?.title, series?.workspaceRoot]);
+  // 2026-12-06：创作类节点默认绑文本模型，避免没选模型时静默走“本地规则”模板。
+  // 每个画布只播种一次；用户显式选过（包括“本地规则”）的节点不覆盖。
+  useEffect(() => {
+    if (!plan || seededModels.current || !textModels.length) return;
+    seededModels.current = true;
+    const preferred = textModels.some(model => model.id === "deepseek-flash") ? "deepseek-flash" : textModels[0].id;
+    setDraft(previous => {
+      let changed = false;
+      const edits = { ...previous.edits };
+      for (const node of plan.nodes) {
+        const controls = products[node.artifact]?.controls ?? [];
+        if (!controls.includes("model")) continue;
+        const current = edits[node.id];
+        if (current && "model" in current) continue;
+        edits[node.id] = { ...(current ?? {}), model: preferred };
+        changed = true;
+      }
+      return changed ? { ...previous, edits } : previous;
+    });
+  }, [plan, textModels, products]);
   const occupiedNodes = relatedToActiveNodes(
     hasNodeRuns ? (plan?.edges ?? []).filter(edge => usesConnection(edge, draft.edits, nodesById.get(edge.to)?.artifact)) : [],
     new Set(nodeRunEntries.map(([nodeId]) => nodeId)),
@@ -1542,6 +1608,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
       const asset = seriesReferences.get(input.seriesAssetId);
       const revising = input.seriesRevision !== undefined;
       return <div className="engine-reference-controls">
+        <span className="engine-section-title">素材</span>
         {asset && <div className="engine-reference-preview"><ReferencePreviewImage src={asset.image} alt={asset.sheet.name} /></div>}
         <small>{asset ? `${asset.sheet.name} · ${asset.label} · 来源 ${asset.episode}` : "已选用系列人物资产"}</small>
         <label className="engine-field">使用方式
@@ -1566,6 +1633,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
     }
     return <div className="engine-input-content" onPaste={pasteReference}>
       {kinds.length > 0 && <div className="engine-reference-controls">
+        <span className="engine-section-title">素材</span>
         <div className="engine-reference-strip">
           {files.map((asset, index) => <div key={asset} className="engine-reference-thumb">
             <ReferencePreviewImage src={"/v1/workflow-media/" + asset} alt={`参考图 ${index + 1}`} />
@@ -1632,10 +1700,13 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
         {upload.variables?.nodeId === entry.id && (upload.isPending ? <small role="status">正在上传素材…</small>
           : upload.error && <p className="form-error" role="alert">{upload.error.message}</p>)}
       </div>}
-      {showSource && placeholder && <InlinePrompt value={input.sourceText ?? ""} references={references} disabled={editingBusy}
-        placeholder={referenceExamples.length && entry.artifact !== "shot.voice"
-          ? `输入你的描述，用 @ 引用素材，例如：${referenceExamples.join("，")}` : placeholder}
-        onChange={value => change({ sourceText: value || undefined, adoptReference: undefined })} />}
+      {showSource && placeholder && <div className="engine-input-section">
+        <span className="engine-section-title">描述</span>
+        <InlinePrompt value={input.sourceText ?? ""} references={references} disabled={editingBusy}
+          placeholder={referenceExamples.length && entry.artifact !== "shot.voice"
+            ? `输入你的描述，用 @ 引用素材，例如：${referenceExamples.join("，")}` : placeholder}
+          onChange={value => change({ sourceText: value || undefined, adoptReference: undefined })} />
+      </div>}
       {(hasConnections || input.inputMode === "manual") && <div className="engine-input-mode">
         <span>取材方式</span>
         <div role="group" aria-label="取材方式">
@@ -1711,11 +1782,105 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
       runId: current.runId ?? (directorSelection ? current.nodeRuns?.[directorSelection] : undefined) ?? Object.values(current.nodeRuns ?? {})[0],
       failed: Object.keys(current.results).filter(key => ids.has(key) && (current.results[key].status === "failed" || current.results[key].lastAttempt)),
       continuityEdits, previsEdits,
+      assets: [...(seriesCatalog.data?.assets ?? []).map(asset => ({
+        id: asset.id, label: asset.label, type: "character", episode: asset.episode, sheet: asset.sheet?.name,
+      })), ...(seriesAssetCatalog.data?.assets ?? []).map(asset => ({
+        id: asset.id, label: asset.title, type: asset.type, episode: asset.episode,
+        nodeId: current.plan?.nodes.find(node => node.title === asset.title && node.artifact === asset.type)?.id,
+      }))],
     };
+  }
+
+  async function renderAllPrevis(nodeIds?: string[]) {
+    const plan = draft.plan;
+    if (!plan) return;
+    previsRenderStop.current = false;
+    const targets = nodeIds?.length ? new Set(nodeIds) : undefined;
+    const assetSource = series && { seriesKey: series.key, episode: code };
+    const sessions: Record<string, PrevisSession> = { ...(draft.previsSessions ?? {}) };
+    for (const node of plan.nodes) {
+      if (previsRenderStop.current) break;
+      if (node.artifact !== "previs.layouts" || (targets && !targets.has(node.id))) continue;
+      const layouts = previsLayouts(draft.results[node.id]);
+      if (!layouts.length) continue;
+      const basis = JSON.stringify(layouts);
+      const previous = sessions[node.id]?.basis === basis ? sessions[node.id] : undefined;
+      const session: PrevisSession = {
+        basis, layouts, selected: previous?.selected ?? layouts[0]?.shotId,
+        edits: previous?.edits ?? {}, previews: previous?.previews ?? {},
+      };
+      for (const layout of layouts) {
+        if (previsRenderStop.current) break;
+        const revision = previsRevision(session.edits[layout.shotId]);
+        if (session.previews[layout.shotId]?.revision === revision) continue;
+        try {
+          const media = await renderPrevisPreview(applyPrevisEdit(layout, session.edits[layout.shotId]), assetSource);
+          if (previsRenderStop.current) break;
+          session.previews = { ...session.previews, [layout.shotId]: { revision, media } };
+          sessions[node.id] = session;
+          setDraft(previousDraft => ({ ...previousDraft,
+            previsSessions: { ...(previousDraft.previsSessions ?? {}), [node.id]: session } }));
+        } catch { /* 单镜渲染失败保留布局，继续下一个。 */ }
+      }
+    }
+    setDraft(previousDraft => ({ ...previousDraft, previsSessions: { ...sessions } }));
   }
 
   async function applyDirectorChange(change: DirectorChange, expected: DirectorContext) {
     const { op, target, runId, handoff } = change;
+    if (change.op === "stop-previs") {
+      previsRenderStop.current = true;
+      return;
+    }
+    if (change.op === "previs-edit") {
+      const entries = change.previsEdits ?? {};
+      setDraft(previous => {
+        const sessions = { ...(previous.previsSessions ?? {}) };
+        for (const [nodeId, shotEdits] of Object.entries(entries)) {
+          const layouts = previsLayouts(previous.results[nodeId]);
+          if (!layouts.length) continue;
+          const basis = JSON.stringify(layouts);
+          const current = sessions[nodeId]?.basis === basis ? sessions[nodeId] : {
+            basis, layouts, selected: layouts[0]?.shotId, edits: {}, previews: {},
+          } as PrevisSession;
+          const edits = { ...current.edits };
+          const previews = { ...current.previews };
+          for (const [shotId, raw] of Object.entries(shotEdits)) {
+            const patch = raw as PrevisEdit;
+            edits[shotId] = { ...(edits[shotId] ?? {}), ...patch,
+              shot: { ...(edits[shotId]?.shot ?? {}), ...(patch.shot ?? {}) } };
+            delete previews[shotId];
+          }
+          sessions[nodeId] = { ...current, edits, previews };
+        }
+        return { ...previous, previsSessions: sessions,
+          results: markResults(previous.results, Object.keys(entries)) };
+      });
+      return;
+    }
+    if (change.op === "download-master") {
+      const nodeId = change.target;
+      const result = nodeId ? draft.results[nodeId] : undefined;
+      const url = workflowClip(result)?.video ?? workflowImage(result) ?? workflowAudio(result);
+      if (url) {
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = `${title}-${code}-成片`;
+        anchor.rel = "noreferrer";
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+      }
+      return;
+    }
+    if (change.op === "render-previs") {
+      await renderAllPrevis(change.targets);
+      return;
+    }
+    // 自动补齐“合成前检查 → 成片”的连线后，先把修好的计划应用到画布，再挂运行。
+    if (change.planRepair && change.request) {
+      await preview.mutateAsync({ request: change.request, directorEdits: change.edits as Draft["edits"] });
+    }
     if (runId) {
       if (op === "pause" || op === "resume" || op === "cancel") {
         controls.reset();
@@ -1728,13 +1893,45 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
       }
     }
     if (op === "pause" || op === "resume" || op === "cancel") return;
-    if (JSON.stringify({ ...directorContext(), runId: expected.runId }) !== JSON.stringify(expected)) {
+    const { assets: _currentAssets, ...currentContext } = directorContext();
+    const { assets: _expectedAssets, ...expectedContext } = expected;
+    if (JSON.stringify({ ...currentContext, runId: expected.runId }) !== JSON.stringify(expectedContext)) {
       if (runId) return;
       throw new Error("画布已变化，请重新提出计划。");
     }
     if (op === "production") {
       if (!showrunner?.createProduction) throw new Error("当前入口无法创建单集。");
       await showrunner.createProduction(change);
+      return;
+    }
+    if (op === "adopt-character") {
+      const targets = change.targets ?? [];
+      setDraft(previous => {
+        if (!previous.plan) return previous;
+        const edits = { ...previous.edits, ...(change.edits as Draft["edits"]) };
+        const stale = new Set(targets.flatMap(target =>
+          [...executionInputs(previous.plan!, edits, { target, downstream: true, reuseInputs: false }).scope]));
+        return { ...previous, edits, results: markResults(previous.results, stale) };
+      }, true);
+      setStoryboardNotice(`已采用人物资产 · ${targets.length} 个节点待更新`);
+      return;
+    }
+    if (op === "register-asset") {
+      if (!series || !change.assetKind || !change.name || !change.url) throw new Error("资产信息不完整。");
+      if (change.assetKind === "character") {
+        await saveSeriesCharacter(series.key, { image: change.url, episode: code, label: change.name,
+          sheet: { name: change.name, aliases: [], promptFragment: "" } });
+      } else {
+        await updateSeriesAssets({ seriesKey: series.key, episode: code, entries: [{
+          type: change.assetKind === "scene" ? "scene.image" : "prop.image",
+          title: change.name, value: { image: change.url },
+        }] });
+      }
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ["series-characters", series.key] }),
+        client.invalidateQueries({ queryKey: ["series-assets", series.key] }),
+      ]);
+      setStoryboardNotice(`已存入资产库 · ${change.name}`);
       return;
     }
     if (["plan", "add", "remove", "link", "unlink"].includes(op)) {
@@ -1976,7 +2173,10 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
         setSelected(target); setNodeTool({ id: target, tool: "parameters" }); setScriptEdit(undefined);
         setDirectorFocus({ id: target });
       }}
-      onImportScript={() => setScriptPlanning(true)} />}
+      onImportScript={text => {
+        setForm(current => text ? { ...current, script: text } : current);
+        setScriptPlanning(true);
+      }} />}
     {showrunner && <ShowrunnerDialog open={planning} onClose={() => setScriptPlanning(false)}
       request={form} onChange={setForm} pending={preview.isPending} running={running}
       error={preview.error?.message} replacing={draft.request?.manual}
@@ -2196,7 +2396,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
     {productSelect}
     {preview.error && <p className="form-error" role="alert">{preview.error.message}</p>}
   </section>;
-  const nodeDetail = productPicker || (node && item && activeTool && <section key={node.id}
+  const inspectorPanel = node && item && activeTool && <section key={node.id}
       className="engine-inspector nodrag nopan nowheel" aria-label="引擎节点详情"
       onClick={event => event.stopPropagation()} onDoubleClick={event => event.stopPropagation()}>
       <div className="engine-panel-tabs" role="group" aria-label="节点设置">
@@ -2233,6 +2433,32 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
             value={scriptEdit ?? editableScript} onChange={event => setScriptEdit(event.target.value)} />
         </label>}
         {activeTool === "prompt" && inputPanel(node, editableScript === undefined)}
+        {activeTool === "prompt" && node.engine === "image" && <div className="engine-section">
+          <span className="engine-section-title">视觉圣经</span>
+          <div className="engine-visual-selects">
+            <label className="engine-field">画风
+              <select value={edit.stylePreset ?? (node.params as Record<string, string | undefined>)?.stylePreset ?? ""} disabled={running}
+                onChange={event => setControl("stylePreset", event.target.value)}>
+                <option value="">跟随项目</option>
+                {visualStyleOptions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+              </select>
+            </label>
+            <label className="engine-field">灯光
+              <select value={edit.lighting ?? (node.params as Record<string, string | undefined>)?.lighting ?? ""} disabled={running}
+                onChange={event => setControl("lighting", event.target.value)}>
+                <option value="">跟随项目</option>
+                {visualLightingOptions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+              </select>
+            </label>
+            <label className="engine-field">色彩
+              <select value={edit.colorPreset ?? (node.params as Record<string, string | undefined>)?.colorPreset ?? ""} disabled={running}
+                onChange={event => setControl("colorPreset", event.target.value)}>
+                <option value="">跟随项目</option>
+                {visualColorOptions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+              </select>
+            </label>
+          </div>
+        </div>}
         {activeTool === "prompt" && splitShots && splitShots.length > 1 && splitShots.length <= maxShot &&
           <Button type="button" variant="ghost" disabled={editingBusy} onClick={() => splitPrevis(node, splitShots)}>
             拆分为逐镜白模
@@ -2243,12 +2469,17 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
           rows={3} maxLength={5000} disabled={running} value={edit.prompt ?? node.params.prompt ?? ""}
           onChange={event => setControl("prompt", event.target.value)} />
         </details>}
-        {activeTool === "parameters" && <div className="engine-model-settings">
-          {node.artifact === "shot.video" && modelFields.includes("imageService") && !edit.videoModel?.startsWith(registryVideoPrefix) &&
-            renderModelPicker(node, edit, "imageService")}
-          {renderModelTuning(node, edit, modelFields)}
+        {activeTool === "parameters" && <div className="engine-section">
+          <span className="engine-section-title">模型</span>
+          <div className="engine-model-settings">
+            {node.artifact === "shot.video" && modelFields.includes("imageService") && !edit.videoModel?.startsWith(registryVideoPrefix) &&
+              renderModelPicker(node, edit, "imageService")}
+            {renderModelTuning(node, edit, modelFields)}
+          </div>
         </div>}
-        {activeTool === "parameters" && !!parameters.length && <div className="engine-parameter-fields">
+        {activeTool === "parameters" && !!parameters.length && <div className="engine-section">
+          <span className="engine-section-title">参数</span>
+          <div className="engine-parameter-fields">
           {pairedImageSize && <div className="engine-image-numbers">
             <div className="engine-image-number" role="group" aria-label="宽 × 高（像素）">
               <span>宽 × 高（px）</span>
@@ -2279,6 +2510,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
                 onChange={event => setControl(key, event.target.value || undefined)} />
             </label>;
           })}
+          </div>
         </div>}
         {activeTool === "parameters" && resultPreview && (parameters.length > 0 && !isCharacterReference && node.artifact !== "continuity.report"
           ? <details><summary>产物信息</summary>{resultPreview}</details> : resultPreview)}
@@ -2289,16 +2521,19 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
             if (draft.request) preview.mutate({ request: { ...draft.request, script: scriptEdit,
               shotLayoutBasis: draft.request.shotLayoutBasis ?? plan?.storyboardBasis }, select: node.id });
           }}>保存剧本</Button>}
-        <div className="engine-input-footer">
-          {productSelect}
-          {renderModelPickers(node, edit, modelFields, fixedModel)}
-        </div>
       </div>
-    </section>);
+      <div className="engine-input-footer">
+        {productSelect}
+        {renderModelPickers(node, edit, modelFields, fixedModel)}
+      </div>
+    </section>;
 
   return <>
     {directorTools}
-    <header className="workspace-header">{canvasHeading}</header>
+    <header className="workspace-header">
+      <div className="workspace-drag-fill" onPointerDown={startWindowDrag} aria-hidden="true" />
+      {canvasHeading}
+    </header>
     {!!plan?.nodes.length && <NavigationAction>
       <Button type="button" variant="primary" className="app-nav-primary"
         title={plan.awaitingStoryboard ? "生成镜头表" : "运行计划"} disabled={editingBusy}
@@ -2307,7 +2542,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
       </Button>
     </NavigationAction>}
     <ProductionCanvas key={board.id} board={board} display={display} selected={selected}
-      selectedDetail={nodeDetail}
+      selectedDetail={productPicker || inspectorPanel}
       onRenameArtifact={(nodeId, type, name) => setDraft(previous => {
         if (!type || !previous.plan?.nodes.some(node => node.id === nodeId && node.artifact === type)) return previous;
         return { ...previous, artifactNames: { ...previous.artifactNames,

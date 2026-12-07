@@ -12,7 +12,14 @@ export type DirectorAttachment =
   | DirectorNodeReference;
 type MentionRange = { range: Range; raw: string };
 export type DirectorMode = "auto" | "chat" | "orchestration" | "analysis";
+export type DirectorStrategy = "auto" | "fast" | "smart";
 export const directorModeLabels: Record<DirectorMode, string> = { auto: "自动", chat: "对话", orchestration: "编排", analysis: "重分析" };
+export const directorStrategyLabels: Record<DirectorStrategy, string> = { auto: "自动", fast: "快速", smart: "智能" };
+const strategyOptions = [
+  ["auto", "本地快路径 + 模型兜底"],
+  ["fast", "只走本地规则 · 快、零模型费用"],
+  ["smart", "任务优先交给模型理解"],
+] as const;
 const modeOptions = [
   ["auto", "按消息选择处理模式"],
   ["chat", "快模型 · 只读 · 350 tokens"],
@@ -57,13 +64,14 @@ function MenuOption({ children, onClick, selected }: { children: ReactNode; onCl
 const unconfigured = { id: "", title: "未配置云端模型", provider: "默认" };
 
 export function DirectorComposer({ value, mentionRef, onMentionActive, onChange, onSend, onStop, onUpload, onImportScript, onAttachmentLimit,
-  onRemove, mode, onMode, models, modelId, onModel, effort, onEffort, attachments, nodes, disabled,
+  onRemove, mode, onMode, strategy, onStrategy, models, modelId, onModel, effort, onEffort, attachments, nodes, disabled,
   thinking, uploading, selectedId, picking, onStartPick, onCancelPick, onLocateNode }: {
   value: DirectorInputPart[]; onChange: (parts: DirectorInputPart[]) => void;
   mentionRef: Ref<DirectorMentionHandle>; onMentionActive: (active: boolean) => void;
-  onSend: () => void; onStop: () => void; onUpload: (files: File[]) => void; onImportScript: () => void;
+  onSend: () => void; onStop: () => void; onUpload: (files: File[]) => void; onImportScript: (script?: string) => void;
   onAttachmentLimit: () => void; onRemove: (index: number) => void;
-  mode: DirectorMode; onMode: (mode: DirectorMode) => void; models: CanvasModelChoice[]; modelId: string;
+  mode: DirectorMode; onMode: (mode: DirectorMode) => void;
+  strategy: DirectorStrategy; onStrategy: (strategy: DirectorStrategy) => void; models: CanvasModelChoice[]; modelId: string;
   onModel: (model: string) => void; effort: Effort; onEffort: (effort: Effort) => void;
   attachments: DirectorAttachment[]; nodes: EngineNode[]; disabled: boolean; thinking: boolean; uploading: boolean;
   selectedId?: string | null; picking: boolean; onStartPick: (pick: (node: EngineNode) => void) => void;
@@ -251,13 +259,20 @@ export function DirectorComposer({ value, mentionRef, onMentionActive, onChange,
           {close => <>
             <MenuOption onClick={() => { close(); files.current?.click(); }}><Paperclip size={16} /><span>上传文件</span></MenuOption>
             {!!nodes.length && <MenuOption onClick={() => { close(); onStartPick(node => insertNode(node)); }}><MousePointer2 size={16} /><span>引用画布节点</span></MenuOption>}
-            <MenuOption onClick={() => { close(); onImportScript(); }}><FileText size={16} /><span>导入剧本并编排</span></MenuOption>
+            <MenuOption onClick={() => { close(); onImportScript(attachments.filter(item => item.kind === "text")
+              .map(item => item.text).join("\n\n")); }}><FileText size={16} /><span>导入剧本并编排</span></MenuOption>
           </>}
         </ComposerMenu>
         <ComposerMenu label="小导处理模式" disabled={locked}
           trigger={<><span>{directorModeLabels[mode]}</span><ChevronDown size={13} /></>}>
           {close => modeOptions.map(([key, detail]) => <MenuOption key={key} selected={mode === key} onClick={() => { onMode(key); close(); }}>
             <span>{directorModeLabels[key]}<small>{detail}</small></span>
+          </MenuOption>)}
+        </ComposerMenu>
+        <ComposerMenu label="执行策略" disabled={locked}
+          trigger={<><span>{directorStrategyLabels[strategy]}</span><ChevronDown size={13} /></>}>
+          {close => strategyOptions.map(([key, detail]) => <MenuOption key={key} selected={strategy === key} onClick={() => { onStrategy(key); close(); }}>
+            <span>{directorStrategyLabels[key]}<small>{detail}</small></span>
           </MenuOption>)}
         </ComposerMenu>
       </div>

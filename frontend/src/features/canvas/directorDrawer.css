@@ -301,3 +301,218 @@
 .director-inline-reference .director-reference-link { display: block; max-width: min(180px, 37vw); }
 .director-inline-reference .director-reference-remove { font-size: 15px; line-height: 1; }
 .canvas-surface[data-picking-reference] .react-flow__node-production { cursor: crosshair; }
+
+/* 对话可复制（2026-12-06）：正文可选中，悬停出现单条复制按钮；顶部可整段复制。 */
+.director-thread { user-select: text; }
+.director-bubble { position: relative; }
+.director-copy {
+  position: absolute; top: 4px; right: 4px;
+  display: grid; place-items: center; width: 24px; height: 24px;
+  border: 0; border-radius: 6px; background: transparent; color: inherit;
+  opacity: 0; cursor: pointer;
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+.director-bubble:hover .director-copy, .director-copy:focus-visible { opacity: .72; }
+.director-copy:hover { opacity: 1; background: #ffffff1f; }
+.director-bubble--assistant .director-copy { color: var(--director-muted); }
+.director-bubble--assistant .director-copy:hover { background: #00000012; }
+.director-bubble--user .director-copy { color: #ffffff; }
+@media (hover: none) { .director-copy { opacity: .6; } }
+
+/* 对话样式 v2（2026-12-06）：截图同款 —— 气泡在左/右，时间与复制按钮放气泡下方。 */
+.director-message { display: grid; gap: 6px; max-width: 90%; min-width: 0; align-self: flex-start; }
+.director-message--user { align-self: flex-end; justify-items: end; }
+.director-message > .director-bubble { max-width: 100%; }
+.director-bubble { max-width: 100%; }
+.director-bubble--assistant { background: #e8edf7; }
+.director-message-meta {
+  display: flex; align-items: center; gap: 10px;
+  padding-inline: 4px; color: #8a8f96; font-size: 12px; line-height: 1;
+}
+.director-message-meta time { font-variant-numeric: tabular-nums; letter-spacing: .01em; }
+.director-copy {
+  position: static; top: auto; right: auto;
+  display: grid; place-items: center; width: 18px; height: 18px; padding: 0;
+  border: 0; border-radius: 4px; background: transparent; color: #7c828a;
+  opacity: .8; cursor: pointer;
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+.director-copy:hover { opacity: 1; background: #00000012; }
+.director-message--user .director-message-meta { color: #8a8f96; }
+
+/* 对话配色 v3（2026-12-06）：对齐截图 —— 白底 + 浅蓝灰气泡。 */
+.director-drawer {
+  --director-paper: #ffffff;
+  --director-rule: #e7e9ee;
+  --director-inset: #e8edf7;
+}
+.director-bubble--assistant { background: #e8edf7; }
+
+/* 变更节点选择（2026-12-06）：确认卡里勾选要应用/重跑的节点，前置自动捆绑。 */
+.director-node-select { display: grid; gap: 4px; margin-top: 8px; max-height: 180px; overflow: auto; font-size: 12px; }
+.director-node-select > p { margin: 0 0 2px; color: var(--director-muted); }
+.director-node-select label { display: flex; align-items: center; gap: 6px; }
+.director-node-select input { width: auto; min-height: 0; accent-color: var(--director-ink); }
+.director-node-select small { color: var(--director-muted); }
+
+/* 对话轮次刻度（2026-12-06，重做）：右侧对话面板左侧，一条消息一个刻度，
+   小间距紧凑排列；当前消息短黑条，其余浅灰长条。 */
+.director-thread-wrap { position: relative; display: flex; min-height: 0; min-width: 0; overflow: hidden; }
+.director-thread-wrap > .director-thread { flex: 1; min-width: 0; padding-left: 42px; }
+.director-turn-nav {
+  position: absolute; left: 0; top: 14px; bottom: 14px; width: 26px;
+  display: flex; flex-direction: column; justify-content: flex-start; align-items: center;
+  gap: 8px; padding: 0; overflow-y: auto; scrollbar-width: none; z-index: 2;
+}
+.director-turn-nav::-webkit-scrollbar { display: none; }
+.director-turn-nav button {
+  position: relative; flex: none; width: 22px; height: 2px; padding: 0; border: 0;
+  border-radius: 2px; background: #d2d5da; cursor: pointer;
+  transition: width .12s, background .12s, height .12s;
+}
+.director-turn-nav button:hover { background: #9aa0a8; }
+.director-turn-nav button.is-active { width: 13px; height: 3px; background: #16171a; }
+.director-turn-nav button::after {
+  content: attr(data-preview); position: absolute; left: 20px; top: 50%; translate: 0 -50%;
+  width: max-content; max-width: 230px; padding: 7px 10px; border-radius: 9px;
+  background: #1c1d1f; color: #fff; font-size: 12px; line-height: 1.45;
+  white-space: normal; text-align: left; opacity: 0; pointer-events: none;
+  box-shadow: 0 6px 18px #04050844; z-index: 5; transition: opacity .12s;
+}
+.director-turn-nav button:hover::after, .director-turn-nav button:focus-visible::after { opacity: 1; }
+.director-drawer[data-view="compact"] .director-thread-wrap { display: block; overflow: visible; }
+.director-drawer[data-view="compact"] .director-thread-wrap > .director-thread { padding-left: 15px; }
+
+/* 2026-12-06：轮次刻度在左轨内垂直居中 */
+.director-turn-nav { justify-content: center; }
+
+/* 2026-12-06：刻度与左框、对话气泡都留出呼吸间距 */
+.director-turn-nav { left: 10px; width: 26px; }
+.director-turn-nav button::after { left: 24px; }
+.director-thread-wrap > .director-thread { padding-left: 60px; }
+.director-drawer[data-view="compact"] .director-thread-wrap > .director-thread { padding-left: 20px; }
+
+/* 2026-12-06：刻度预览改成白色卡片，只在鼠标悬停时出现，避免黑块被裁切 */
+.director-turn-nav button::after {
+  background: #ffffff; color: #1c1d1f; border: 1px solid #e3e5ea;
+  box-shadow: 0 8px 24px #0405081f;
+}
+.director-turn-nav button:focus-visible::after { opacity: 0; }
+
+/* 2026-12-06：整条左侧留白（含刻度与气泡之间）都可点击，无死区 */
+.director-turn-nav { left: 0; width: 60px; align-items: flex-start; padding: 0 0 0 12px; cursor: pointer; }
+
+/* 2026-12-06：恢复悬停预览卡片（白色卡片，显示该条摘要） */
+
+
+/* 2026-12-06：悬停预览改成“问题 + 回答”白卡，压在对话之上且不被裁切 */
+.director-thread { position: relative; z-index: 1; }
+.director-turn-nav { z-index: 20; overflow: visible; }
+.director-turn-nav button::after { display: none !important; }
+.director-turn-nav button { position: relative; overflow: visible; }
+.director-turn-preview {
+  display: none; position: absolute; left: calc(100% + 16px); top: 50%; translate: 0 -50%;
+  width: min(280px, 42vw); padding: 10px 12px; border-radius: 10px;
+  background: #fff; border: 1px solid #e3e5ea; box-shadow: 0 10px 26px #04050824;
+  color: #1c1d1f; text-align: left; white-space: normal; z-index: 40;
+}
+.director-turn-nav button:hover .director-turn-preview,
+.director-turn-nav button:focus-visible .director-turn-preview { display: block; }
+.director-turn-preview b {
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  font-size: 13.5px; font-weight: 650; line-height: 1.45; margin-bottom: 4px;
+}
+.director-turn-preview span {
+  display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden;
+  color: #7c828a; font-size: 12.5px; line-height: 1.55;
+}
+
+/* 2026-12-07：轮次导航改成“按键占满整行、刻度只做提示”。
+   每条消息占满左侧导航的纵向一条，点任意位置都明确落到这一条；
+   短横线只是视觉刻度，不再承担点击命中区。 */
+.director-turn-nav {
+  left: 0; width: 60px; padding: 0; gap: 0;
+  align-items: stretch; justify-content: flex-start;
+}
+.director-turn-nav button {
+  flex: 1 1 0; width: 100%; height: auto; min-height: 12px;
+  display: flex; align-items: center; justify-content: flex-start;
+  padding: 0 0 0 12px; border: 0; border-radius: 4px;
+  background: transparent; cursor: pointer;
+}
+.director-turn-nav button::before {
+  content: ""; width: 22px; height: 2px; border-radius: 2px;
+  background: #d2d5da; transition: width .12s, height .12s, background .12s;
+}
+.director-turn-nav button:hover { background: #ffffff08; }
+.director-turn-nav button:hover::before { background: #9aa0a8; }
+.director-turn-nav button.is-active { background: transparent; }
+.director-turn-nav button.is-active::before { width: 13px; height: 3px; background: #16171a; }
+.director-turn-nav button:focus-visible { outline: 1px solid #16171a44; outline-offset: -2px; }
+
+/* 2026-12-07：轮次导航固定占中间 60%，刻度紧凑排列；
+   超出时用滚轮滚动，不显示滚动条。按钮仍然是整行点击区，刻度只是提示。 */
+.director-turn-nav {
+  top: 20%; bottom: 20%; min-height: 120px;
+  left: 0; width: 60px; padding: 0; gap: 2px;
+  align-items: stretch; justify-content: flex-start;
+  overflow-y: auto; overflow-x: hidden;
+  scrollbar-width: none; -ms-overflow-style: none;
+  overscroll-behavior: contain;
+}
+.director-turn-nav::-webkit-scrollbar { width: 0; height: 0; display: none; }
+.director-turn-nav button {
+  flex: 0 0 22px; width: 100%; height: 22px; min-height: 22px;
+  display: flex; align-items: center; justify-content: flex-start;
+  padding: 0 0 0 12px; border: 0; border-radius: 4px;
+  background: transparent; cursor: pointer;
+}
+.director-turn-nav button::before {
+  content: ""; width: 22px; height: 2px; border-radius: 2px;
+  background: #d2d5da; transition: width .12s, height .12s, background .12s;
+}
+.director-turn-nav button:hover { background: #16171a0a; }
+.director-turn-nav button:hover::before { background: #9aa0a8; }
+.director-turn-nav button.is-active { background: transparent; }
+.director-turn-nav button.is-active::before { width: 13px; height: 3px; background: #16171a; }
+.director-turn-nav button:focus-visible { outline: 1px solid #16171a44; outline-offset: -2px; }
+.director-turn-card {
+  position: fixed; z-index: 120; translate: 0 -50%;
+  width: min(280px, 42vw); padding: 10px 12px; border-radius: 10px;
+  background: #fff; color: #1c1d1f; border: 1px solid #e3e5ea;
+  box-shadow: 0 10px 26px #04050824; text-align: left; white-space: normal;
+  pointer-events: none; font-size: 12px; line-height: 1.45;
+}
+.director-turn-card b { display: block; margin-bottom: 3px; font-weight: 600; }
+.director-turn-card span { display: block; color: #61656b; }
+
+/* 2026-12-07：导航先按紧凑间隔排；轮次变多时容器从中间向上下自然长高，
+   最多长到中间 60%，超过后才出现滚轮滚动（仍然不显示滚动条）。 */
+.director-turn-nav {
+  top: 50%; bottom: auto; height: auto; min-height: 0; max-height: 60%;
+  transform: translateY(-50%);
+}
+
+/* 修正：当前轮次按钮仍保持整行尺寸，只让刻度变短；
+   预览卡回到 thread-wrap 内绝对定位，避免 fixed 被抽屉的 translate 容器影响。 */
+.director-turn-nav button.is-active {
+  width: 100%; height: 22px; min-height: 22px;
+}
+.director-turn-card {
+  position: absolute; left: 70px; z-index: 120; translate: 0 -50%;
+}
+
+/* 2026-12-07：不要悬停大底色/阴影；悬停只让刻度变短、变深。 */
+.director-turn-nav button:hover,
+.director-turn-nav button:focus-visible,
+.director-turn-nav button.is-active {
+  background: transparent;
+  box-shadow: none;
+  outline: none;
+}
+.director-turn-nav button:hover::before {
+  width: 15px; height: 3px; background: #7c828b;
+}
+.director-turn-nav button.is-active::before {
+  width: 13px; height: 3px; background: #16171a;
+}

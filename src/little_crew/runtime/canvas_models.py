@@ -125,9 +125,51 @@ def registered_video_backend(selection: str):
     raise ValueError("此视频模型已移除或没有可用的画布通道")
 
 
+PLATFORM_MIN_DURATION_S = 4.0
+#: **仅用于识别不了模型时长的情况**：回退 4–15s。识别到的模型按它自己的
+#: 最短/最长，不再套平台范围（模型最短可以是 3s 等）。
+FALLBACK_DURATION_S = (4.0, 15.0)
+#: 云端 88api 请求会把时长向上取整并下限 4s（`video_88api._request_body`）。
+CLOUD_MIN_DURATION_S = 4.0
+
+
+def video_duration_range(model) -> tuple[float, float]:
+    """某个视频模型的**可用时长区间**（秒）。
+
+    规则（2026-12-06 最终版）：模型识别到就完全按模型自己的最短/最长，
+    **不套平台 4–15 范围**（例如模型最短 3s，区间就是 3–X）；只有模型完全
+    识别不了时才回退 4–15s。
+    """
+    from little_crew.runtime.video_88api import PROFILES
+
+    model_id = str(getattr(model, "model_id", ""))
+    capability = getattr(model, "capability", None)
+    declared_lo = getattr(capability, "min_duration_s", None)
+    declared_hi = getattr(capability, "max_duration_s", None)
+    profile = PROFILES.get(model_id)
+    native_hi = float(profile[0]) if profile else None
+    if declared_lo is None and declared_hi is None and native_hi is None:
+        return FALLBACK_DURATION_S
+    limits_hi = [float(value) for value in (declared_hi, native_hi) if value]
+    if not limits_hi:
+        return FALLBACK_DURATION_S
+    hi = min(limits_hi)
+    lo = float(declared_lo) if declared_lo is not None else float(CLOUD_MIN_DURATION_S if profile else 1.0)
+    if hi < lo:
+        return FALLBACK_DURATION_S
+    return lo, hi
+
+
+def video_duration_limit(model) -> float | None:
+    """单段上限；识别不了时回退范围的上限。"""
+    return video_duration_range(model)[1]
+
+
 def registered_video_choices() -> list[dict]:
     return [{"id": REGISTRY_VIDEO + model.model_id, "title": model.display_name,
              **canvas_model_names(model, backend), "videoModes": modes,
+             "minDurationS": video_duration_range(model)[0],
+             "maxDurationS": video_duration_range(model)[1],
              "configured": bool(backend.api_key_env and env_value(backend.api_key_env))}
             for model, backend, modes in _video_backends()]
 

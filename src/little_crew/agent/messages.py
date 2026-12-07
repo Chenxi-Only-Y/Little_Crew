@@ -920,6 +920,28 @@ class Shot(Message):
     shot_size: str = "medium"
     #: 相机运动模板名
     camera_movement: str = "static"
+    #: 机位角度（平视/俯拍/仰拍/过肩/主观等）
+    camera_angle: str = "eye_level"
+    #: 特殊镜头（长镜头/手持/子弹时间等），空表示普通镜头
+    special: str = ""
+    #: 动态幅度 small / medium / large
+    motion_amplitude: str = "medium"
+    #: 与下一镜的转场：cut / fade / dissolve / match_cut / jump_cut / wipe
+    transition: str = "cut"
+    #: 是否在动作过程中切镜
+    cut_on_action: bool = False
+    #: 角度数值（0 平视 / 45 俯拍 / 90 大俯拍等）
+    angle_deg: float = 0.0
+    #: 焦距 mm
+    lens_mm: int = 50
+    #: 灯光预设（front/side_45/rembrandt_45/backlit/top/bottom）
+    lighting: str = ""
+    #: 色彩预设（warm_gold/neutral/cool_cyan/premium_gray/ink_cyan/blood_red）
+    color_preset: str = ""
+    #: 画风预设
+    style_preset: str = ""
+    #: 运镜组合公式
+    camera_recipe: str = ""
     #: 动作模板名
     action: str = "stand"
     duration_sec: float = 5.0
@@ -936,6 +958,17 @@ class Shot(Message):
             "sceneId": self.scene_id,
             "shotSize": self.shot_size,
             "cameraMovement": self.camera_movement,
+            "cameraAngle": self.camera_angle,
+            "special": self.special,
+            "motionAmplitude": self.motion_amplitude,
+            "transition": self.transition,
+            "cutOnAction": self.cut_on_action,
+            "angleDeg": self.angle_deg,
+            "lensMm": self.lens_mm,
+            "lighting": self.lighting,
+            "colorPreset": self.color_preset,
+            "stylePreset": self.style_preset,
+            "cameraRecipe": self.camera_recipe,
             "action": self.action,
             "durationSec": self.duration_sec,
             "characters": list(self.characters),
@@ -971,8 +1004,12 @@ class ShotList(Message):
         return d
 
 
-#: 单镜时长硬上限（秒）。本机 H3 实测 12 秒必 OOM，10 秒是安全上限。
-MAX_SHOT_SECONDS = 10.0
+#: 单镜时长范围（秒）。2026-12-06 起：平台只设最短 4 秒，**上限不封顶**，
+#: 由所选视频模型自己的能力决定（本机 H3 10s、wan2.2 5.04s、云端 seedance 30s…）。
+#: 镜头表生成时尚未选模型，按 4–30s（已接入模型上限的最大值）排期；到视频阶段
+#: 再按具体模型范围校验。
+MIN_SHOT_SECONDS = 4.0
+MAX_SHOT_SECONDS = 30.0
 
 #: 单个镜头同框角色的上限。
 #:

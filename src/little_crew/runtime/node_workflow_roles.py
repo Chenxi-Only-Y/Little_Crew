@@ -34,7 +34,7 @@ from little_crew.agent.shot_direction import (
 from little_crew.ir.canonical import content_hash
 from little_crew.ir.image_request import image_request_ir, validate_prop_bindings
 from little_crew.runtime import music_bed
-from little_crew.runtime.canvas_models import REFERENCE_PROMPT_PRODUCTS, REGISTRY_VIDEO, local_video_reference_error, registered_video_backend
+from little_crew.runtime.canvas_models import REFERENCE_PROMPT_PRODUCTS, REGISTRY_VIDEO, local_video_reference_error, registered_video_backend, video_duration_range
 from little_crew.runtime.node_workflow_media import (
     DEMO_FRAMES, assemble_clips, camera_payload, ffmpeg_run, frame_path, media_path, publish_image,
     publish_media, render_reference_clip, render_references, sample_video_frames, uploaded_images,
@@ -162,8 +162,15 @@ class RoleRun:
         return self.render_image(request)
 
     def image_prompt(self, prompt: str) -> str:
+        from little_crew.ir.visual_language import visual_bible_text
+
+        bible = self.node.get("visualBible") if isinstance(self.node.get("visualBible"), dict) else {}
+        style = self.params.get("stylePreset") or bible.get("stylePreset", "")
+        lighting = self.params.get("lighting") or bible.get("lighting", "")
+        color = self.params.get("colorPreset") or bible.get("colorPreset", "")
+        visual = visual_bible_text(style, lighting, color)
         return "\n".join(dict.fromkeys(part for part in (
-            prompt, self.node.get("sourceText", ""), self.params.get("prompt", "").strip(),
+            prompt, visual, self.node.get("sourceText", ""), self.params.get("prompt", "").strip(),
         ) if part))
 
     def reference_image(self) -> Path | None:
@@ -754,7 +761,8 @@ def _storyboard(run: RoleRun) -> Any:
         run.payload["scene.subjects"] = [sheet["name"] for sheet in sheets]
     llm_options = {
         "plan": run.payload.get("episode.plan"), "lighting": run.payload.get("lighting.plan"),
-        "art": run.payload.get("art.bible"), "strict_schema": bool(run.node.get("engine")),
+        "art": run.payload.get("art.bible"), "visual": run.node.get("visualBible"),
+        "strict_schema": bool(run.node.get("engine")),
     }
     if capacity := run.node.get("storyboardCapacity"):
         llm_options["max_shots"] = capacity
@@ -1138,7 +1146,10 @@ def _camera(run: RoleRun) -> dict:
         duration = shot.get("durationSec") or 2
         seconds = run.node.get("seconds", duration if run.node.get("shotIdentity") else min(6, duration))
         fps = run.node.get("fps", 24)
-    identity = {"shotId": shot["shotId"], "sceneId": shot["sceneId"], "shotNumber": shot_number} if shot else {"shotNumber": shot_number}
+    identity = {"shotId": shot["shotId"], "sceneId": shot["sceneId"], "shotNumber": shot_number,
+                "transition": shot.get("transition", "cut"), "cutOnAction": shot.get("cutOnAction", False),
+                "colorPreset": shot.get("colorPreset", ""),
+                "width": size[0], "height": size[1]} if shot else {"shotNumber": shot_number}
     backend = run.params.get("videoModel", "kenburns")
     cloud = backend.startswith(REGISTRY_VIDEO)
     reference = run.node.get("referenceVideo")
@@ -1190,6 +1201,10 @@ def _camera(run: RoleRun) -> dict:
     prompt_shot = {**shot}
     if movement:
         prompt_shot["cameraMovement"] = movement
+    bible = run.node.get("visualBible") if isinstance(run.node.get("visualBible"), dict) else {}
+    for key in ("stylePreset", "lighting", "colorPreset"):
+        if not prompt_shot.get(key):
+            prompt_shot[key] = run.params.get(key) or bible.get(key, "")
     original = "\n".join(dict.fromkeys(part for part in (
         shot.get("description"), run.node.get("sourceText"), run.params.get("prompt"),
     ) if part))
@@ -1202,6 +1217,11 @@ def _camera(run: RoleRun) -> dict:
         from little_crew.runtime.video_88api import render_video, validate_inputs
 
         model, connection, modes = registered_video_backend(backend)
+        duration_lo, duration_hi = video_duration_range(model)
+        if seconds < duration_lo - 1e-6 or seconds > duration_hi + 1e-6:
+            raise ValueError(
+                f"{model.display_name} 单段时长范围 {duration_lo:g}–{duration_hi:g}s"
+                f"（模型自身范围），当前镜头 {seconds:g}s；请调整镜头时长或拆分。")
         validate_inputs(model.display_name, modes, has_images=bool(images), has_video=bool(reference))
         if not images and not reference and not original.strip():
             raise ValueError("请填写镜头描述，或接入首帧、分镜表")
@@ -1374,7 +1394,9 @@ def _post_production(run: RoleRun) -> dict:
         return assemble_clips(run.directory(encode=True), run.ffmpeg, run.payload["shot.video"],
                               run.payload.get("shot.music"), run.payload.get("shot.voice"),
                               (run.payload.get("post.plan") or {}).get("bgm"),
-                              transition=str(run.params.get("transition") or ""))
+                              transition=str(run.params.get("transition") or ""),
+                              color_preset=str(run.params.get("colorPreset")
+                                               or (run.node.get("visualBible") or {}).get("colorPreset", "")))
     if not run.payload.get("shot.list") or not run.payload.get("script.final"):
         raise ValueError("后期方案需要连接镜头表和终稿剧本")
     run.payload["shot.list"] = run.payload["shot.list"].shots

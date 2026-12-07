@@ -50,7 +50,7 @@ def _scene_id(scene) -> str:
 
 
 def per_scene(orch, draft, *, retries: int = 1, progress=None,
-              parallel: bool = False, subjects=()) -> dict:
+              parallel: bool = False, subjects=(), cancel=None) -> dict:
     """逐场生成并合并。返回 `{ok, shots, shotsByScene, scenes, scenesCovered, failed, reason}`。"""
     from little_crew.agent.messages import Shot, ShotList
 
@@ -67,6 +67,8 @@ def per_scene(orch, draft, *, retries: int = 1, progress=None,
     def _one(sc):
         """取单场镜头。返回 (sceneId, shots, error)。"""
         sid = _scene_id(sc)
+        if cancel is not None and cancel():
+            return sid, [], "已取消"
         got: list[Any] = []
         err = ""
         for attempt in range(1 + max(0, int(retries))):
@@ -103,6 +105,7 @@ def per_scene(orch, draft, *, retries: int = 1, progress=None,
     merged: list[Any] = []
     by_scene: dict[str, int] = {}
     failed: list[dict] = []
+    cancelled = False
     # 并发（2026-11-11）：8 场分镜是 8 次**独立**的云端调用，串行纯属浪费。
     # 用线程池（I/O 密集），结果按场次顺序合并；任一场 0 镜 -> 整体失败（语义不变）。
     if parallel and len(scenes) > 1 and hasattr(orch, "invoke_payload"):
@@ -119,6 +122,9 @@ def per_scene(orch, draft, *, retries: int = 1, progress=None,
         except Exception:                                     # noqa: BLE001
             results = [_one(sc) for sc in scenes]
         for sid, got, err in results:
+            if err == "已取消":
+                cancelled = True
+                break
             if not got:
                 failed.append({"sceneId": sid, "error": err or "0 镜"})
                 if progress:
@@ -130,6 +136,9 @@ def per_scene(orch, draft, *, retries: int = 1, progress=None,
                 progress(sid, len(got))
     else:
         for sc in scenes:
+            if cancel is not None and cancel():
+                cancelled = True
+                break
             sid = _scene_id(sc)
             got: list[Any] = []
             err = ""
@@ -157,6 +166,11 @@ def per_scene(orch, draft, *, retries: int = 1, progress=None,
             by_scene[sid] = len(got)
             if progress:
                 progress(sid, len(got))
+
+    if cancelled:
+        return {"ok": False, "shots": merged, "shotsByScene": by_scene,
+                "scenes": len(scenes), "scenesCovered": len(by_scene),
+                "failed": failed, "cancelled": True, "reason": "任务已取消"}
 
     if failed:
         return {"ok": False, "shots": merged, "shotsByScene": by_scene,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from little_crew.runtime import process_runner
+
 import base64
 import binascii
 import math
@@ -76,7 +78,7 @@ def validate_timeline(value: Any) -> None:
 
 
 def _probe(ffmpeg: str, path: Path, *, formats: str) -> tuple[float, bool, bool]:
-    result = subprocess.run([ffmpeg, "-hide_banner", "-nostdin", "-format_whitelist", formats, "-i", str(path)],
+    result = process_runner.run([ffmpeg, "-hide_banner", "-nostdin", "-format_whitelist", formats, "-i", str(path)],
                             capture_output=True, text=True, errors="replace", timeout=12, check=False)
     details = result.stderr
     match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", details)
@@ -219,3 +221,4 @@ def render_timeline(root: Path, ffmpeg: str, value: dict) -> dict:
         return {"video": publish_media(root, output, ".mp4"), "fps": 24, "seconds": seconds,
                 "clipCount": len(timeline), "timeline": timeline, "ratio": value["ratio"],
                 "audioTracks": ["source", *sorted(audio_tracks)]}
+

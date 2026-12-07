@@ -7,6 +7,7 @@ import { Home } from "./app/home/Home";
 import { AppNavigation, directorSurfaceHref, directorView, isDirectorLocation, openWorkspaceLocation, replaceWorkspaceLocation,
   useWorkspaceLocation, workspaceDirectorHref } from "./app/AppNavigation";
 import { NavigationActionHost } from "./app/NavigationAction";
+import { CustomSelectLayer } from "./shared/ui/CustomSelectLayer";
 import { DirectorCompanion } from "./app/DirectorCompanion";
 import "@aora-bot/react/styles.css";
 import "./shared/theme/styles.css";
@@ -46,6 +47,7 @@ function App() {
 
   return <NavigationActionHost.Provider value={actionHost}>
     <AppNavigation actionHostRef={setActionHost} />
+    <CustomSelectLayer />
     {!workspaceVisible && !settingsVisible && <Home />}
     {settingsVisible && <Suspense fallback={<p className="workspace-loading" role="status">正在打开设置…</p>}><Settings /></Suspense>}
     {(workspaceVisible || directorOpen) && <Suspense fallback={<p className="workspace-loading" role="status">正在加载项目…</p>}>
@@ -61,3 +63,4 @@ function App() {
 const root = document.getElementById("root");
 if (!root) throw new Error("工作台根元素缺失");
 createRoot(root).render(<QueryClientProvider client={queryClient}><App /></QueryClientProvider>);
+

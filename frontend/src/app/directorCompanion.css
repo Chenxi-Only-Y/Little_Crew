@@ -39,7 +39,7 @@
   position: fixed;
   z-index: 30;
   inset: calc(var(--lc-top-capsule-inset) + var(--lc-nav-height) + 12px) 0 0 auto;
-  width: clamp(350px, 32vw, 530px);
+  width: clamp(380px, 38vw, 640px);
 }
 .workspace-director-dock[data-view="compact"] {
   inset: auto auto var(--director-compact-bottom) 50%;

@@ -363,14 +363,35 @@ def timed_beats(shot: Mapping[str, Any], seconds: float) -> list[dict]:
 
 
 def video_prompt(original: str, shot: Mapping[str, Any], *, seconds: float, native_audio: bool = False) -> str:
-    from little_crew.ir.shot_lexicon import move_prompt
+    from little_crew.ir.shot_lexicon import amplitude_prompt, angle_prompt, move_prompt, special_prompt
+    from little_crew.ir.visual_language import (
+        color_fragment, lighting_fragment, recipe_fragment, style_fragment,
+    )
 
     direction = shot.get("direction") or {}
     lines = [original, f"【本镜 {seconds:g} 秒】", VIDEO_RULES]
     if props := shot_prop_refs(shot):
         lines.append("维持首帧中这些道具的形制与材质，按剧情动作改变状态：" + "、".join(row["prop"] for row in props))
+    if angle := shot.get("cameraAngle"):
+        lines.append("机位角度：" + angle_prompt(angle, language="zh"))
+    if shot.get("angleDeg") not in (None, ""):
+        lines.append(f"角度数值：{float(shot['angleDeg']):g}°")
+    if shot.get("lensMm") not in (None, ""):
+        lines.append(f"焦距：{int(shot['lensMm'])}mm")
+    if lighting := shot.get("lighting"):
+        lines.append("灯光：" + lighting_fragment(lighting))
+    if color := shot.get("colorPreset"):
+        lines.append("色彩：" + color_fragment(color))
+    if style := shot.get("stylePreset"):
+        lines.append("画风：" + style_fragment(style))
+    if recipe := shot.get("cameraRecipe"):
+        lines.append("运镜组合：" + recipe_fragment(recipe))
     if move := shot.get("cameraMovement"):
         lines.append("主运镜：" + move_prompt(move, language="zh"))
+    if special := shot.get("special"):
+        lines.append("特殊镜头：" + special_prompt(special, language="zh"))
+    if amplitude := shot.get("motionAmplitude"):
+        lines.append("动态幅度：" + amplitude_prompt(amplitude, language="zh"))
     if direction.get("startState"):
         lines.append("起始状态：" + direction["startState"])
     for beat in timed_beats(shot, seconds):
