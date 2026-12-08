@@ -50,7 +50,11 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
+import tempfile
+import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -284,6 +288,7 @@ class ContentCache:
     def __init__(self, root: str | os.PathLike[str]) -> None:
         self.root = Path(root)
         self.stats = CacheStats()
+        self._lock = threading.RLock()
         for tier in CacheTier:
             (self.root / tier.value).mkdir(parents=True, exist_ok=True)
 
@@ -396,7 +401,6 @@ class ContentCache:
         key = (self.key_t3(condition_fingerprint) if tier is CacheTier.T3
                else self.key_t1(ir_hash, catalog_hash or "", rule_version or ""))
         d = self.dir_for(key)
-        tmp = d.with_name(d.name + f".tmp{os.getpid()}")
 
         prov: dict[str, Any] = {"irHash": ir_hash, "graphHash": graph_hash}
         if catalog_hash:
@@ -413,49 +417,70 @@ class ContentCache:
             render_seconds=float(render_seconds),
         )
 
-        if tmp.exists():
-            shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir(parents=True, exist_ok=True)
-        try:
-            for name, blob in artifacts.items():
-                p = tmp / name
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_bytes(blob)
-            (tmp / "meta.json").write_text(
-                json.dumps(entry.as_dict(), ensure_ascii=False, indent=1),
-                encoding="utf-8")
-            if d.exists():
-                shutil.rmtree(d, ignore_errors=True)
-            tmp.replace(d)
-        except Exception:
-            shutil.rmtree(tmp, ignore_errors=True)
-            raise
+        with self._lock:
+            d.parent.mkdir(parents=True, exist_ok=True)
+            tmp = Path(tempfile.mkdtemp(prefix=f"{d.name}.tmp.", dir=d.parent))
+            tmp_root = tmp.resolve()
+            try:
+                for name, blob in artifacts.items():
+                    if not name or os.path.isabs(name):
+                        raise ValueError(f"非法缓存产物名: {name!r}")
+                    p = (tmp / name).resolve()
+                    if not p.is_relative_to(tmp_root) or p == tmp_root:
+                        raise ValueError(f"缓存产物名越界: {name!r}")
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(blob)
+                (tmp / "meta.json").write_text(
+                    json.dumps(entry.as_dict(), ensure_ascii=False, indent=1),
+                    encoding="utf-8")
+                self._swap_dir(tmp, d)
+            except Exception:
+                shutil.rmtree(tmp, ignore_errors=True)
+                raise
 
-        # 同步写一份 T2 别名。
-        #
-        # ⚠️ 这里的条件是 ``catalog_hash is not None`` **曾经是个缺陷**：
-        # 调用方若只传 ``ir_hash``（常见于"还没编译、只有语义指纹"的场景），
-        # ``store`` 会走 ``key_t1(ir_hash, "", "")`` 写出一条 T1 条目 ——
-        # 而 ``lookup(ir_hash=…)`` 查的是 **T2** 键，两者**永远碰不上**。
-        # 表现就是"明明写进去了，重跑却从不命中"。
-        #
-        # 修正：只要写的是 T1，就同时写 T2 别名（硬链接，不额外占盘）。
-        # **写入与查找必须用同一套键约定** —— 这是缓存最基本的自洽性。
-        if tier is CacheTier.T1:
-            self._write_t2_alias(ir_hash, entry)
+            if tier is CacheTier.T1:
+                self._write_t2_alias(ir_hash, entry)
         return entry
 
+    @staticmethod
+    def _swap_dir(src_tmp: Path, dst: Path) -> None:
+        """先移走旧目录到备份名再替换；失败时恢复旧目录。"""
+        backup: Path | None = None
+        if dst.exists():
+            backup = dst.with_name(f"{dst.name}.bak.{uuid.uuid4().hex[:8]}")
+            dst.replace(backup)
+        try:
+            src_tmp.replace(dst)
+        except Exception:
+            if backup is not None and backup.exists() and not dst.exists():
+                try:
+                    backup.replace(dst)
+                except OSError as restore_err:
+                    sys.stderr.write(f"[cache] restore backup failed for {dst}: {restore_err}\n")
+            raise
+        if backup is not None:
+            shutil.rmtree(backup, ignore_errors=True)
+
+    @staticmethod
+    def _t2_healthy(d2: Path) -> bool:
+        meta = d2 / "meta.json"
+        if not meta.is_file():
+            return False
+        try:
+            e = CacheEntry.from_dict(json.loads(meta.read_text(encoding="utf-8")))
+            return all((d2 / a).is_file() for a in e.artifacts)
+        except Exception:                                     # noqa: BLE001
+            return False
+
     def _write_t2_alias(self, ir_hash: str, entry: CacheEntry) -> None:
-        """写 T2 别名条目（产物用硬链接，避免翻倍占盘）。"""
+        """写 T2 别名条目（产物用硬链接，避免翻倍占盘；若旧 T2 损坏则刷新）。"""
         key2 = self.key_t2(ir_hash)
         d2 = self.dir_for(key2)
-        if d2.exists():
+        if d2.exists() and self._t2_healthy(d2):
             return
-        tmp = d2.with_name(d2.name + f".tmp{os.getpid()}")
+        d2.parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(tempfile.mkdtemp(prefix=f"{d2.name}.tmp.", dir=d2.parent))
         src = self.dir_for(entry.key)
-        if tmp.exists():
-            shutil.rmtree(tmp, ignore_errors=True)
-        tmp.mkdir(parents=True, exist_ok=True)
         try:
             for name in entry.artifacts:
                 s, t = src / name, tmp / name
@@ -473,7 +498,7 @@ class ContentCache:
             (tmp / "meta.json").write_text(
                 json.dumps(e2.as_dict(), ensure_ascii=False, indent=1),
                 encoding="utf-8")
-            tmp.replace(d2)
+            self._swap_dir(tmp, d2)
         except Exception:
             shutil.rmtree(tmp, ignore_errors=True)
 

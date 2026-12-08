@@ -100,6 +100,21 @@ def insecure_context() -> ssl.SSLContext:
     return ctx
 
 
+def _is_tls_handshake_cert_error(exc: Exception) -> bool:
+    """Only retry TLS certificate/handshake failures before the request body is sent."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    reason = getattr(exc, "reason", None)
+    if isinstance(exc, ssl.SSLCertVerificationError) or isinstance(reason, ssl.SSLCertVerificationError):
+        return True
+    if isinstance(exc, (ssl.SSLError, urllib.error.URLError)):
+        msg = str(exc).lower()
+        if "unexpected_eof" in msg or "eof occurred" in msg:
+            return False
+        return "certificate verify failed" in msg or (isinstance(exc, ssl.SSLError) and "handshake" in msg)
+    return False
+
+
 def urlopen(request: Any, *, timeout: float | None = None,
             insecure: bool = False) -> Any:
     """等价 `urllib.request.urlopen`，但尊重上面的 TLS 策略。
@@ -112,7 +127,8 @@ def urlopen(request: Any, *, timeout: float | None = None,
     两次都失败才抛 —— **不静默降级为不校验**。
     """
     authorize = _REQUEST_BUDGET.get()
-    if authorize is not None and getattr(request, "get_method", lambda: "GET")() == "POST":
+    method = str(getattr(request, "get_method", lambda: "GET")() or "GET").upper()
+    if authorize is not None and method in ("POST", "PUT", "PATCH"):
         authorize(request)
     ctx = insecure_context() if insecure else ssl_context()
     last: Exception | None = None
@@ -122,23 +138,21 @@ def urlopen(request: Any, *, timeout: float | None = None,
                 return urllib.request.urlopen(request, timeout=timeout)  # noqa: S310
             return urllib.request.urlopen(request, timeout=timeout, context=ctx)  # noqa: S310
         except Exception as exc:                            # noqa: BLE001
-            msg = str(exc).lower()
-            if attempt == 1 and ("certificate verify failed" in msg
-                                 or "[ssl:" in msg):
+            if attempt == 1 and _is_tls_handshake_cert_error(exc):
                 last = exc
                 continue
             raise
     raise last if last is not None else RuntimeError("urlopen 失败")
 
 
-def read_text(url: str, *, timeout: float | None = 30) -> str:
+def read_text(url: str, *, timeout: float | None = 30, insecure: bool = False) -> str:
     """GET 一个 URL 并解码成文本。"""
     req = urllib.request.Request(url, headers={"User-Agent": "little-crew/1"})
-    with urlopen(req, timeout=timeout) as resp:              # noqa: S310
+    with urlopen(req, timeout=timeout, insecure=insecure) as resp:  # noqa: S310
         return resp.read().decode("utf-8", errors="replace")
 
 
-def download(url: str, dest: Any, *, timeout: float | None = 120) -> int:
+def download(url: str, dest: Any, *, timeout: float | None = 120, insecure: bool = False) -> int:
     """下载文件到 `dest`（Path 或 str），返回字节数。"""
     from pathlib import Path
 
@@ -146,7 +160,7 @@ def download(url: str, dest: Any, *, timeout: float | None = 120) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(url, headers={"User-Agent": "little-crew/1"})
     n = 0
-    with urlopen(req, timeout=timeout) as resp, out.open("wb") as fh:  # noqa: S310
+    with urlopen(req, timeout=timeout, insecure=insecure) as resp, out.open("wb") as fh:  # noqa: S310
         while True:
             chunk = resp.read(1 << 16)
             if not chunk:
@@ -156,9 +170,13 @@ def download(url: str, dest: Any, *, timeout: float | None = 120) -> int:
     return n
 
 
+def _safe_disp_param(value: str) -> str:
+    return str(value).replace("\r", "").replace("\n", "").replace("\\", "\\\\").replace('"', '\\"')
+
+
 def post_multipart(url: str, fields: dict[str, str], files: dict[str, tuple[str, bytes]],
                    *, headers: dict[str, str] | None = None,
-                   timeout: float | None = 300) -> bytes:
+                   timeout: float | None = 300, insecure: bool = False) -> bytes:
     """POST `multipart/form-data`（零第三方依赖，手写边界）。
 
     `files` 形如 `{"image": ("ref.png", b"...")}`。
@@ -170,21 +188,27 @@ def post_multipart(url: str, fields: dict[str, str], files: dict[str, tuple[str,
     boundary = "----dsh" + uuid.uuid4().hex
 
     def _part(name: str, value: str) -> bytes:
-        return (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"'
+        safe_name = _safe_disp_param(name)
+        return (f'--{boundary}\r\nContent-Disposition: form-data; name="{safe_name}"'
                 f'\r\n\r\n{value}\r\n').encode("utf-8")
 
     body = b""
     for k, v in (fields or {}).items():
         body += _part(str(k), str(v))
     for name, (filename, data) in (files or {}).items():
-        hdr = (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"; '
-               f'filename="{filename}"\r\nContent-Type: application/octet-stream'
+        safe_name = _safe_disp_param(str(name))
+        safe_file = _safe_disp_param(str(filename))
+        hdr = (f'--{boundary}\r\nContent-Disposition: form-data; name="{safe_name}"; '
+               f'filename="{safe_file}"\r\nContent-Type: application/octet-stream'
                f'\r\n\r\n').encode("utf-8")
         body += hdr + data + b"\r\n"
     body += f"--{boundary}--\r\n".encode("utf-8")
 
     hdrs = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
-    hdrs.update(headers or {})
+    for k, v in (headers or {}).items():
+        if str(k).lower() == "content-type":
+            continue
+        hdrs[str(k)] = str(v)
     req = urllib.request.Request(url, data=body, method="POST", headers=hdrs)
-    with urlopen(req, timeout=timeout) as resp:              # noqa: S310
+    with urlopen(req, timeout=timeout, insecure=insecure) as resp:  # noqa: S310
         return resp.read()

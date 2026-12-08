@@ -89,14 +89,14 @@ def review(shots, *, artifacts_by_shot=None, expect_size=None,
                                    f"{expect_size[0]}x{expect_size[1]}",
                                    {"actual": list(got),
                                     "expected": list(expect_size)}))
-            h = (hashes_by_shot or {}).get(sid)
-            if h:
-                if h in seen_hash:
-                    findings.append(_f(sid, "duplicate-artifact", "error",
-                                       f"与 {seen_hash[h]} 内容完全相同（串镜）",
-                                       {"sameAs": seen_hash[h]}))
-                else:
-                    seen_hash[h] = sid
+        h = (hashes_by_shot or {}).get(sid)
+        if h:
+            if h in seen_hash and seen_hash[h] != sid:
+                findings.append(_f(sid, "duplicate-artifact", "error",
+                                   f"与 {seen_hash[h]} 内容完全相同（串镜）",
+                                   {"sameAs": seen_hash[h]}))
+            else:
+                seen_hash[h] = sid
 
     counts: dict[str, int] = {}
     for f in findings:

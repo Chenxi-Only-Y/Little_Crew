@@ -2,11 +2,19 @@ import { useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { readJson } from "../../shared/api/client";
 
+type Diagnosis = {
+  kind: string; runId: string; headline: string;
+  failedSteps?: Array<{ nodeId: string; title: string; artifact: string; error: string }>;
+  reviewFindings?: Array<{ nodeId: string; title: string; verdict: string; findings: string[]; unchecked: string[] }>;
+  quickRerunNodeId?: string | null;
+  suggestedPrompt: string;
+};
 type Task = {
   state: string; stage?: string; error?: string; seconds?: number; planHash: string; followup: string;
   steps: Array<{ id: string; title: string; status: string; error?: string; cacheHit?: boolean; verdict?: string;
     seconds?: number; costCny?: number | null; evidence?: { provider?: string; model?: string } }>;
   trace: Array<{ at: number; stage: string; nodeStatus?: string }>;
+  diagnosis?: Diagnosis;
 };
 
 const live = new Set(["pending", "running", "pause-requested", "paused", "stop-requested"]);
@@ -60,12 +68,17 @@ export function DirectorTaskCard({ runId, onOpen, send, onState }: {
       </small>}
     </li>)}</ol>
     {task.error && <p className="director-error">{task.error}</p>}
+    {!streaming && task.diagnosis && <div className="director-diagnosis">
+      <strong>{task.diagnosis.headline}</strong>
+      {(task.diagnosis.reviewFindings ?? []).flatMap(item => item.findings).slice(0, 3).map((item, idx) =>
+        <p key={idx}>{item}</p>)}
+    </div>}
     <details><summary>执行轨迹 · {task.planHash.slice(0, 8)}</summary>
       <div className="director-estimate">{task.seconds == null ? "执行中" : `耗时 ${task.seconds} 秒`}</div>
       <ul>{task.trace.map((event, index) => <li key={index}>{new Date(event.at * 1000).toLocaleTimeString()} · {event.stage}
         {event.nodeStatus && ` · ${states[event.nodeStatus] ?? event.nodeStatus}`}</li>)}</ul>
     </details>
-    {(streaming || failed || canContinue) && <footer>
+    {(streaming || failed || canContinue || (!streaming && task.diagnosis)) && <footer>
       {streaming && task.state !== "stop-requested" && <>
         <button type="button" onClick={() => send(task.state.startsWith("pause") ? "继续" : "暂停")}>
           {task.state.startsWith("pause") ? "继续" : "暂停"}
@@ -73,6 +86,8 @@ export function DirectorTaskCard({ runId, onOpen, send, onState }: {
         <button type="button" onClick={() => send("停止")}>停止</button>
       </>}
       {failed && !streaming && <button type="button" onClick={() => send(`重跑 ${failed.id}`)}>预览重跑</button>}
+      {!streaming && task.diagnosis && <button type="button" className="director-confirm"
+        onClick={() => send(task.diagnosis!.suggestedPrompt)}>小导深度诊断并出返修方案</button>}
       {canContinue && <button type="button" onClick={() => send(task.followup)}>检查并继续</button>}
     </footer>}
   </section>;

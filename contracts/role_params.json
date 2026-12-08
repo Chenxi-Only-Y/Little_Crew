@@ -203,8 +203,8 @@
           "label": "宽（像素）",
           "control": "number",
           "default": null,
-          "min": 128,
-          "max": 2048,
+          "min": 256,
+          "max": 1536,
           "step": 64,
           "advanced": true,
           "runtime": {
@@ -216,8 +216,8 @@
           "label": "高（像素）",
           "control": "number",
           "default": null,
-          "min": 128,
-          "max": 2048,
+          "min": 256,
+          "max": 1536,
           "step": 64,
           "advanced": true,
           "runtime": {
@@ -230,7 +230,7 @@
           "control": "number",
           "default": null,
           "min": 1,
-          "max": 60,
+          "max": 32,
           "step": 1,
           "advanced": true,
           "runtime": {
@@ -243,7 +243,7 @@
           "control": "number",
           "default": null,
           "min": 0,
-          "max": 2147483647,
+          "max": 4294967295,
           "step": 1,
           "advanced": true,
           "runtime": {
@@ -443,6 +443,9 @@
       "group": "text"
     },
     "character_designer": {
+      "group": "image"
+    },
+    "prop_designer": {
       "group": "image"
     },
     "storyboard_artist": {

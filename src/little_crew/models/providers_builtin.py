@@ -62,8 +62,11 @@ PROTOCOLS: dict[str, dict[str, str]] = {
     #: OpenAI 兼容的对话补全：POST {base}/chat/completions
     "openai.chat": {
         "path": "/chat/completions",
-        "body": '{"model": "{model}", "messages": [{"role": "user", '
-                '"content": "{prompt}"}], "temperature": {temperature}}',
+        "body": '{"model": "{model}", "messages": {messages}, '
+                '"temperature": {temperature}}',
+        "body_json": '{"model": "{model}", "messages": {messages}, '
+                     '"temperature": {temperature}, '
+                     '"response_format": {"type": "json_object"}}',
         "response": "choices.0.message.content",
         "artifact": "text",
         "task": "text",
@@ -138,7 +141,7 @@ VENDORS: dict[str, Vendor] = {
     "dashscope": Vendor(
         id="dashscope",
         display_name="阿里云百炼（通义）",
-        base_url="https://dashscope.aliyuncs.com",
+        base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
         protocol="openai.chat",
         key_env="DASHSCOPE_API_KEY",
         notes="对话与语音走各自路径；图像为 wanx 系列。",
@@ -165,7 +168,7 @@ VENDORS: dict[str, Vendor] = {
     "xiaomi": Vendor(
         id="xiaomi",
         display_name="小米 MiMo",
-        base_url="https://api.xiaomimimo.com",
+        base_url="https://api.xiaomimimo.com/v1",
         protocol="openai.chat",
         key_env="MIMO_API_KEY",
         notes="本项目跨族盲读的审核方之一（mimo-v2.6-flash）。",
@@ -201,7 +204,7 @@ VENDORS: dict[str, Vendor] = {
     "local-gen": Vendor(
         id="local-gen",
         display_name="本机 local-gen（零成本）",
-        base_url="http://127.0.0.1:8100",
+        base_url="http://127.0.0.1:8100/v1",
         protocol="openai.images",
         key_env="LOCAL_GEN_API_KEY",
         notes="本地服务；与云端同协议，只是 endpoint 不同。",

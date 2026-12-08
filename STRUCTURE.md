@@ -6,10 +6,10 @@
 
 | 目录 | 放什么 |
 | --- | --- |
-| `src/little_crew/` | **后端**：Python 包，包含职业、模型、编译、审查、运行时、CLI 和 API。 |
+| `src/little_crew/` | **后端**：Python 包（13 个分层），包含职业、模型、编译、审查、运行时、CLI、API 与桌面宿主。 |
 | `src/little_crew/desktop/` 与 `tools/desktop/` | Windows 窗口、本机服务生命周期和便携包构建。静态产物通过托管入口加载。 |
 | `frontend/` | **前端**：单独构建的 React 应用。源码在 `src/`，公开演示素材在 `public/`，依赖和构建输出按忽略规则管理。 |
-| `contracts/` | **前后端共享契约**。`engines.json` 定义引擎、产物及模型预设，`workflow_contracts.json` 定义职业产物和连线，`role_params.json` 定义整集角色参数。以仓库契约为唯一维护源。 |
+| `contracts/` | **前后端共享契约**。`engines.json`（`engine-canvas/v17`）维护引擎、产物、默认产物集合与模型预设，`workflow_contracts.json` 维护职业产物和连线，`role_params.json` 维护整集角色参数（由架构守卫做三契约对齐检查）。以仓库契约为唯一维护源。 |
 | `config/` | 项目参数、供应商示例、模板与本机非敏感配置。 |
 | `assets/` | 产品运行、样例或交付所需素材（角色库 `assets/characters/`、画布演示帧 `assets/demo/`）。 |
 | `tests/` | 自动测试、架构守卫和全量套件入口。 |
@@ -17,6 +17,8 @@
 | `docs/` | 当前产品、架构、部署、使用和状态文档，以及有出处的早期设计资料。 |
 | `research/` | 可复核的历史实验、对照证据、演示与调研。 |
 | `outputs/` | 运行输出、任务索引、报告和媒体，通常在版本控制之外。 |
+| `logs/` | 本机运行日志目录。 |
+| 顶层入口文档 | `README.md`、`STRUCTURE.md`、`ARCHITECTURE.md`、`HANDOFF.md`、`CHANGELOG.md`（均登记在 `ALLOWED_ROOT_ENTRIES` 白名单）。 |
 
 具体目录与依赖由 [架构守卫](tests/test_architecture.py) 检查：后端分层方向、项目根白名单、`.gitignore` 作用范围、前后端边界、自检脚本登记。**规范没有机器检查就等于没有规范** —— 新增顶层目录或改动边界时，必须同步改 `STRUCTURE.md`、守卫白名单和本节。
 
@@ -30,11 +32,12 @@
 | 凭据 | 仓库外的 env 文件。本机默认 `D:\AI\ds.8\api key\little-crew.env`，换机使用 `LC_SECRETS_FILE`。 |
 | 模型目录与自定义供应商 | Python 中的模型规格及 `config/providers.custom.json`。 |
 | 本机外置服务 | 设置页写入非敏感配置，路径按后端所在机器填写。部署的服务端点也可由环境配置提供。 |
-| 单集状态与产物 | 工作目录下的 `delivery/`、`report/` 等。API 任务索引默认在 `outputs/.api-runs`。 |
+| 单集状态与产物 | 工作目录下的 `delivery/`、`report/` 等。API 任务与小导会话数据库默认在 `outputs/.api-runs/`（`runs.sqlite3`、`director-sessions.sqlite3`）。 |
 | 工作台媒体与缓存 | 输出根下的 `_workflow_media/`、`_engine_cache/`。白模渲染媒体与工程位于各自的布局或任务目录。 |
-| 工作台系列资产 | 默认在输出根的 `frontend-series/<seriesKey>/` 维护系列记录，媒体可位于工作台媒体目录。 |
+| 工作区媒体目录 | 可选根目录下的 `<项目名>/<集号>/角色…封面`（`runtime/workspace_folders.py`），仅归纳图片/视频/音频，不含在备份 ZIP 内。 |
+| 工作台系列资产 | 默认在输出根的 `frontend-series/<seriesKey>/` 维护系列记录，媒体可位于工作台媒体目录；`project.memory.json` 存系列记忆与导演备忘。 |
 | 系列运行 | 系列目录中维护 `series.json`、分集工作目录和运行汇总。 |
-| 工作台项目和画布 | 浏览器或桌面 WebView 配置目录持久化项目与单集索引、草稿和布局。两端可通过「工作台备份」迁移。后端保存生成媒体。 |
+| 工作台项目和画布 | 浏览器或桌面 WebView 配置目录持久化项目与单集索引（`lc-workspace-projects:2`）、草稿、布局及小导全局偏好/免确认开关（`localStorage`）。两端可通过「工作台备份」迁移。 |
 
 本机建议使用一份项目虚拟环境。安装、启动和验证见 [README](README.md)。Windows 路径与端口发现见 [部署与外部服务](docs/21-部署与外部服务.md)。
 

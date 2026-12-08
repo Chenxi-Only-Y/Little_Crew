@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from little_crew.runtime.director_diagnosis import diagnose_task
+
 
 def task_snapshot(run: Any, control: str | None) -> dict:
     task = run.director_task
@@ -43,9 +45,12 @@ def task_snapshot(run: Any, control: str | None) -> dict:
         state = "needs-confirmation"
     else:
         state = "verified" if steps and all(step["status"] == "verified" for step in steps) else "unverified"
-    return {"runId": run.run_id, "planHash": task["planHash"], "proposalId": task["proposalId"], "state": state,
-            "followup": task.get("followup", "运行全图"),
-            "steps": steps, "stage": run.stage, "error": run.error or result.get("reason"),
-            "seconds": round(run.finished_at - run.created_at, 2) if run.finished_at else None,
-            "trace": [{key: event[key] for key in ("at", "stage", "nodeId", "nodeStatus") if key in event}
-                      for event in run.events if isinstance(event, Mapping)][-80:]}
+    payload = {"runId": run.run_id, "planHash": task["planHash"], "proposalId": task["proposalId"], "state": state,
+               "followup": task.get("followup", "运行全图"),
+               "steps": steps, "stage": run.stage, "error": run.error or result.get("reason"),
+               "seconds": round(run.finished_at - run.created_at, 2) if run.finished_at else None,
+               "trace": [{key: event[key] for key in ("at", "stage", "nodeId", "nodeStatus") if key in event}
+                         for event in run.events if isinstance(event, Mapping)][-80:]}
+    if diagnosis := diagnose_task(payload, run):
+        payload["diagnosis"] = diagnosis
+    return payload

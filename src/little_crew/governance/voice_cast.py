@@ -169,9 +169,9 @@ def cast(characters, sheets=None, available=()) -> dict:
         if forced:
             out[name] = {"name": name, "voice": forced, "gender": gender,
                          "instruction": desc, "seed": seed_for(name),
-                         "source": "sheet" if desc else "auto"}
+                         "source": _desc_source}
             continue
-        g = "m" if gender in ("m", "男", "男性") else "f"
+        g = "m" if gender.strip().lower() in ("m", "male", "男", "男性") else "f"
         idx = used[g]
         used[g] = idx + 1
         out[name] = {"name": name, "voice": pick_voice(g, idx, available),
@@ -190,7 +190,7 @@ def align(audio_seconds: float, shot_seconds: float,
 
     1 差在 ±tolerance 内 -> `ok`，不动
     2 **音频比镜头长**：
-       - 超出 ≤ max_speedup -> `rate`：调快语速（Rate 越小越快，见 SAPI）
+       - 超出 ≤ max_speedup -> `rate`：调快语速（SAPI Rate 正值加快、负值放慢）
        - 超出更多 -> `extend`：**拉长镜头**到音频 + 0.3 秒（不硬压语速）
     3 **音频比镜头短** -> `trim`：镜头可缩到音频 + 0.5 秒，但不缩到 1 秒以下
 
@@ -205,8 +205,8 @@ def align(audio_seconds: float, shot_seconds: float,
     if err > 0:
         over = err / s if s > 0 else 1.0
         if over <= max_speedup:
-            # SAPI Rate: -10..10，负值更快；百分比 -> 档位
-            rate = max(-10, min(10, -int(round(over * 100 / 5))))
+            # SAPI Rate: -10..10，正值加快、负值放慢；百分比 -> 档位
+            rate = max(1, min(10, int(round(over * 100 / 5))))
             return {"action": "rate", "error": err, "rate": float(rate),
                     "newShotSeconds": round(s, 2),
                     "reason": f"音频长 {err:.2f}s（{over*100:.0f}%），调快语速"}

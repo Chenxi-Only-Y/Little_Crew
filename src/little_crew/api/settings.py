@@ -350,7 +350,11 @@ def save_settings(body: Mapping[str, Any], *, resolved_program: tuple[str, Progr
                           if entry["source"] in ("env", "file") and entry["value"]}
             else:
                 path = env_path().resolve()
-                if not path.is_relative_to(repo_root().resolve()):
+                allowed_roots = [repo_root().resolve()]
+                custom_dir = str(os.environ.get("LITTLE_CREW_CONFIG_DIR") or "").strip()
+                if custom_dir:
+                    allowed_roots.append(Path(custom_dir).expanduser().resolve())
+                if not any(path.is_relative_to(root) for root in allowed_roots):
                     raise ValueError("服务配置须保存在项目配置目录。")
                 locked = {row["key"] for row in _service_rows() if row["source"] == "env"}
                 locked.update(key for key in (COMFY_HOME, SPEECH_PROGRAM, SPEECH_ARGS) if local_service_setting(key, "")[0] == "env")
@@ -596,8 +600,9 @@ def allow_api_origin(server: str, client: str, headers: Mapping[str, str], *, lo
 
 
 def allow_settings_request(server: str, client: str, headers: Mapping[str, str], *, write: bool,
-                           write_header: str = "X-Little-Crew-Settings") -> bool:
-    if not allow_api_origin(server, client, headers, local_only=True):
+                           write_header: str = "X-Little-Crew-Settings",
+                           local_only: bool = True) -> bool:
+    if not allow_api_origin(server, client, headers, local_only=local_only):
         return False
     if write:
         media_type = headers.get("Content-Type", "").split(";", 1)[0].strip().lower()

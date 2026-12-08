@@ -1,4 +1,4 @@
-"""Agent 名册 —— **按剧组职业组织**的 19 个 Agent 声明（注册表驱动）。
+"""Agent 名册 —— **按剧组职业组织**的 Agent 声明（注册表驱动）。
 
 命名即架构
 ----------
@@ -42,11 +42,11 @@
 
 注册表驱动（2026-11-18，B1 全职业插件化）
 ----------------------------------------
-19 个核心职位由 `agent/roles/core_crew.py` 汇总，声明和执行入口由
+核心职位由 `agent/roles/core_crew.py` 汇总，声明和执行入口由
 对应职位模块维护。名册通过 `PluginManifest.positions` 读取职位：
 
-  · `DEFAULT_ROSTER`：默认单集名册快照（19 条）—— 由**注册表中
-    `default_roster=True` 的插件职位**构建，保留给既有 17 处导入（向后兼容）
+  · `DEFAULT_ROSTER`：默认单集名册快照（15 条）—— 由**注册表中
+    `default_roster=True` 的插件职位**构建，保留给既有导入（向后兼容）
   · `positions()`：**运行时注册表全量职位**（含已加载插件职位，如 showrunner）
     —— 无限画布/依赖图用它，加载插件后自动多出节点
   · `build_registry` / `roster_by_*` / `validate_roster` / `roster_warnings`：
@@ -94,22 +94,22 @@ __all__ = [
 # 注册表驱动（2026-11-18，B1）：名册不再手写，从插件 positions 构建
 # ==========================================================================
 #
-# 导入期 `ensure_default_plugins()` 注册 `core_crew`（19 职位，默认名册）。
+# 导入期 `ensure_default_plugins()` 注册 `core_crew`（15 职位，默认名册）。
 # 注意循环导入：本模块 -> `plugin`（机制层，root-level 豁免）-> importlib
 # 加载默认职位插件时使用 crew_spec 类型，避免反向导入名册。
 # -> 无环。冒烟：`python -c "import little_crew.agent.roster"`。
 ensure_default_plugins()
 
-#: 默认单集名册（19 条）：注册表中 `default_roster=True` 的插件职位。
+#: 默认单集名册（15 条）：注册表中 `default_roster=True` 的插件职位。
 #: **模块级快照** —— 插件后续卸载不会改变它（保证默认流水线稳定）。
 DEFAULT_ROSTER: tuple[AgentSpec, ...] = tuple(get_registry().default_roster())
 
 
 def positions() -> tuple[AgentSpec, ...]:
-    """运行时注册表的**全量职位**（默认 19；加载 showrunner 后 20）。
+    """运行时注册表的**全量职位**（默认 15；加载 showrunner 后 16）。
 
     与 `DEFAULT_ROSTER` 的区别：
-      · `DEFAULT_ROSTER` 是默认单集名册的**快照**（19，不含插件专属职位）
+      · `DEFAULT_ROSTER` 是默认单集名册的**快照**（15，不含插件专属职位）
       · `positions()` 是**当前注册表**的全量声明（含插件专属职位），
         无限画布/依赖图用它 —— 加载插件后画布自动多节点。
 
@@ -125,8 +125,8 @@ CODE_OUTPUTS: frozenset = frozenset({
     "delivery.evidence",   # 交付证据链：由 runtime 的交付阶段产出
 })
 
-#: 由**代码**消费的产物：渲染通道取 `previs.layouts` 当控制图。
-CODE_CONSUMED: frozenset = frozenset({"previs.layouts", "post.plan", "script.planning"})
+#: 由**代码**消费的产物：渲染通道取 `previs.layouts` 当控制图，画布渲染通道消费 `prop.image` / `scene.image`。
+CODE_CONSUMED: frozenset = frozenset({"previs.layouts", "post.plan", "script.planning", "prop.image", "scene.image"})
 
 
 # ==========================================================================
@@ -354,6 +354,7 @@ def validate_roster(roster: Sequence[AgentSpec] = DEFAULT_ROSTER) -> list[str]:
         "character.sheet",      # 角色设定表（档案，供人查阅）
         "shot.breakdown",       # 镜头分解表（档案）
         "pacing.report",        # 节奏报告（留档）
+        "review.precompose",    # 合成前检查（独立审片门禁）
         "review.verdict",       # 审片结论（最终裁定，留档）
         "episode.plan",         # 导演的编排计划 —— 它是**控制信号**不是数据依赖，
                                 # 由编排器消费，不进产物依赖图

@@ -49,7 +49,7 @@ SPEC = AgentSpec(
     # L1 决策职位"读全链"：这串能力标签同时承担"这些产物已被消费"的声明，
     # 少了它名册会报一批"孤儿产出"（原 director 就是这么声明的）。
     consumes=("script.draft", "script.revise", "script.planning", "character.design",
-              "scene.design", "continuity.check", "shot.list", "shot.first_frame",
+              "scene.design", "prop.design", "continuity.check", "shot.list", "shot.first_frame",
               "production.schedule", "shot.video", "shot.voice", "shot.music",
               "review.board", "compliance.check", "lighting.plan"),
     task_profile="script.structured",

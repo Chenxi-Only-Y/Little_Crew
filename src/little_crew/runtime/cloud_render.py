@@ -27,9 +27,40 @@ from __future__ import annotations
 import base64
 from contextlib import nullcontext
 import json
+import os
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Iterable, Mapping
+
+_RENDER_KEY_LOCKS: dict[str, threading.Lock] = {}
+_RENDER_LOCKS_GUARD = threading.Lock()
+
+
+def _key_lock(key: str) -> threading.Lock:
+    with _RENDER_LOCKS_GUARD:
+        lk = _RENDER_KEY_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _RENDER_KEY_LOCKS[key] = lk
+        return lk
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.tmp.", dir=path.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        tmp_path.write_bytes(data)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"))
 
 from little_crew import net
 from little_crew.agent.shot_direction import first_frame_prompt
@@ -115,75 +146,72 @@ def render_one(shot: Any, anchor: str, out_dir: str | Path, *,
                        size=size, extra=extra)
     dst = out / f"{sid}_cloud.png"
     side = out / f"{sid}_cloud.json"
-    # ---- 复用（2026-11-15）：同内容已渲过就直接用，**不再计费** ----
-    if dst.is_file() and side.is_file():
+    with _key_lock(f"{out.resolve()}::{sid}::{ckey}"):
+        # ---- 复用（2026-11-15）：同内容已渲过就直接用，**不再计费** ----
+        if dst.is_file() and side.is_file():
+            try:
+                meta = json.loads(side.read_text(encoding="utf-8")) or {}
+            except Exception:                                 # noqa: BLE001
+                meta = {}
+            if str(meta.get("key") or "") == ckey:
+                return {"shotId": sid, "ok": True, "out": str(dst),
+                        "anchor": anchor or "", "model": model,
+                        "prompt": prompt,
+                        "seconds": 0.0, "reused": True, "key": ckey}
+        key = str(env_value("SUDORELAY_API_KEY", "") or "")
+        if not key:
+            return {"shotId": sid, "ok": False, "error": "缺少 SUDORELAY_API_KEY"}
+        t0 = time.time()
         try:
-            meta = json.loads(side.read_text(encoding="utf-8")) or {}
-        except Exception:                                     # noqa: BLE001
-            meta = {}
-        if str(meta.get("key") or "") == ckey:
-            return {"shotId": sid, "ok": True, "out": str(dst),
-                    "anchor": anchor or "", "model": model,
-                    "prompt": prompt,
-                    "seconds": 0.0, "reused": True, "key": ckey}
-    key = str(env_value("SUDORELAY_API_KEY", "") or "")
-    if not key:
-        return {"shotId": sid, "ok": False, "error": "缺少 SUDORELAY_API_KEY"}
-    t0 = time.time()
-    try:
-        with net.request_budget(None) if authorize else nullcontext():
-            if anchor and Path(anchor).is_file():
-                data = Path(anchor).read_bytes()
-                ctype = "image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
-                if authorize:
-                    authorize(model)
-                raw = net.post_multipart(
-                    "https://api.sudorelay.com/v1/images/edits",
-                    {"model": model, "prompt": prompt, "size": size, "n": "1"},
-                    {"image": (f"ref.{ctype.split('/')[-1]}", data)},
-                    headers={"Authorization": f"Bearer {key}",
-                             "User-Agent": "OpenAI/Python 1.0"}, timeout=600)
-            else:
-                body = json.dumps({"model": model, "prompt": prompt,
-                                   "size": size, "n": 1}).encode()
-                req = net.urllib.request.Request(
-                    "https://api.sudorelay.com/v1/images/generations", data=body,
-                    method="POST", headers={"Authorization": f"Bearer {key}",
-                                            "Content-Type": "application/json",
-                                            "User-Agent": "OpenAI/Python 1.0"})
-                if authorize:
-                    authorize(model)
-                with net.urlopen(req, timeout=600) as resp:
-                    raw = resp.read()
-        obj = json.loads(raw.decode("utf-8", errors="replace"))
-        item = (obj.get("data") or [{}])[0]
-        img = None
-        if item.get("b64_json"):
-            img = base64.b64decode(item["b64_json"])
-        elif item.get("url"):
-            with net.urlopen(net.urllib.request.Request(
-                    item["url"], headers={"User-Agent": "OpenAI/Python 1.0"}),
-                    timeout=600) as rr:
-                img = rr.read()
-        if not img:
-            return {"shotId": sid, "ok": False, "error": "响应里没有图片",
-                    "seconds": round(time.time() - t0, 1)}
-        dst.write_bytes(img)
-        try:
-            side.write_text(json.dumps(
+            with net.request_budget(None) if authorize else nullcontext():
+                if anchor and Path(anchor).is_file():
+                    data = Path(anchor).read_bytes()
+                    ctype = "image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+                    if authorize:
+                        authorize(model)
+                    raw = net.post_multipart(
+                        "https://api.sudorelay.com/v1/images/edits",
+                        {"model": model, "prompt": prompt, "size": size, "n": "1"},
+                        {"image": (f"ref.{ctype.split('/')[-1]}", data)},
+                        headers={"Authorization": f"Bearer {key}",
+                                 "User-Agent": "OpenAI/Python 1.0"}, timeout=600)
+                else:
+                    body = json.dumps({"model": model, "prompt": prompt,
+                                       "size": size, "n": 1}).encode()
+                    req = net.urllib.request.Request(
+                        "https://api.sudorelay.com/v1/images/generations", data=body,
+                        method="POST", headers={"Authorization": f"Bearer {key}",
+                                                "Content-Type": "application/json",
+                                                "User-Agent": "OpenAI/Python 1.0"})
+                    if authorize:
+                        authorize(model)
+                    with net.urlopen(req, timeout=600) as resp:
+                        raw = resp.read()
+            obj = json.loads(raw.decode("utf-8", errors="replace"))
+            item = (obj.get("data") or [{}])[0]
+            img = None
+            if item.get("b64_json"):
+                img = base64.b64decode(item["b64_json"])
+            elif item.get("url"):
+                with net.urlopen(net.urllib.request.Request(
+                        item["url"], headers={"User-Agent": "OpenAI/Python 1.0"}),
+                        timeout=600) as rr:
+                    img = rr.read()
+            if not img:
+                return {"shotId": sid, "ok": False, "error": "响应里没有图片",
+                        "seconds": round(time.time() - t0, 1)}
+            _atomic_write_bytes(dst, img)
+            _atomic_write_text(side, json.dumps(
                 {"key": ckey, "shotId": sid, "model": model, "size": size,
                  "anchor": anchor or "", "seconds": round(time.time() - t0, 1),
-                 "createdAt": time.time()}, ensure_ascii=False, indent=2),
-                encoding="utf-8")
-        except Exception:                                     # noqa: BLE001
-            pass
-        return {"shotId": sid, "ok": True, "out": str(dst), "anchor": anchor or "",
-                "model": model, "seconds": round(time.time() - t0, 1),
-                "reused": False, "key": ckey,
-                "bytes": len(img), "usedAnchor": bool(anchor)}
-    except Exception as exc:                                  # noqa: BLE001
-        return {"shotId": sid, "ok": False, "error": f"{type(exc).__name__}: {exc}",
-                "seconds": round(time.time() - t0, 1)}
+                 "createdAt": time.time()}, ensure_ascii=False, indent=2))
+            return {"shotId": sid, "ok": True, "out": str(dst), "anchor": anchor or "",
+                    "model": model, "seconds": round(time.time() - t0, 1),
+                    "reused": False, "key": ckey,
+                    "bytes": len(img), "usedAnchor": bool(anchor)}
+        except Exception as exc:                              # noqa: BLE001
+            return {"shotId": sid, "ok": False, "error": f"{type(exc).__name__}: {exc}",
+                    "seconds": round(time.time() - t0, 1)}
 
 
 #: 云端并行度默认值。**云端才并行**：请求在远端排队，本地只是等 I/O；
@@ -203,13 +231,17 @@ def render_plan(shots: Iterable[Any], plan_rows: Iterable[Mapping[str, Any]],
     by_id = {str(getattr(s, "shot_id", "") if not isinstance(s, Mapping)
                  else s.get("shot_id") or ""): s for s in shots}
     its: list[tuple[str, Any, str, Mapping[str, Any]]] = []
+    seen_sids: set[str] = set()
     records: list[dict] = []
     for row in plan_rows:
         sid = str(row.get("shotId") or "")
+        if sid in seen_sids:
+            continue
         shot = by_id.get(sid)
         if shot is None:
             records.append({"shotId": sid, "ok": False, "error": "找不到该镜"})
             continue
+        seen_sids.add(sid)
         chars = getattr(shot, "characters", None) if not isinstance(shot, Mapping) \
             else shot.get("characters")
         its.append((sid, shot, _anchor_for(chars or (), anchors), row))

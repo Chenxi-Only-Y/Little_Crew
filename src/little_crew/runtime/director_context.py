@@ -6,9 +6,12 @@ import json
 import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import time
 from typing import Any
+from uuid import uuid4
 
 from little_crew.agent.workbench_director import SYSTEM_PROMPT, TOOLS
+from little_crew.runtime import director_policy
 from little_crew.runtime.engine_canvas import digest
 
 
@@ -63,6 +66,84 @@ def read_memory(path: Path) -> dict:
         return {}
 
 
+NOTE_CATEGORIES = frozenset({"style", "character", "camera", "pacing", "avoid", "general"})
+_NOTE_LIMIT = 50
+
+
+def _write_memory(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as temporary:
+        staged = Path(temporary) / path.name
+        staged.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+        staged.replace(path)
+
+
+def read_notes(path: Path) -> list[dict]:
+    memory = read_memory(path)
+    raw = memory.get("notes")
+    if not isinstance(raw, list):
+        return []
+    return [director_policy.redact(item) for item in raw if isinstance(item, dict) and isinstance(item.get("text"), str)]
+
+
+def save_note(path: Path, *, text: str, category: str = "general", episode: str | None = None,
+              note_id: str | None = None) -> dict:
+    clean_text = director_policy.redact(str(text or "").strip())
+    if not 1 <= len(clean_text) <= 300:
+        raise ValueError("导演备忘录内容需在 1–300 字之间。")
+    if category not in NOTE_CATEGORIES:
+        raise ValueError(f"备忘录分类必须是 {', '.join(sorted(NOTE_CATEGORIES))} 之一。")
+    if director_policy.is_redline_override(clean_text):
+        raise ValueError("系统红线（审片/合规门禁、交付权限与系统设置）不能写入长期备忘录或被覆盖。")
+    memory = read_memory(path)
+    notes = [item for item in memory.get("notes", []) if isinstance(item, dict) and isinstance(item.get("text"), str)]
+    now = time()
+    existing = next(
+        (item for item in notes if (note_id and item.get("id") == note_id) or item.get("text") == clean_text),
+        None,
+    )
+    record = {
+        "id": (existing["id"] if existing and existing.get("id") else (note_id or uuid4().hex[:12])),
+        "category": category,
+        "text": clean_text,
+        "episode": episode,
+        "updatedAt": now,
+    }
+    remaining = [item for item in notes if item is not existing]
+    updated = [record, *remaining][:_NOTE_LIMIT]
+    value = {
+        "version": memory.get("version", 1),
+        "style": memory.get("style", ""),
+        "pace": memory.get("pace", ""),
+        "modelPreferences": memory.get("modelPreferences", {}),
+        "decisions": memory.get("decisions", []),
+        "notes": updated,
+    }
+    _write_memory(path, value)
+    return record
+
+
+def delete_note(path: Path, note_id: str) -> bool:
+    target = str(note_id or "").strip()
+    if not target:
+        raise ValueError("删除备忘录需要提供 noteId。")
+    memory = read_memory(path)
+    notes = [item for item in memory.get("notes", []) if isinstance(item, dict)]
+    kept = [item for item in notes if item.get("id") != target]
+    if len(kept) == len(notes):
+        return False
+    value = {
+        "version": memory.get("version", 1),
+        "style": memory.get("style", ""),
+        "pace": memory.get("pace", ""),
+        "modelPreferences": memory.get("modelPreferences", {}),
+        "decisions": memory.get("decisions", []),
+        "notes": kept,
+    }
+    _write_memory(path, value)
+    return True
+
+
 def record_decision(path: Path, context: dict, decision: dict, selected_model: str | None = None) -> None:
     memory = read_memory(path)
     request = context["request"]
@@ -81,12 +162,9 @@ def record_decision(path: Path, context: dict, decision: dict, selected_model: s
         "pace": request.get("pace") or memory.get("pace", ""),
         "modelPreferences": preferences,
         "decisions": [decision, *history][:250],
+        "notes": [item for item in memory.get("notes", []) if isinstance(item, dict)][:_NOTE_LIMIT],
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=path.parent) as temporary:
-        staged = Path(temporary) / path.name
-        staged.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-        staged.replace(path)
+    _write_memory(path, value)
 
 
 def assemble(live: dict, project: dict, summary: dict, recent: list[dict], query: str,

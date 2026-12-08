@@ -34,7 +34,7 @@ PRODUCTS = {artifact: {**product, "engine": engine}
 
 def video_render_profile(node: Mapping[str, Any]) -> tuple[tuple[int, int], int]:
     params = node.get("params", {})
-    model = "kenburns" if node.get("referenceVideo") else params.get("videoModel", "kenburns")
+    model = "kenburns" if (node.get("referenceVideo") or node.get("adoptReference")) else params.get("videoModel", "kenburns")
     profiles = CATALOG["videoRenderProfiles"]
     if not isinstance(model, str) or model not in profiles and not model.startswith(REGISTRY_VIDEO):
         raise ValueError("请选择已接入的视频模型")
@@ -54,8 +54,8 @@ ENGINE_EXECUTION_VERSION = "engine-canvas/v1"
 
 # Optional inputs can only come from earlier phases, keeping the plan acyclic.
 PHASES = CATALOG["phases"]
-DEFAULT_PRODUCTS = {"script.final", "character.sheet", "scene.library", "scene.image",
-                    "shot.list", "shot.image", "shot.video", "episode.master", "review.verdict"}
+DEFAULT_PRODUCTS = set(CATALOG["defaultProducts"])
+STORYBOARD_DEFAULT_EXTRAS = tuple(CATALOG["storyboardDefaultExtras"])
 MAX_SHOTS = 32
 STORYBOARD_CAPACITY = PARAM_NUMBERS["shotNumber"][1]
 MAX_NODES, MAX_LINKS = ENGINE_WORKFLOW_LIMITS
@@ -94,7 +94,7 @@ def _selection(body: Mapping[str, Any], script_mode: str | None = None) -> set[s
     if requested is None:
         selected = set(DEFAULT_PRODUCTS)
         if body.get("shotMode") == "storyboard":
-            selected.update(("character.anchor_set", "prop.image"))
+            selected.update(STORYBOARD_DEFAULT_EXTRAS)
         if body.get("voice") is True:
             selected.add("shot.voice")
     elif isinstance(requested, list) and all(isinstance(x, str) and x in PRODUCTS for x in requested):
@@ -311,7 +311,7 @@ def build_engine_plan(body: Mapping[str, Any]) -> dict:
     brief_scenes = outline["scenes"]
     production_scenes = body.get("productionScenes")
     if production_scenes is not None:
-        if not production_seconds or not storyboard:
+        if not storyboard:
             raise ValueError("制作场次须来自分镜驱动的单集")
         normalized = script_for_edit({"scenes": production_scenes}, episode)["scenes"]
         source_text = "\n".join(f"[场{row['index']}] {row['heading']}\n{row['text']}" for row in normalized)
@@ -321,6 +321,11 @@ def build_engine_plan(body: Mapping[str, Any]) -> dict:
         scenes = [{**row, "id": final["id"], "characters": list(dict.fromkeys([*row["characters"], *final.get("characters", [])]))}
                   for row, final in zip(parsed["scenes"], normalized, strict=True)]
         outline = {"scenes": scenes, "characters": list(dict.fromkeys(name for row in scenes for name in row["characters"]))}
+    character_roster = body.get("characterRoster")
+    if character_roster is not None:
+        if (not isinstance(character_roster, list) or len(character_roster) > 64
+                or any(not isinstance(item, str) or not 0 < len(item.strip()) <= 40 for item in character_roster)):
+            raise ValueError("角色名单格式无效")
     scenes = outline["scenes"]
     script_mode = script_reason = None
     if storyboard:
@@ -357,7 +362,7 @@ def build_engine_plan(body: Mapping[str, Any]) -> dict:
     layout = [] if layout_stale else saved_layout
     shots = ([{"index": scene_by_id.get(row["sceneId"]), "identity": row} for row in layout] if storyboard
              else [row for row in scenes for _ in range(shot_counts[row["id"]])])
-    characters = outline["characters"]
+    characters = list(dict.fromkeys(item.strip() for item in character_roster)) if character_roster is not None else outline["characters"]
     wardrobe = wardrobe_states(scenes)
     scenes_by_index = {row["index"]: row for row in scenes}
     awaiting_storyboard = storyboard and "shot.list" in selected and not layout
@@ -382,9 +387,10 @@ def build_engine_plan(body: Mapping[str, Any]) -> dict:
             params["shotNumber"] = shot
         if character:
             params["title"] = character
+        title_sep = "-" if artifact == "character.anchor_set" else " · "
         node = {"id": f"{artifact}:{target or episode}", "engine": spec["engine"], "artifact": artifact,
                 "scope": "shot" if artifact == "previs.layouts" and shot is not None else spec["scope"], "target": target or episode,
-                "title": spec["title"] + (f" · {name}" if name else ""), "params": params,
+                "title": spec["title"] + (f"{title_sep}{name}" if name else ""), "params": params,
                 "position": {"x": column * 310 + 80, "y": lane * 185 + 90}}
         if visual_bible:
             node["visualBible"] = visual_bible
@@ -576,7 +582,59 @@ def build_engine_plan(body: Mapping[str, Any]) -> dict:
     return {**plan, "hash": digest(plan)}
 
 
-def reconcile_storyboard(request: Mapping[str, Any], plan: dict, result: dict, final_script: dict | None = None) -> dict | None:
+def reconcile_preproduction(request: Mapping[str, Any], plan: dict, *,
+                          final_script: dict | None = None, character_sheet: dict | None = None) -> dict | None:
+    if plan.get("shotMode") != "storyboard":
+        return None
+    updated = dict(request)
+    changed = False
+    script_node = next((node for node in plan["nodes"] if node["artifact"] == "script.final"), None)
+    llm_script = script_node is not None and "source" not in script_node
+    if isinstance(final_script, dict) and isinstance(final_script.get("scenes"), list) and final_script["scenes"] and (
+        llm_script or request.get("productionSeconds") or request.get("productionScenes")
+    ):
+        scenes = []
+        for idx, row in enumerate(final_script["scenes"], 1):
+            if not isinstance(row, dict):
+                continue
+            sid = row.get("id") or row.get("scene_id") or row.get("sceneId") or f"SC-{plan['episodeId']}-{idx:03d}"
+            entry: dict[str, Any] = {
+                "id": str(sid),
+                "index": row["index"] if type(row.get("index")) is int and 1 <= row["index"] <= 999 else idx,
+                "heading": str(row.get("heading") or "")[:300],
+                "text": str(row.get("text") or "")[:12000],
+            }
+            if isinstance(row.get("characters"), list):
+                entry["characters"] = [str(name).strip() for name in row["characters"] if str(name).strip()]
+            scenes.append(entry)
+        if scenes and scenes != request.get("productionScenes"):
+            updated["productionScenes"] = scenes
+            updated.pop("shotLayoutBasis", None)
+            changed = True
+    if isinstance(character_sheet, dict) and isinstance(character_sheet.get("sheets"), list):
+        roster = list(dict.fromkeys(
+            str(row.get("name") or "").strip()
+            for row in character_sheet["sheets"]
+            if isinstance(row, dict) and str(row.get("name") or "").strip()
+        ))[:64]
+        if roster != list(plan.get("characters", [])) and roster != request.get("characterRoster"):
+            updated["characterRoster"] = roster
+            changed = True
+    if not changed:
+        return None
+    expanded = build_engine_plan(updated)
+    if expanded["hash"] == plan["hash"]:
+        return None
+    live = {node["id"] for node in expanded["nodes"]}
+    links = [link for link in request.get("links", []) if link.get("from") in live and link.get("to") in live]
+    if links != updated.get("links", []):
+        updated["links"] = links
+        expanded = build_engine_plan(updated)
+    return {"request": updated, "plan": expanded, "reason": "assets"}
+
+
+def reconcile_storyboard(request: Mapping[str, Any], plan: dict, result: dict, final_script: dict | None = None,
+                         character_sheet: dict | None = None) -> dict | None:
     shots = result["value"]["shots"]
     if not shots:
         raise ValueError("镜头表没有交付镜头")
@@ -585,10 +643,26 @@ def reconcile_storyboard(request: Mapping[str, Any], plan: dict, result: dict, f
                             **({"props": props} if (props := shot_prop_refs(shot)) else {})}
                            for shot in shots])
     production_scenes = request.get("productionScenes")
-    if request.get("productionSeconds") and final_script is not None:
+    if final_script is not None and (
+        request.get("productionSeconds") or request.get("productionScenes")
+        or any(node["artifact"] == "script.draft" for node in plan["nodes"])
+    ):
         production_scenes = [{**{key: row[key] for key in ("index", "heading", "text", "characters") if key in row},
-                              "id": row.get("scene_id") or row.get("id")} for row in final_script["scenes"]]
-    if layout == plan["shotLayout"] and production_scenes == request.get("productionScenes"):
+                              "id": row.get("id") or row.get("scene_id") or f"SC-{plan['episodeId']}-{idx:03d}"}
+                             for idx, row in enumerate(final_script["scenes"], 1) if isinstance(row, dict)]
+        for idx, row in enumerate(production_scenes, 1):
+            if type(row.get("index")) is not int or not 1 <= row["index"] <= 999:
+                row["index"] = idx
+    roster = request.get("characterRoster")
+    if isinstance(character_sheet, dict) and isinstance(character_sheet.get("sheets"), list):
+        extracted = list(dict.fromkeys(
+            str(row.get("name") or "").strip()
+            for row in character_sheet["sheets"]
+            if isinstance(row, dict) and str(row.get("name") or "").strip()
+        ))[:64]
+        if extracted != list(plan.get("characters", [])):
+            roster = extracted
+    if layout == plan["shotLayout"] and production_scenes == request.get("productionScenes") and roster == request.get("characterRoster"):
         return None
 
     ids = {row["id"] for row in layout}
@@ -636,6 +710,8 @@ def reconcile_storyboard(request: Mapping[str, Any], plan: dict, result: dict, f
     if production_scenes is not None:
         updated["productionScenes"] = production_scenes
         updated.pop("shotLayoutBasis", None)
+    if roster is not None:
+        updated["characterRoster"] = roster
     expanded = build_engine_plan(updated)
     if expanded["shotLayout"] != layout:
         raise ValueError("镜头表的场次与当前剧本不一致，请重新生成镜头表")
@@ -704,6 +780,7 @@ def engine_workflow(body: Mapping[str, Any], *, preview: dict | None = None, ver
     imported_clips = set()
     manual_nodes = set()
     reused_anchors = set()
+    direct_adopted = set()
     edited_text = set()
     linked_subjects = {edge["to"] for edge in plan["edges"] if edge["label"] in {"character.anchor_set", "prop.image"}}
     linked_scenes = {edge["to"] for edge in plan["edges"] if edge["label"] == "scene.image"}
@@ -747,11 +824,8 @@ def engine_workflow(body: Mapping[str, Any], *, preview: dict | None = None, ver
             raise ValueError("此引擎节点不支持所选参数或参考素材")
         series_asset = edit.get("seriesAssetId")
         series_revision = edit.get("seriesRevision")
-        if "seriesAssetId" in edit:
-            if (not isinstance(series_asset, str) or not re.fullmatch(r"[a-f0-9]{32}", series_asset)
-                    or uploaded_images(edit)):
-                raise ValueError("请选择有效的系列人物参考图")
-            reused_anchors.add(node["id"])
+        if "seriesAssetId" in edit and (not isinstance(series_asset, str) or not re.fullmatch(r"[a-f0-9]{32}", series_asset)):
+            raise ValueError("请选择有效的系列人物参考图")
         if "seriesRevision" in edit and (not series_asset or not isinstance(series_revision, str)
                                           or len(series_revision) > 1200):
             raise ValueError("改图须选用系列人物参考图，修改说明最多 1200 字")
@@ -789,17 +863,37 @@ def engine_workflow(body: Mapping[str, Any], *, preview: dict | None = None, ver
         if images or series_references or edit.get("referenceVideo") or edit.get("referenceAudio"):
             # Keep media mentions out of the script parser's @character syntax.
             source_text = re.sub(r"@(图片|视频|音频)([1-9][0-9]{0,2})(?![0-9])", r"\1 \2", source_text)
-        if "adoptReference" in edit and (type(edit["adoptReference"]) is not bool or
-                                         edit["adoptReference"] and len(images) != 1):
-            raise ValueError("请先上传要直接采用的图片")
-        adopt = not edit.get("imageService") and edit.get("adoptReference", (
-            "adoptReference" in controls and bool(edit.get("referenceImages")) and len(images) == 1 and not source_text.strip()
-            and not edit.get("prompt") and not edit.get("promptModel") and not (reference_prompt and edit.get("vision"))
-            and not series_references and not node.get("prop")
-            and (node["id"] not in linked_subjects or input_mode == "manual")
-        ))
+        if "adoptReference" in edit and type(edit["adoptReference"]) is not bool:
+            raise ValueError("直接采用产物的开关无效")
+        if edit.get("adoptReference") is True:
+            if artifact == "shot.video":
+                if not edit.get("referenceVideo"):
+                    raise ValueError("请先上传要直接作为产物的视频")
+                adopt = not str(edit.get("videoModel", "")).startswith(REGISTRY_VIDEO)
+            else:
+                if len(images) != 1:
+                    raise ValueError("请先上传要直接采用的图片")
+                adopt = not edit.get("imageService")
+        elif edit.get("adoptReference") is False:
+            adopt = False
+        else:
+            adopt = not edit.get("imageService") and (
+                "adoptReference" in controls and artifact != "shot.video"
+                and bool(edit.get("referenceImages")) and len(images) == 1 and not source_text.strip()
+                and not edit.get("prompt") and not edit.get("promptModel") and not (reference_prompt and edit.get("vision"))
+                and not series_references and not node.get("prop")
+                and (node["id"] not in linked_subjects or input_mode == "manual")
+            )
+        if adopt:
+            direct_adopted.add(node["id"])
+        pure_series_reuse = bool(
+            series_asset and series_revision is None and not source_text.strip()
+            and not edit.get("prompt") and not images and not adopt
+        )
+        if pure_series_reuse or (series_asset and series_revision is not None):
+            reused_anchors.add(node["id"])
         if keys and artifact == "shot.video":
-            local_clip = "referenceVideo" in keys and not str(edit.get("videoModel", "")).startswith(REGISTRY_VIDEO)
+            local_clip = "referenceVideo" in keys and (adopt or not str(edit.get("videoModel", "")).startswith(REGISTRY_VIDEO))
             if images or local_clip:
                 direct_video_inputs.add(node["id"])
             if local_clip:
@@ -818,6 +912,9 @@ def engine_workflow(body: Mapping[str, Any], *, preview: dict | None = None, ver
             params.setdefault("promptTemperature", preset["temperature"])
             params.setdefault("promptEffort", preset["effort"])
             params["promptMaxTokens"] = preset["maxTokens"]
+        if adopt:
+            for key in ("imageService", "videoModel", "promptModel", "promptTemperature", "promptEffort", "promptMaxTokens"):
+                params.pop(key, None)
         if series_revision is not None:
             params = {}
         converted = {"id": node["id"], "output": artifact, "params": params,
@@ -857,12 +954,12 @@ def engine_workflow(body: Mapping[str, Any], *, preview: dict | None = None, ver
             converted["seconds"] = edit.get("seconds", node.get("seconds"))
         if "fps" in edit:
             converted["fps"] = edit["fps"]
-        uses_reference_prompt = reference_prompt and not adopt and not series_asset
+        uses_reference_prompt = reference_prompt and not adopt and node["id"] not in reused_anchors
         linked_scene = artifact == "previs.layouts" and input_mode != "manual" and node["id"] in linked_scenes and not images
         vision_has_input = not reference_prompt or uses_reference_prompt
         if artifact == "previs.layouts":
             vision_has_input = bool(images or linked_scene)
-        if visual_verdict or edit.get("vision") and vision_has_input:
+        if not adopt and (visual_verdict or edit.get("vision") and vision_has_input):
             converted["visionModel"] = vision_model
             if uses_reference_prompt:
                 for field in ("promptModel", "promptTemperature", "promptEffort", "promptMaxTokens"):
@@ -891,7 +988,11 @@ def engine_workflow(body: Mapping[str, Any], *, preview: dict | None = None, ver
                 if field in node:
                     converted[field] = node[field]
             if "seriesReference" in converted:
-                converted["seriesLabel"] = node["title"].partition(" · ")[2][:200]
+                converted["seriesLabel"] = (
+                    node.get("params", {}).get("title")
+                    or (node["title"].partition("-")[2] if artifact == "character.anchor_set" and "-" in node["title"]
+                        else node["title"].partition(" · ")[2])
+                )[:200]
         if artifact == "continuity.report":
             if corrections:
                 converted["continuityEdits"] = corrections
@@ -939,7 +1040,7 @@ def engine_workflow(body: Mapping[str, Any], *, preview: dict | None = None, ver
     if target is None and plan.get("awaitingStoryboard"):
         target = next(node["id"] for node in plan["nodes"] if node["artifact"] == "shot.list")
     edges = [edge for edge in plan["edges"] if not (
-        edge["to"] in manual_nodes or edge["to"] in reused_anchors or edge["to"] in edited_text or
+        edge["to"] in manual_nodes or edge["to"] in reused_anchors or edge["to"] in direct_adopted or edge["to"] in edited_text or
         edge["to"] in timeline_masters and edge["label"] in {"shot.video", "shot.music", "shot.voice"} or
         edge["label"] == "shot.image" and edge["to"] in direct_video_inputs or
         edge["label"] == "scene.image" and by_id[edge["to"]]["artifact"] == "previs.layouts" and edge["to"] not in previs_scene_inputs or
@@ -968,20 +1069,20 @@ def engine_workflow(body: Mapping[str, Any], *, preview: dict | None = None, ver
     edit_nodes = {node["id"] for node in nodes if node.get("seriesRevision")}
     has_frame_input = {edge["to"] for edge in edges if edge["label"] == "shot.image"}
     registered_videos = {node["id"]: node for node in nodes
-                         if str(node["params"].get("videoModel", "")).startswith(REGISTRY_VIDEO)}
+                         if not node.get("adoptReference") and str(node["params"].get("videoModel", "")).startswith(REGISTRY_VIDEO)}
     invalid_local_videos = {node["id"]: error for node in nodes
-                            if node["output"] == "shot.video" and node["id"] not in registered_videos
+                            if node["output"] == "shot.video" and not node.get("adoptReference") and node["id"] not in registered_videos
                             and (error := local_video_reference_error(len(uploaded_images(node)), bool(node.get("referenceVideo"))))}
     creative_models = {node["id"]: node["params"]["promptModel"] for node in nodes
                        if node["params"].get("promptModel") and not (
-                           node.get("adoptReference") or node.get("seriesAssetId") or
+                           node.get("adoptReference") or node["id"] in reused_anchors or
                            node.get("referenceVideo") and node["id"] not in registered_videos or
                            node["output"] == "cover.image" and (node["id"] in has_frame_input or uploaded_images(node))
                        )}
     registered_images = {node["id"]: node for node in nodes
                          if node["params"].get("imageService", "").startswith(REGISTRY_IMAGE)
                          and node["id"] not in registered_videos
-                         and not (node.get("adoptReference") or node.get("seriesAssetId"))
+                         and not (node.get("adoptReference") or node["id"] in reused_anchors)
                          and (node["output"] not in {"cover.image", "shot.video"}
                               or node["id"] not in has_frame_input and not (uploaded_images(node) or node.get("referenceVideo")))}
     cloud_voice = {node["id"] for node in nodes if node["params"].get("voiceModel") == "tts-http" and not node.get("referenceAudio")}

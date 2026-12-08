@@ -349,8 +349,11 @@ class ScreenwriterLlm:
                 dialogue.append({"character": who, "line": line,
                              "emotion": str(d.get("emotion") or "").strip()[:8]})
 
+            scene_id = str(s.get("scene_id") or s.get("id") or f"S{i:02d}")
             out.append({
-                "scene_id": str(s.get("scene_id") or s.get("id") or f"S{i:02d}"),
+                "id": scene_id,
+                "scene_id": scene_id,
+                "index": i,
                 "heading": str(s.get("heading") or s.get("location") or ""),
                 "characters": names,
                 "dialogue": dialogue,

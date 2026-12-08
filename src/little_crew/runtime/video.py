@@ -668,7 +668,10 @@ class VideoAssembler:
         # 而这个报错不会在编码阶段暴露（那 20 段都成功了），只在最后一步炸。
         listfile = seg_dir / "concat.txt"
         listfile.write_text(
-            "".join(f"file '{p.resolve().as_posix()}'\n" for p in built),
+            "".join(
+                f"file '{p.resolve().as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'\n"
+                for p in built
+            ),
             encoding="utf-8")
 
         try:

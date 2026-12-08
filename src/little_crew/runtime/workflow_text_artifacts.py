@@ -113,9 +113,39 @@ def editable_fields(product: str, value: dict) -> list[dict]:
     return list(_fields(value))
 
 
-def apply_text_edit(product: str, source: dict, changes: dict) -> dict:
-    if not isinstance(changes, dict) or not changes:
+def editable_fields_meta(product: str, value: dict) -> list[dict]:
+    """Return editable fields plus removable row group metadata when applicable."""
+    fields = editable_fields(product, value)
+    if product == "character.sheet":
+        sheets = value.get("sheets") or []
+        for field in fields:
+            path = json.loads(field["id"])
+            if len(path) >= 2 and path[0] == "sheets" and isinstance(path[1], int) and path[1] < len(sheets):
+                sheet = sheets[path[1]] if isinstance(sheets[path[1]], dict) else {}
+                field["groupIndex"] = path[1]
+                field["groupTitle"] = str(sheet.get("name") or f"角色 {path[1] + 1}")
+                field["removable"] = True
+    return fields
+
+
+def apply_text_edit(product: str, source: dict, changes: dict | None = None, *, remove_indices: list[int] | None = None) -> dict:
+    changes = changes or {}
+    if not isinstance(changes, dict):
         raise ValueError("请先修改要保存的文字")
+    removed: list[int] = []
+    if remove_indices is not None and remove_indices != []:
+        if product != "character.sheet":
+            raise ValueError("该产物暂不支持删除条目")
+        if not isinstance(remove_indices, list) or any(type(idx) is not int for idx in remove_indices):
+            raise ValueError("删除的角色索引无效")
+        sheets = source.get("sheets") if isinstance(source, dict) else None
+        if not isinstance(sheets, list):
+            raise ValueError("角色设定数据格式无效")
+        removed = list(dict.fromkeys(remove_indices))
+        if any(not 0 <= idx < len(sheets) for idx in removed):
+            raise ValueError("删除的角色索引超出范围")
+    if not changes and not removed:
+        raise ValueError("请先修改或删除要保存的内容")
     fields = {entry["id"] for entry in editable_fields(product, source)}
     result = deepcopy(source)
     for field, text in changes.items():
@@ -130,6 +160,11 @@ def apply_text_edit(product: str, source: dict, changes: dict) -> dict:
         row[path[-1]] = text.strip()
         if isinstance(row, dict) and path[-1] == "text" and product in {"script.final", "script.draft"}:
             row["dialogue"] = [{"character": line["character"], "line": line["text"]} for line in parse_dialogue(text)]
+    if removed and product == "character.sheet":
+        drop_set = set(removed)
+        surviving = [row for idx, row in enumerate(result.get("sheets", [])) if idx not in drop_set]
+        result["sheets"] = surviving
+        result["count"] = len(surviving)
     return result
 
 

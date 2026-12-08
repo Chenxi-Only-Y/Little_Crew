@@ -8,7 +8,7 @@
 3 **真的有人读**：episode.body 的 key 必须在 `api/server.py` 里被读取；
    workflow.params / node.field 的 key 必须在节点执行器/请求校验里被读取。
    —— 这一条是"假控件"的守门员：前端可以加控件，但 control 的 key 没人读就是红。
-4 **角色映射完整**：默认名册 17 个职位都有参数组，组必须存在。
+4 **角色映射完整**：全部默认名册职位（15 位）都有参数组，组必须存在。
 5 **校验语义**：未知字段拒绝、类型/范围收敛、默认值补齐。
 6 **项目级 → 请求体**：只有 `episode.body` 落点的字段会进请求体。
 7 **职业级默认值**：`workflow.params` 落点的字段可作为节点默认值。
@@ -61,7 +61,11 @@ def main() -> int:
     print(); print("B. 真的有人读（防假控件）")
     server = _read("src/little_crew/api/server.py")
     node_fields = _read("src/little_crew/runtime/node_workflow.py")
-    node_params = _read("src/little_crew/runtime/node_workflow_roles.py")
+    engines_dir = Path(__file__).resolve().parents[3] / "src/little_crew/runtime/workflow_engines"
+    node_params = "\n".join([
+        _read("src/little_crew/runtime/node_workflow_roles.py"),
+        *(p.read_text(encoding="utf-8") for p in sorted(engines_dir.glob("*.py"))),
+    ])
     role_overrides = _read("src/little_crew/runtime/role_overrides.py")
     crew_read = set(re.findall(r'"([a-z_]+)"', role_overrides.split("unsupported")[0]))
     body_read = set(re.findall(r'body\.get\("([a-zA-Z][\w.]*)"', server))
@@ -102,7 +106,7 @@ def main() -> int:
     unknown = sorted(set(roles) - roster_ids)
     bad_group = [rid for rid, entry in roles.items()
                  if not isinstance(entry, dict) or str(entry.get("group")) not in groups]
-    check("C1 ★★★ 名册 17 个职位都有参数组", not unmapped, str(unmapped))
+    check("C1 ★★★ 全部默认名册职位（15 位）都有参数组", not unmapped, str(unmapped))
     check("C2 ★★ 没有名册外的职业", not unknown, str(unknown))
     check("C3 ★★ 每个职业引用的组都存在", not bad_group, str(bad_group))
     presets = data.get("presets") or {}

@@ -49,42 +49,53 @@ class TemplateError(ValueError):
 _PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
+def _string_mask(template: str) -> list[bool]:
+    """Return a per-character mask indicating whether each index in `template` is inside a JSON string."""
+    mask = [False] * len(template)
+    in_str = False
+    escaped = False
+    for idx, ch in enumerate(template):
+        mask[idx] = in_str
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+                mask[idx] = False
+        elif ch == '"':
+            in_str = True
+    return mask
+
+
 def render_body_template(template: str,
                          values: Mapping[str, Any]) -> dict[str, Any]:
-    """把 ``body_template`` 里的占位符替换成实际值，返回可提交的 dict。
+    """把 ``body_template`` 里的占位符按单次扫描替换成实际值，返回可提交的 dict。
 
-    **关键安全点 1：引号感知**
-    模板里通常写成 ``"prompt": "{prompt}"``（占位符已被引号包住）。
-    若此时把 ``json.dumps(v)`` 的结果（**自带外层引号**）塞进去，
-    会得到 ``""值""`` —— 坏 JSON。因此本函数检测占位符两侧是否已有引号：
-
-      - 已有引号 -> 插入**去掉外层引号**的转义内容
-      - 没有引号 -> 插入完整的 JSON 字面量（字符串自带引号，数值/布尔为裸字面量）
-
-    这样模板作者写哪种形式都正确。
-
-    **关键安全点 2：必须用 json.dumps 转义**
-    提示词里出现引号、反斜杠、换行是常态。手工拼接字符串会在第一个引号处
-    破坏 JSON 结构 —— 这是手写 JSON 模板最常见的严重缺陷。
-
-    **关键安全点 3：替换后必须重新解析校验**
-    宁可在这里报错，也不要让一个坏 JSON 发出去（云端会返回难懂的 400）。
-
-    **关键安全点 4：容器要序列化成 JSON 字面量，不能 ``str()``**
-    ⚠️ 踩过：早先列表/字典走了字符串分支，于是
-    ``[{"role": "user", …}]`` 变成**字符串** ``"[{'role': 'user', …}]"``
-    （Python repr，单引号），服务端报 ``messages: invalid type: string``。
-    这类错误极难归因 —— **模板对、值对、也是合法 JSON**，
-    只是语义从"数组"变成了"字符串"。
+    单次扫描原模板（不重扫已填入的用户文本），因此：
+      1. 用户文本里的 `{name}` 等字面量不会误报 `F-SUBMIT-TEMPLATE`；
+      2. 用户文本里的 `{temperature}` 等不会被后续替换二阶篡改或注入双引号。
     """
-    rendered = template
-    for key, val in values.items():
-        token = "{" + key + "}"
-        idx = rendered.find(token)
-        if idx < 0:
-            continue
+    matches = list(_PLACEHOLDER_RE.finditer(template))
+    missing = sorted({m.group(1) for m in matches if m.group(1) not in values})
+    if missing:
+        raise TemplateError(
+            "F-SUBMIT-TEMPLATE",
+            f"请求体模板里有未替换的占位符 {missing} —— "
+            f"模板要求的入参与实际提供的不一致（拼写错误？）",
+            detail={"missing": missing,
+                    "provided": sorted(values),
+                    "rendered": template[:400]},
+        )
 
-        # 数值/布尔/空 -> 裸字面量（模板里本来就不该给它们加引号）
+    in_str_mask = _string_mask(template)
+    parts: list[str] = []
+    cursor = 0
+    for match in matches:
+        parts.append(template[cursor:match.start()])
+        key = match.group(1)
+        val = values[key]
         if isinstance(val, bool):
             lit = "true" if val else "false"
         elif val is None:
@@ -92,39 +103,15 @@ def render_body_template(template: str,
         elif isinstance(val, (int, float)):
             lit = json.dumps(val)
         elif isinstance(val, (list, tuple, Mapping)):
-            # **容器必须序列化成 JSON 字面量**，不能先 str() —— 见上面第 4 点
             lit = json.dumps(list(val) if isinstance(val, tuple) else val,
                              ensure_ascii=False)
         else:
-            encoded = json.dumps(str(val), ensure_ascii=False)  # 自带外层引号
-            before = rendered[idx - 1] if idx > 0 else ""
-            after_pos = idx + len(token)
-            after = rendered[after_pos] if after_pos < len(rendered) else ""
-            if before == '"' and after == '"':
-                lit = encoded[1:-1]      # 模板已加引号，只插转义后的内容
-            else:
-                lit = encoded            # 模板未加引号，插入完整字符串字面量
-
-        rendered = rendered.replace(token, lit)
-
-    # **未替换的占位符必须报错，不能静默发出去。**
-    #
-    # 早期版本直接进入下面的 json.loads —— 而 `{"prompt": "{prompt}"}`
-    # 本身是**合法 JSON**，于是校验通过、请求发出、服务收到一个字面量
-    # `"{prompt}"` 并返回一张与提示词毫无关系的图。
-    #
-    # 这类失败极难归因：服务不报错、我们有产物、图也"看起来像那么回事"。
-    # 一个拼错的占位符（`{promt}`）就能触发它。
-    leftover = _PLACEHOLDER_RE.findall(rendered)
-    if leftover:
-        raise TemplateError(
-            "F-SUBMIT-TEMPLATE",
-            f"请求体模板里有未替换的占位符 {sorted(set(leftover))} —— "
-            f"模板要求的入参与实际提供的不一致（拼写错误？）",
-            detail={"missing": sorted(set(leftover)),
-                    "provided": sorted(values),
-                    "rendered": rendered[:400]},
-        )
+            encoded = json.dumps(str(val), ensure_ascii=False)
+            lit = encoded[1:-1] if in_str_mask[match.start()] else encoded
+        parts.append(lit)
+        cursor = match.end()
+    parts.append(template[cursor:])
+    rendered = "".join(parts)
 
     try:
         obj = json.loads(rendered)

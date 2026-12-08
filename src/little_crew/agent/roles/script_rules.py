@@ -152,14 +152,103 @@ def _flaws_of(scene: Mapping[str, Any]) -> list[str]:
             if not re.search(_STRUCTURE_PATTERNS[key], blob)]
 
 
+_NON_CHARACTER_LABELS: frozenset[str] = frozenset({
+    "旁白", "画外音", "字幕", "场景", "场次", "时间", "地点", "环境", "氛围",
+    "画面", "镜头", "景别", "运镜", "动作", "台词", "对白", "音效", "声音",
+    "配乐", "音乐", "道具", "服装", "造型", "灯光", "色调", "画风", "风格",
+    "主题", "题材", "受众", "简介", "梗概", "摘要", "备注", "说明", "提示",
+    "注意", "要求", "目标", "节奏", "标题", "剧名", "集名", "分集", "人物",
+    "角色", "出场人物", "出场角色", "主要人物", "主要角色", "演员", "主演",
+    "开场", "结尾", "片尾", "过场", "转场", "特效", "特写", "全景", "中景",
+    "近景", "远景", "背景", "设定", "制作简报", "编剧", "分镜", "总结",
+    "OS", "VO", "BGM", "SFX", "INT", "EXT",
+})
+_NON_CHARACTER_SUFFIXES = ("简报", "要求", "目标", "说明", "设定", "背景", "备注", "提示", "阶段", "流程", "参数", "简介", "摘要")
+_PRONOUN_STOPWORDS: frozenset[str] = frozenset({"他", "她", "它", "我", "你", "您", "他们", "她们", "它们", "我们", "你们", "大家", "众人"})
+_ACTION_SUBSTRINGS = (
+    "低头", "抬头", "转身", "摇头", "点头", "皱眉", "叹气", "沉默", "轻声", "小声", "大声",
+    "突然", "忽然", "一边", "正在", "手里", "脸上", "眼中", "心里", "伸手", "抬手", "手机",
+    "屏幕", "门口", "窗外", "冷笑", "苦笑", "微笑", "笑道", "说道", "问道", "喊道", "答道",
+    "回道", "看着", "盯着", "望着", "走进", "走出", "站起", "坐下", "拿起", "放下", "推开", "拉开",
+)
+_ACTION_SUFFIX_CHARS = frozenset("看说问笑哭走站坐跑拿放低抬转摇点皱叹轻小大冷淡微突忽盯望回伸推拉打开关手脸眼心头身脚嘴眉气着了")
+
+
+def _is_valid_character_name(name: str, *, explicit: bool = False) -> bool:
+    cleaned = name.strip()
+    if not cleaned or cleaned.isdigit():
+        return False
+    if explicit:
+        return len(cleaned) <= 20
+    if cleaned in _NON_CHARACTER_LABELS or cleaned.upper() in _NON_CHARACTER_LABELS:
+        return False
+    if re.match(r"^(?:第\d+|场\d+|镜\d+|图\d+|SC[-_]?\d+|SH[-_])", cleaned, re.I):
+        return False
+    if cleaned in _PRONOUN_STOPWORDS:
+        return False
+    if any(cleaned.endswith(suffix) for suffix in _NON_CHARACTER_SUFFIXES):
+        return False
+    if any(sub in cleaned for sub in _ACTION_SUBSTRINGS):
+        return False
+    max_len = 4 if re.fullmatch(r"[\u4e00-\u9fff]+", cleaned) else 8
+    return 2 <= len(cleaned) <= max_len and not re.search(r"[\s，。！？；：、/\\]", cleaned)
+
+
+def extract_characters(text: str, *, heading: str = "") -> tuple[str, ...]:
+    """从剧本文本中提取人物名（兼容 @角色名、CHAR-xxxx、角色清单行与带/不带引号对白）。"""
+    blob = f"{text}\n{heading}" if heading else text
+    seen: dict[str, bool] = {}
+
+    def record(candidate: str, *, explicit: bool) -> None:
+        cleaned = candidate.strip()
+        if _is_valid_character_name(cleaned, explicit=explicit):
+            seen[cleaned] = seen.get(cleaned, False) or explicit
+
+    for name in re.findall(r"@([\w\u4e00-\u9fff]{1,12})", blob):
+        record(name, explicit=True)
+    for cid in re.findall(r"\b(CHAR-\d{4})\b", blob):
+        record(cid, explicit=True)
+    for raw_list in re.findall(
+        r"(?m)^\s*(?:人物|角色|出场人物|出场角色|主要人物|主要角色|演员|主演)[：:]\s*(.+)$",
+        text,
+    ):
+        for part in re.split(r"[、，,；;/]+", raw_list):
+            candidate = re.sub(r"[（(][^）)]*[）)]", "", part).strip()
+            candidate = re.split(r"[:：\-—]", candidate, maxsplit=1)[0].strip()
+            record(candidate, explicit=False)
+    for name in re.findall(
+        r'(?m)^\s*([\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z0-9·]{0,11})(?:\s*[（(][^）)\n]{1,20}[）)])?\s*[：:]\s*[「“"]',
+        text,
+    ):
+        record(name, explicit=False)
+    for name in re.findall(
+        r"(?m)^\s*([\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z0-9·]{0,6})(?:\s*[（(][^）)\n]{1,16}[）)])?\s*[：:]\s*(?=[^\s：:/])",
+        text,
+    ):
+        record(name, explicit=False)
+    clean_prefixes = [item for item in seen if len(item) >= 2]
+    filtered = [
+        item for item, is_explicit in seen.items()
+        if is_explicit or not any(
+            len(item) > len(prefix) and item.startswith(prefix)
+            and any(ch in _ACTION_SUFFIX_CHARS for ch in item[len(prefix):])
+            for prefix in clean_prefixes
+        )
+    ]
+    return tuple(filtered)
+
+
 def _characters_of(scene: Mapping[str, Any]) -> tuple[str, ...]:
-    """从场次文本里抽出角色名（``@名字`` 标记或已知资产 id）。"""
-    text = str(scene.get("text", "")) + str(scene.get("heading", ""))
-    found = re.findall(r"@([\w\u4e00-\u9fff]{1,12})", text)
-    found += re.findall(r"\b(CHAR-\d{4})\b", text)
+    """从场次结构或文本里抽出角色名（过滤旁白/字幕等非人物标签）。"""
     seen: dict[str, None] = {}
-    for f in found:
-        seen.setdefault(f, None)
+    declared = scene.get("characters")
+    if isinstance(declared, (list, tuple)):
+        for raw in declared:
+            name = str(raw).strip()
+            if _is_valid_character_name(name, explicit=True):
+                seen.setdefault(name, None)
+    for name in extract_characters(str(scene.get("text", "")), heading=str(scene.get("heading", ""))):
+        seen.setdefault(name, None)
     return tuple(seen)
 
 

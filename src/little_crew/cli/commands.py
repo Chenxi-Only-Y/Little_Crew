@@ -356,7 +356,9 @@ def cmd_episode(args: Any) -> int:
     vision = bool(getattr(args, "vision_review", False)) or qc
     vision_max = int(getattr(args, "vision_max", 12))
     try:
-        media_options(voice=voice, vision_review=vision, vision_max=vision_max,
+        media_options(voice=voice, vision_review=vision,
+                      vision_model=str(getattr(args, "vision_model", "") or ""),
+                      vision_max=vision_max,
                       lipsync=bool(getattr(args, "lipsync", False)))
         llm_roles = ("producer", "previs", "art", "scene", "schedule", "gaffer", "compliance", "critics", "qc")
         selected_llm = [f"--llm-{name}" for name in llm_roles if getattr(args, f"llm_{name}", False)]
@@ -387,7 +389,20 @@ def cmd_episode(args: Any) -> int:
     if getattr(args, "fresh", False) and work.exists():
         import shutil
 
-        shutil.rmtree(work, ignore_errors=True)
+        resolved_work = work.resolve()
+        resolved_cwd = Path.cwd().resolve()
+        resolved_home = Path.home().resolve()
+        if (resolved_work == resolved_work.parent
+                or resolved_work == resolved_home
+                or resolved_work == resolved_cwd
+                or resolved_cwd.is_relative_to(resolved_work)):
+            print(f"[X] 拒绝使用 --fresh 清空危险目录：{resolved_work}", file=sys.stderr)
+            return ExitCode.USAGE
+        try:
+            shutil.rmtree(resolved_work)
+        except OSError as exc:
+            print(f"[X] --fresh 清空目录失败（{resolved_work}）：{exc}", file=sys.stderr)
+            return ExitCode.ENVIRONMENT
     work.mkdir(parents=True, exist_ok=True)
 
     if args.script:
@@ -450,6 +465,11 @@ def cmd_episode(args: Any) -> int:
             print(f"渲染模型选择失败：{_e_ms}", file=sys.stderr)
             return ExitCode.ENVIRONMENT
 
+        if _is_local_be(be) and getattr(args, "local_gen", "") and local_ep:
+            import dataclasses as _dc
+
+            be = _dc.replace(be, endpoint=local_ep)
+
         ch = HttpChannel(be, timeout_s=1800)
         if _is_local_be(be):
             print(f"  外置 local-gen HTTP：{be.endpoint}")
@@ -508,7 +528,7 @@ def cmd_episode(args: Any) -> int:
                          or "mimo-v2.6-flash"),
         llm_critic_model=str(getattr(args, "llm_critic_model", "GLM-5.3-flash")
                              or "GLM-5.3-flash"),
-        director=bool(getattr(args, "llm_director", False)),
+        director=bool(getattr(args, "llm_producer", False) or getattr(args, "llm_director", False)),
         previs=bool(getattr(args, "llm_previs", False)),
         art=bool(getattr(args, "llm_art", False)),
         scene=bool(getattr(args, "llm_scene", False)),
@@ -671,21 +691,33 @@ def cmd_episode(args: Any) -> int:
 # ---------------------------------------------------------------------------
 
 def _http_json(url: str, *, method: str = "GET",
-               body: dict | None = None, timeout: float = 30.0, raw_response: bool = False):
+               body: dict | None = None, timeout: float = 30.0,
+               raw_response: bool = False, max_bytes: int | None = None):
     """最小 JSON 客户端（只用标准库）。返回 `(status, payload)`。"""
     import json as _json
+    import os as _os
     import urllib.error as _ue
+    import urllib.parse as _up
     import urllib.request as _ur
 
+    parsed = _up.urlsplit(str(url or ""))
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return 0, {"error": f"无效服务地址：{url!r}（仅支持 http/https）"}
+    limit = int(max_bytes if max_bytes is not None else (512 * 1024 * 1024 if raw_response else 16 * 1024 * 1024))
     data = None
     headers = {"Accept": "application/json"}
+    token = str(_os.environ.get("LITTLE_CREW_API_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     if body is not None:
         data = _json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
     req = _ur.Request(url, data=data, headers=headers, method=method)
     try:
         with _ur.urlopen(req, timeout=timeout) as r:
-            raw = r.read()
+            raw = r.read(limit + 1)
+            if len(raw) > limit:
+                return 0, {"error": f"响应体超过上限（>{limit} bytes）"}
             if raw_response:
                 return r.status, raw
             try:
@@ -693,7 +725,7 @@ def _http_json(url: str, *, method: str = "GET",
             except Exception:                                 # noqa: BLE001
                 return r.status, raw
     except _ue.HTTPError as e:
-        raw = e.read()
+        raw = e.read(1024 * 1024)
         try:
             return e.code, _json.loads(raw.decode("utf-8"))
         except Exception:                                     # noqa: BLE001
@@ -708,8 +740,13 @@ def cmd_serve(args: Any) -> int:
     import threading as _th
 
     web = str(getattr(args, "web", "") or "")
-    httpd = serve(host=args.host, port=args.port, web_root=web or None)
-    address = f"http://{args.host}:{httpd.server_port}"
+    try:
+        httpd = serve(host=args.host, port=args.port, web_root=web or None)
+    except ValueError as exc:
+        print(f"启动服务参数无效：{exc}", file=sys.stderr)
+        return ExitCode.USAGE
+    display_host = f"[{args.host}]" if ":" in str(args.host) and not str(args.host).startswith("[") else args.host
+    address = f"http://{display_host}:{httpd.server_port}"
     print(f"  启动 API：{address}")
     print("  端点：POST /v1/episode · GET /v1/runs/{id} · "
           "GET /v1/runs/{id}/artifacts · GET /v1/capabilities")
@@ -797,7 +834,7 @@ def cmd_fetch(args: Any) -> int:
             print(f"    ✗ {name}：HTTP {st2}")
             continue
         target = out / name
-        if not target.resolve().is_relative_to(out.resolve()):
+        if target.is_symlink() or not target.resolve().is_relative_to(out.resolve()):
             print(f"    ✗ 产物目标越界：{name!r}")
             continue
         target.parent.mkdir(parents=True, exist_ok=True)

@@ -298,9 +298,18 @@ def test_all_episode_professions_execute_on_one_graph(tmp_path, monkeypatch):
     from little_crew.runtime.node_workflow import ROLE_CONTRACTS
 
     pytest.importorskip("PIL")
+    from PIL import Image
+
     if not find_ffmpeg():
         pytest.skip("本地视频测试需要 FFmpeg")
     monkeypatch.setenv("LITTLE_CREW_OUT_ROOT", str(tmp_path))
+    api = ApiServer()
+    raw = io.BytesIO()
+    Image.new("RGB", (64, 64), "gray").save(raw, "PNG")
+    status, uploaded = api.route("POST", "/v1/workflow-frames",
+                                 {"image": base64.b64encode(raw.getvalue()).decode("ascii")})
+    assert status == 201, uploaded
+    prop_ref = uploaded["frame"]
     graph = {
         "nodes": [
             {"id": "story", "output": "source.novel", "text": "[场1] 末班站台\n林夏：「信给你。」\n林夏上车。"},
@@ -319,6 +328,7 @@ def test_all_episode_professions_execute_on_one_graph(tmp_path, monkeypatch):
     job("art", "production_designer", "art.bible", "final", "plan")
     job("space", "scene_designer", "scene.library", "final", "art")
     job("character", "character_designer", "character.sheet", "final")
+    job("prop", "prop_designer", "prop.image", "final", adoptReference=True, referenceImage=prop_ref)
     job("light", "gaffer", "lighting.plan", "space")
     job("shot", "storyboard_artist", "shot.list", "final", "character", "space", "light", "plan", "art")
     job("frame", "first_frame_designer", "shot.image", "shot", frame="demo:a")
@@ -337,12 +347,11 @@ def test_all_episode_professions_execute_on_one_graph(tmp_path, monkeypatch):
     job("review", "review_board", "review.verdict", "master", "continuity", "shot")
 
     assert {node["role"] for node in graph["nodes"] if "role" in node} == {role.agent_id for role in DEFAULT_ROSTER}
-    api = ApiServer()
     status, catalog = api.route("GET", "/v1/crew", {})
     assert status == 200
-    assert {role["id"] for role in catalog["roles"]} == set(ROLE_CONTRACTS) == (
-        {role.agent_id for role in DEFAULT_ROSTER} | {"prop_designer"}
-    )
+    assert {role["id"] for role in catalog["roles"]} == set(ROLE_CONTRACTS) == {
+        role.agent_id for role in DEFAULT_ROSTER
+    }
     status, result = api.route("POST", "/v1/workflow", graph)
     assert status == 200, result
     nodes = result["nodes"]

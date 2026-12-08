@@ -34,6 +34,8 @@ get_registry().role_implementation("showrunner", "plan")
 from __future__ import annotations
 
 import importlib
+import sys
+import threading
 from dataclasses import dataclass, field
 from types import ModuleType
 from typing import Any, Callable, Mapping
@@ -138,6 +140,7 @@ class PluginRegistry:
     """进程内插件表；可注册/卸载/查能力/查职位。"""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._plugins: dict[str, PluginManifest] = {}
         #: agent_id -> 插件名（职位索引，跨插件唯一）
         self._position_owners: dict[str, str] = {}
@@ -145,101 +148,119 @@ class PluginRegistry:
     def register(self, manifest: PluginManifest) -> None:
         if not isinstance(manifest, PluginManifest):
             raise PluginError("只能注册 PluginManifest")
-        if manifest.name in self._plugins:
-            raise PluginError(f"插件已注册：{manifest.name}")
-        ids = _position_ids(manifest)
-        clash = {pid: self._position_owners[pid] for pid in ids
-                 if pid in self._position_owners}
-        if clash:
-            raise PluginError(
-                f"插件 {manifest.name} 的职位 agent_id 已被其他插件声明：{clash}"
-                f"（跨插件重复声明同一职位；本次注册被拒绝）")
-        self._plugins[manifest.name] = manifest
-        for pid in ids:
-            self._position_owners[pid] = manifest.name
+        with self._lock:
+            if manifest.name in self._plugins:
+                raise PluginError(f"插件已注册：{manifest.name}")
+            ids = _position_ids(manifest)
+            clash = {pid: self._position_owners[pid] for pid in ids
+                     if pid in self._position_owners}
+            if clash:
+                raise PluginError(
+                    f"插件 {manifest.name} 的职位 agent_id 已被其他插件声明：{clash}"
+                    f"（跨插件重复声明同一职位；本次注册被拒绝）")
+            existing_caps = self.capabilities()
+            cap_clash = {cap: existing_caps[cap] for cap in manifest.provides
+                         if cap in existing_caps}
+            if cap_clash:
+                raise PluginError(
+                    f"插件 {manifest.name} 的能力已被其他插件声明：{cap_clash}"
+                    f"（跨插件重复声明同一能力；本次注册被拒绝）")
+            self._plugins[manifest.name] = manifest
+            for pid in ids:
+                self._position_owners[pid] = manifest.name
 
     def unload(self, name: str) -> bool:
-        m = self._plugins.get(str(name))
-        if m is None:
-            return False
-        provided = set(m.provides)
-        for other in self._plugins.values():
-            if other.name == m.name:
-                continue
-            hit = provided.intersection(other.requires)
-            if hit:
-                raise PluginError(
-                    f"插件 {other.name} 依赖 {m.name} 的能力 {sorted(hit)}，不能卸载")
-        self._plugins.pop(m.name, None)
-        # 同步移除该插件的职位索引（只删归属本插件的，防御未来共享声明）
-        for pid, owner in list(self._position_owners.items()):
-            if owner == m.name:
-                self._position_owners.pop(pid, None)
-        return True
+        with self._lock:
+            m = self._plugins.get(str(name))
+            if m is None:
+                return False
+            provided = set(m.provides)
+            for other in self._plugins.values():
+                if other.name == m.name:
+                    continue
+                hit = provided.intersection(other.requires)
+                if hit:
+                    raise PluginError(
+                        f"插件 {other.name} 依赖 {m.name} 的能力 {sorted(hit)}，不能卸载")
+            self._plugins.pop(m.name, None)
+            # 同步移除该插件的职位索引（只删归属本插件的，防御未来共享声明）
+            for pid, owner in list(self._position_owners.items()):
+                if owner == m.name:
+                    self._position_owners.pop(pid, None)
+            return True
 
     def get(self, name: str) -> PluginManifest | None:
-        return self._plugins.get(str(name))
+        with self._lock:
+            return self._plugins.get(str(name))
 
     def names(self) -> list[str]:
-        return sorted(self._plugins)
+        with self._lock:
+            return sorted(self._plugins)
 
     def capabilities(self) -> dict[str, str]:
-        out: dict[str, str] = {}
-        for m in self._plugins.values():
-            for k in m.provides:
-                out[k] = m.name
-        return out
+        with self._lock:
+            out: dict[str, str] = {}
+            for m in self._plugins.values():
+                for k in m.provides:
+                    out[k] = m.name
+            return out
 
     def provider(self, capability: str) -> Callable[..., Any]:
         cap = str(capability)
-        for m in self._plugins.values():
-            fn = m.provides.get(cap)
-            if fn is not None:
-                return fn
+        with self._lock:
+            for m in self._plugins.values():
+                fn = m.provides.get(cap)
+                if fn is not None:
+                    return fn
         raise PluginError(f"没有插件提供能力 {cap}（请先 load_plugins）")
 
     # ---- 职位（2026-11-18，B1 全职业插件化）---------------------------
 
     def positions(self) -> list[Any]:
         """全部已注册插件的职位（**按插件注册顺序**，插件内按声明顺序）。"""
-        out: list[Any] = []
-        for m in self._plugins.values():
-            out.extend(m.positions)
-        return out
+        with self._lock:
+            out: list[Any] = []
+            for m in self._plugins.values():
+                out.extend(m.positions)
+            return out
 
     def default_roster(self) -> tuple[Any, ...]:
         """**默认名册**职位：仅 `default_roster=True` 的插件声明（默认 19 条）。"""
-        out: list[Any] = []
-        for m in self._plugins.values():
-            if m.default_roster:
-                out.extend(m.positions)
-        return tuple(out)
+        with self._lock:
+            out: list[Any] = []
+            for m in self._plugins.values():
+                if m.default_roster:
+                    out.extend(m.positions)
+            return tuple(out)
 
     def position_owner(self, agent_id: str) -> str:
         """职位归哪个插件；未注册 -> 空串。"""
-        return self._position_owners.get(str(agent_id), "")
+        with self._lock:
+            return self._position_owners.get(str(agent_id), "")
 
     def role_implementation(self, agent_id: str, variant: str) -> Callable[..., Any]:
         """按职位归属查找执行入口；找不到时回退到**隐藏 provider**。"""
-        owner = self.get(self.position_owner(agent_id))
-        if owner is not None:
-            impl = owner.implementations.get(agent_id, {}).get(variant)
-            if impl is not None:
-                return impl
-        for manifest in self._plugins.values():
-            impl = (manifest.providers or {}).get(agent_id, {}).get(variant)
-            if impl is not None:
-                return impl
+        with self._lock:
+            owner = self.get(self.position_owner(agent_id))
+            if owner is not None:
+                impl = owner.implementations.get(agent_id, {}).get(variant)
+                if impl is not None:
+                    return impl
+            for manifest in self._plugins.values():
+                impl = (manifest.providers or {}).get(agent_id, {}).get(variant)
+                if impl is not None:
+                    return impl
         raise PluginError(f"职位 {agent_id!r} 没有已注册的 {variant!r} 实现")
 
     def default_role_factories(self) -> dict[str, Callable[..., Any]]:
         """默认单集插件中明确声明为 default 的构造器。"""
-        return {
-            agent_id: variants["default"]
-            for manifest in self._plugins.values() if manifest.default_roster
-            for agent_id, variants in manifest.implementations.items()
-            if "default" in variants
-        }
+        with self._lock:
+            return {
+                agent_id: variants["default"]
+                for manifest in self._plugins.values() if manifest.default_roster
+                for agent_id, variants in manifest.implementations.items()
+                if "default" in variants
+            }
 
 
 _GLOBAL = PluginRegistry()
@@ -272,49 +293,77 @@ def load_plugin(module: str | ModuleType) -> PluginManifest:
     manifest = getattr(mod, "PLUGIN", None)
     if not isinstance(manifest, PluginManifest):
         raise PluginError(f"模块 {getattr(mod, '__name__', mod)} 没有 PLUGIN 清单")
-    _check_requires(manifest)
-    _GLOBAL.register(manifest)
+    with _GLOBAL._lock:
+        _check_requires(manifest)
+        _GLOBAL.register(manifest)
     return manifest
 
 
 def load_plugins(modules: list[str] | tuple[str, ...]) -> list[PluginManifest]:
-    """按依赖拓扑加载一批插件（依赖在前）；缺依赖/成环 -> PluginError。"""
+    """按依赖拓扑加载一批插件（依赖在前）；缺依赖/成环 -> PluginError（失败全批回滚）。"""
     mods = list(modules or ())
     manifests: dict[str, PluginManifest] = {}
+    mod_by_name: dict[str, ModuleType] = {}
     for m in mods:
         mod = importlib.import_module(m) if isinstance(m, str) else m
         man = getattr(mod, "PLUGIN", None)
         if not isinstance(man, PluginManifest):
             raise PluginError(f"模块 {getattr(mod, '__name__', mod)} 没有 PLUGIN 清单")
+        if man.name in manifests:
+            raise PluginError(f"插件批次内名称重复：{man.name}")
         manifests[man.name] = man
-    # 插件能力 -> 提供者
-    provider: dict[str, str] = {}
-    for man in manifests.values():
-        for cap in man.provides:
-            provider[cap] = man.name
-    order: list[str] = []
-    done: set[str] = set()
-    while len(order) < len(manifests):
-        ready = []
-        for name, man in manifests.items():
-            if name in done:
-                continue
-            deps = {provider.get(r) for r in man.requires if provider.get(r)}
-            if deps <= done:
-                ready.append(name)
-        if not ready:
-            raise PluginError("插件依赖有环或缺少依赖")
-        for name in sorted(ready):
-            if name not in done:
-                done.add(name)
-                order.append(name)
-    out = []
-    for name in order:
-        mod = next(m for m in mods
-                   if getattr(importlib.import_module(m) if isinstance(m, str) else m,
-                              "PLUGIN", None) is manifests[name])
-        out.append(load_plugin(mod))
-    return out
+        mod_by_name[man.name] = mod
+
+    with _GLOBAL._lock:
+        provider: dict[str, str] = {}
+        for man in manifests.values():
+            for cap in man.provides:
+                if cap in provider:
+                    raise PluginError(
+                        f"插件批次内能力冲突：{cap} 同时由 {provider[cap]} 与 {man.name} 提供"
+                    )
+                provider[cap] = man.name
+
+        available_caps = set(_GLOBAL.capabilities()) | CORE_CAPABILITIES | set(provider)
+        for man in manifests.values():
+            missing = [r for r in man.requires if r not in available_caps]
+            if missing:
+                raise PluginError(
+                    f"插件 {man.name} 缺少依赖能力 {missing}（先加载依赖插件）"
+                )
+
+        order: list[str] = []
+        done: set[str] = set()
+        while len(order) < len(manifests):
+            ready = []
+            for name, man in manifests.items():
+                if name in done:
+                    continue
+                deps = {provider.get(r) for r in man.requires if provider.get(r)}
+                if deps <= done:
+                    ready.append(name)
+            if not ready:
+                raise PluginError("插件依赖有环或缺少依赖")
+            for name in sorted(ready):
+                if name not in done:
+                    done.add(name)
+                    order.append(name)
+
+        out: list[PluginManifest] = []
+        registered_names: list[str] = []
+        try:
+            for name in order:
+                manifest = load_plugin(mod_by_name[name])
+                registered_names.append(manifest.name)
+                out.append(manifest)
+        except Exception:
+            for name in reversed(registered_names):
+                try:
+                    _GLOBAL.unload(name)
+                except PluginError as rollback_err:
+                    sys.stderr.write(f"[plugin] rollback unload {name!r} failed: {rollback_err}\n")
+            raise
+        return out
 
 
 #: **默认插件模块**：导入 `agent.roster` 时自动确保注册（默认 19 职位名册）。
@@ -329,6 +378,7 @@ def ensure_default_plugins() -> list[PluginManifest]:
     会重新注册，而 `DEFAULT_ROSTER` 是模块级快照，不会因此改变。
     """
     out: list[PluginManifest] = []
+    loaded: list[PluginManifest] = []
     for module in DEFAULT_PLUGIN_MODULES:
         try:
             mod = importlib.import_module(module)
@@ -340,10 +390,13 @@ def ensure_default_plugins() -> list[PluginManifest]:
         if not isinstance(manifest, PluginManifest):
             raise PluginError(
                 f"默认插件模块 {module!r} 没有 PLUGIN: PluginManifest")
-        existing = _GLOBAL.get(manifest.name)
-        if existing is not None:
-            out.append(existing)
-            continue
-        _GLOBAL.register(manifest)
-        out.append(manifest)
+        loaded.append(manifest)
+    with _GLOBAL._lock:
+        for manifest in loaded:
+            existing = _GLOBAL.get(manifest.name)
+            if existing is not None:
+                out.append(existing)
+                continue
+            _GLOBAL.register(manifest)
+            out.append(manifest)
     return out

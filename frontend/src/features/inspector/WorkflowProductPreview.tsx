@@ -13,12 +13,14 @@ const frameSources: Record<string, string> = {
   sample: "采用示例图", linked: "采用上游图片", uploaded: "采用上传图片", generated: "由出图服务生成",
 };
 
-export type TextEditField = { id: string; label: string; value: string };
+export type TextEditField = { id: string; label: string; value: string; groupIndex?: number; groupTitle?: string; removable?: boolean };
 type TextDraft = {
   fields: TextEditField[];
   changes: Record<string, string>;
   disabled: boolean;
   onChange: (field: TextEditField, value: string) => void;
+  removedGroups?: Set<number>;
+  onToggleRemoveGroup?: (groupIndex: number) => void;
 };
 
 const rowPaths: Record<string, string[]> = {
@@ -119,12 +121,21 @@ export function WorkflowProductPreview({ item, result, full = false, mediaOnCanv
       {editor && editFields && <InlineFields editor={editor} fields={editFields.document} />}
       {!!view.rows.length && <ol className="workflow-result-rows">{view.rows.map((row, i) => {
         const fields = editFields?.rows.get(i);
-        return <li key={i} data-tone={row.tone}>
+        const removableGroup = editor && fields?.some(f => f.removable && f.groupIndex === i) ? i : undefined;
+        const isRemoved = removableGroup !== undefined && !!editor?.removedGroups?.has(removableGroup);
+        const rowEditor = editor && isRemoved ? { ...editor, disabled: true } : editor;
+        return <li key={i} data-tone={row.tone} className={isRemoved ? "workflow-row--removed" : undefined}>
           <div className="workflow-result-row-heading">
             <strong>{row.title}</strong>
             {row.seconds !== undefined && <span>{row.seconds} 秒</span>}
+            {removableGroup !== undefined && editor?.onToggleRemoveGroup && (
+              <button type="button" className="button button--ghost workflow-row-remove-btn"
+                disabled={editor.disabled} onClick={() => editor.onToggleRemoveGroup!(removableGroup)}>
+                {isRemoved ? "撤销删除" : "删除角色"}
+              </button>
+            )}
           </div>
-          {editor && fields?.length ? <InlineFields editor={editor} fields={fields} />
+          {rowEditor && fields?.length ? <InlineFields editor={rowEditor} fields={fields} />
             : row.detail && (full ? <div className="workflow-result-paragraphs">{row.detail.split(/\n+/).filter(part => part.trim()).map((part, index) =>
             <p key={index}>{part}</p>)}</div> : <p>{row.detail}</p>)}
           {!!row.positions?.length && <div className="workflow-blocking-layout" aria-label="预演站位">

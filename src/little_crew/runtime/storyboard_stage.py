@@ -106,9 +106,11 @@ def per_scene(orch, draft, *, retries: int = 1, progress=None,
     by_scene: dict[str, int] = {}
     failed: list[dict] = []
     cancelled = False
+    _workers = 1
+    _is_parallel = bool(parallel and len(scenes) > 1 and hasattr(orch, "invoke_payload"))
     # 并发（2026-11-11）：8 场分镜是 8 次**独立**的云端调用，串行纯属浪费。
     # 用线程池（I/O 密集），结果按场次顺序合并；任一场 0 镜 -> 整体失败（语义不变）。
-    if parallel and len(scenes) > 1 and hasattr(orch, "invoke_payload"):
+    if _is_parallel:
         from concurrent.futures import ThreadPoolExecutor
         import os as _os
 
@@ -144,7 +146,8 @@ def per_scene(orch, draft, *, retries: int = 1, progress=None,
             err = ""
             for attempt in range(1 + max(0, int(retries))):
                 out = orch.run_stage("storyboard_artist", "shot.list",
-                                     {"script.final": _sub_draft(draft, sc)})
+                                     {"script.final": _sub_draft(draft, sc),
+                                      "scene.subjects": tuple(subjects or ())})
                 if not getattr(out, "ok", False):
                     err = str(getattr(out, "error", "")
                               or getattr(out, "error_message", "") or "分镜失败")[:120]
@@ -181,7 +184,7 @@ def per_scene(orch, draft, *, retries: int = 1, progress=None,
                                    for f in failed[:5])}
 
     print(f"  分镜：{len(scenes)} 场 · "
-          f"{'并发 ' + str(_workers) + ' 线程' if parallel and len(scenes) > 1 else '串行'}"
+          f"{'并发 ' + str(_workers) + ' 线程' if _is_parallel else '串行'}"
           f" · 用时 {_time_sb.perf_counter() - _t_sb0:.1f}s")
 
     frm = getattr(draft, "frm", "") or "screenwriter"

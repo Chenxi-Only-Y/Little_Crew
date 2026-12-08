@@ -267,8 +267,22 @@ class StoryboardArtistLlm:
             data: Any = {}
             for batch in batches:
                 prompt = self._build_prompt(batch, allowed=_allowed_from_payload, rework_hint=_rework)
-                data = self._generate_storyboard(prompt, system)
-                part, batch_problems = self._to_shots(data, batch)
+                try:
+                    data = self._generate_storyboard(prompt, system)
+                    part, batch_problems = self._to_shots(data, batch)
+                except LLMError as exc:
+                    chunks = self._split_single_scene_batch(batch) if exc.kind in _INCOMPLETE_STORYBOARD else []
+                    if not chunks:
+                        raise
+                    merged_raw_shots: list[Any] = []
+                    for idx_chunk, chunk in enumerate(chunks, 1):
+                        chunk_prompt = self._build_prompt(chunk, allowed=_allowed_from_payload, rework_hint=_rework)
+                        chunk_note = f"【单场分段切镜 {idx_chunk}/{len(chunks)}：只切这一段剧情，保留原 sceneId，description 控制在 40 字以内】\n"
+                        chunk_data = self._generate_storyboard(chunk_note + chunk_prompt, system)
+                        if isinstance(chunk_data.get("shots"), list):
+                            merged_raw_shots.extend(chunk_data["shots"])
+                    data = {"shots": merged_raw_shots}
+                    part, batch_problems = self._to_shots(data, batch)
                 shots.extend(part)
                 problems.extend(batch_problems)
                 if batch_problems:
@@ -358,13 +372,13 @@ class StoryboardArtistLlm:
             if not estimate:
                 estimate = max(2, min(6, round(len(str(scene.get("text") or "")) / 80)))
             estimates.append(max(2, estimate))
-        if sum(estimates) <= 12:
+        if sum(estimates) <= 8:
             return [draft]
         batches: list[Any] = []
         current: list[Any] = []
         count = 0
         for scene, estimate in zip(scenes, estimates):
-            if current and count + estimate > 12:
+            if current and count + estimate > 8:
                 batches.append(self._subset_draft(draft, current))
                 current, count = [], 0
             current.append(scene)
@@ -372,6 +386,33 @@ class StoryboardArtistLlm:
         if current:
             batches.append(self._subset_draft(draft, current))
         return batches or [draft]
+
+    def _split_single_scene_batch(self, batch: Any) -> list[Any]:
+        """Split an oversized single-scene batch into 2 chunks along sentence/newline boundaries."""
+        scenes = tuple(getattr(batch, "scenes", ()) or ())
+        if len(scenes) != 1:
+            return []
+        scene = dict(scenes[0])
+        text = str(scene.get("text") or "").strip()
+        if len(text) < 400:
+            return []
+        mid = len(text) // 2
+        best = -1
+        for sep in ("\n", "。", "！", "？", "!", "?"):
+            left = text.rfind(sep, 0, mid + 80)
+            right = text.find(sep, max(0, mid - 80))
+            for cand in (left, right):
+                if cand > 80 and cand < len(text) - 80:
+                    if best < 0 or abs(cand - mid) < abs(best - mid):
+                        best = cand + 1
+        split_at = best if best > 0 else mid
+        first, second = text[:split_at].strip(), text[split_at:].strip()
+        if not first or not second:
+            return []
+        return [
+            self._subset_draft(batch, [{**scene, "text": first}]),
+            self._subset_draft(batch, [{**scene, "text": second}]),
+        ]
 
     @staticmethod
     def _subset_draft(draft: Any, scenes: list[Any]) -> Any:
@@ -563,7 +604,7 @@ class StoryboardArtistLlm:
         options = {"reasoning_effort": "none", "retry": False} if isinstance(self.client, LlmClient) else {}
         try:
             return self.client.chat_json(prompt, system=system + correction,
-                                         temperature=min(float(self.temperature), 0.3),
+                                         temperature=min(float(self.temperature), 0.2),
                                          what="分镜表", **options)
         except LLMError as exc:
             if exc.kind not in _INCOMPLETE_STORYBOARD:

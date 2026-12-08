@@ -2,12 +2,12 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type Clipboar
 import { createPortal } from "react-dom";
 import type { CharacterState } from "@aora-bot/react";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AudioLines, Check, ChevronDown, ChevronUp, Download, FolderOpen, Globe, MousePointer2, Play, Plus, SlidersHorizontal, TextCursorInput, Upload, UsersRound, Video, X } from "lucide-react";
+import { AudioLines, Check, ChevronDown, ChevronUp, Download, FolderOpen, Globe, MousePointer2, Play, Plus, Search, SlidersHorizontal, TextCursorInput, Upload, UsersRound, Video, X } from "lucide-react";
 import catalog from "../../../../contracts/engines.json";
 import { listSeriesAssets, listSeriesCharacters, readJson, renderPrevisPreview, saveSeriesCharacter, seriesAssetsKey, seriesCharactersKey, updateSeriesAssets, uploadWorkflowAudio, uploadWorkflowFrame, uploadWorkflowVideo,
   collectWorkspace,
   type CanvasImageChoice, type CanvasMediaModels, type CanvasModelChoice, type CanvasVisionModels, type CharacterReference, type NodeWorkflowResult,
-  type PrevisEdit, type PrevisLayout, type ReferencePromptDetails, type WebReferenceResult } from "../../shared/api/client";
+  type PrevisEdit, type PrevisLayout, type ReferencePromptDetails } from "../../shared/api/client";
 import { Button, Modal } from "../../shared/ui/primitives";
 import type { Board, Position } from "../../shared/workspace";
 import { openWorkspaceLocation, replaceWorkspaceLocation, startWindowDrag, withOpenDirector, workspaceEditingHref, workspacePrevisHref,
@@ -25,7 +25,15 @@ import { useCanvasHistory, type CanvasChange } from "./canvasHistory";
 import { SeriesAssetLibrary, type SeriesContext } from "./SeriesAssetLibrary";
 import { WebReferenceSearch } from "./WebReferenceSearch";
 import { TimelineEditor, TimelineHeader, type TimelineEdit, type TimelineSource } from "./TimelineEditor";
-import { planDisplay } from "../canvas/planBoard";
+import {
+  alternateEditModel, applyContinuityEdit, checkLabels, defaultVisionModelId, handNames, issueLabels,
+  maxImageReferences, modelLabels, musicCloudModel, numberControls, outputResolution, referenceVisionLabel,
+  referenceVisionProducts, registryImagePrefix, registryVideoPrefix, seriesEditModel, seriesEditTitle,
+  speechCloudModel, textControls, videoModelGroups, visualColorOptions, visualLightingOptions, visualReviewLabels,
+  visualStyleOptions, visualVerdictLabel, workflowVision, workflowVisionFor,
+  type ContinuityEdits, type ContinuityIssue, type ContinuityPair, type Control, type ModelField, type NodeEdit,
+  type ReferenceKind, type VisualReview, type WebReferenceSource,
+} from "./engineControls";
 import { applyPrevisEdit, previsLayouts, previsRenderedMedia, previsRevision, workflowAudio, workflowClip, workflowImage } from "../canvas/nodeWorkflow";
 import type { PrevisSession } from "./graphDraft";
 import { workflowPorts } from "./workflowContracts";
@@ -43,108 +51,9 @@ type Result = NodeWorkflowResult["nodes"][string] & {
 };
 type Run = { state: string; stage?: string; error?: string; activeNodeId?: string | null; activeNodeIds?: string[];
   recovery?: { scope: Execution; inFlight?: string[] }; result?: {
-  planHash: string; nodes: Record<string, Result>; replan?: { request: PlanRequest; plan: Plan }; assetWarning?: string;
+  planHash: string; nodes: Record<string, Result>; replan?: { request: PlanRequest; plan: Plan; reason?: string }; assetWarning?: string;
 } };
 type PrevisEvent = { nodeId: string; index: number; total: number; layout: PrevisLayout };
-type ReferenceKind = "referenceImage" | "referenceVideo" | "referenceAudio";
-const maxImageReferences = 8;
-const numberControls = {
-  width: ["宽度", 256, 1536, 1], height: ["高度", 256, 1536, 1], steps: ["步数", 1, 32, 1],
-  seed: ["种子", 0, 4294967295, 1], temperature: ["温度", 0, 2, 0.1],
-} as const;
-const textControls = { negativePrompt: "负面提示词", voice: "音色", text: "配乐风格", title: "封面标题", instruction: "语气要求" } as const;
-const seriesEditModel = "Sudorelay · gpt-image-2.6-sunburst";
-const alternateEditModel = "gpt-image-2.5-sunburst";
-const seriesEditTitle = (value?: string) => value ? `Sudorelay · ${value}` : seriesEditModel;
-const registryImagePrefix = "registry-image:";
-const registryVideoPrefix = "registry-video:";
-const speechCloudModel = "百炼 · Qwen3 TTS Flash";
-const musicCloudModel = "云端配乐服务";
-const referenceVisionLabel = "提示词优化";
-const referenceVisionProducts: Record<string, keyof CanvasVisionModels> = {
-  "character.anchor_set": "referencePrompt",
-  "scene.image": "sceneReferencePrompt",
-  "prop.image": "propReferencePrompt",
-};
-const workflowVision = {
-  "shot.image": { catalog: "verdict", label: "首帧对照验收" },
-  "shot.video": { catalog: "verdict", label: "视频时序抽检" },
-  "previs.layouts": { catalog: "previs", label: "参考图布局提取" },
-} satisfies Record<string, { catalog: keyof CanvasVisionModels; label: string }>;
-function workflowVisionFor(artifact: string) {
-  return (workflowVision as Record<string, { catalog: keyof CanvasVisionModels; label: string } | undefined>)[artifact];
-}
-type VisualReview = {
-  model: string; verdict: "pass" | "revise" | "reject" | "unverified";
-  findings: { sample: string; problem: string; suggestion: string }[];
-  samples?: string[]; samplingIssues?: string[]; error?: string;
-};
-const visualReviewLabels = { pass: "通过", revise: "需返工", reject: "退回", unverified: "未能确认" };
-const defaultVisionModelId = "vlm-judge-cloud";
-const visualVerdictLabel = "视觉审片";
-const videoModelGroups = [
-  { mode: "video.t2v", label: "文生视频" },
-  { mode: "video.i2v", label: "图生视频" },
-  { mode: "video.r2v", label: "参考视频生视频" },
-];
-const modelLabels = {
-  model: "文本模型", imageService: "出图模型", videoModel: "视频模型",
-  voiceModel: "语音模型", musicModel: "配乐执行方式", visionModel: "视觉抽检模型", revisionModel: "改图模型", promptModel: "创意提示词模型",
-} as const;
-type ModelField = keyof typeof modelLabels;
-type Control = keyof typeof numberControls | keyof typeof textControls | ModelField | "videoResolution" | "prompt" | "vision" | "adoptReference" | "stylePreset" | "lighting" | "colorPreset";type WebReferenceSource = Pick<WebReferenceResult, "title" | "url">;
-type NodeEdit = Partial<Record<ReferenceKind | keyof typeof textControls | ModelField | "prompt" | "seriesAssetId" | "seriesRevision", string> &
-  Record<keyof typeof numberControls, number> & {
-    promptTemperature: number; promptEffort: Effort;
-    reasoningEffort: Effort; maxTokens: number; visionTemperature: number; visionEffort: Effort;
-    vision: boolean; adoptReference: boolean; referenceImages: string[]; seriesReferenceIds: string[];
-    webReferenceSources: Record<string, WebReferenceSource>;
-    timelineEdit: TimelineEdit;
-    sourceText: string; inputMode: "linked" | "manual"; videoResolution: string; textRevision: string;
-  stylePreset: string; lighting: string; colorPreset: string;
-  }>;
-const visualStyleOptions = [
-  { value: "game_cg", label: "次世代游戏CG" }, { value: "anime_3d", label: "二次元三维漫剧" },
-  { value: "live_action", label: "影视真人写实" }, { value: "oil_painting", label: "厚重油画" },
-  { value: "cold_cinema", label: "冷调电影" }, { value: "jp_healing", label: "日系治愈胶片" },
-  { value: "dunhuang", label: "敦煌壁画" }, { value: "new_chinese", label: "新中式平涂" },
-  { value: "guofeng_anime", label: "治愈动画" }, { value: "oriental_ink", label: "写意东方" },
-  { value: "korean_webtoon", label: "清新韩漫" }, { value: "retro_opera", label: "复古戏曲" },
-  { value: "hk_film", label: "港式胶片" },
-];
-const visualLightingOptions = [
-  { value: "front", label: "顺光" }, { value: "side_45", label: "侧光45°" },
-  { value: "rembrandt_45", label: "伦勃朗侧后45°" }, { value: "backlit", label: "逆光轮廓" },
-  { value: "top", label: "顶光" }, { value: "bottom", label: "底光" },
-];
-const visualColorOptions = [
-  { value: "warm_gold", label: "暖金" }, { value: "neutral", label: "中性写实" },
-  { value: "cool_cyan", label: "冷青" }, { value: "premium_gray", label: "高级灰" },
-  { value: "ink_cyan", label: "单色墨青" }, { value: "blood_red", label: "血红" },
-];
-function outputResolution(value?: string) {
-  return Object.entries(catalog.videoOutputResolutions).find(([tier, dimensions]) =>
-    tier === value || dimensions.join("x") === value)?.[0] ?? "480p";
-}
-type Holding = { propId: string; prop: string; character: string; hand: "left" | "right" | "both" };
-type ContinuityIssue = {
-  kind: "plan" | "frame" | "video" | "unknown"; expected: Holding; actual: Holding;
-  shotId: string; shotNumber: number; targetNodeId?: string; frameNodeId?: string; videoNodeId?: string; canApply: boolean;
-};
-type ContinuityPair = {
-  shotIds: [string, string]; shotNumbers: [number, number]; status: "revise" | "pass" | "unverified"; reason: string;
-  evidence: { label: string; image: string; seconds: number }[]; issues: ContinuityIssue[];
-};
-const handNames = { left: "左手", right: "右手", both: "双手" };
-const checkLabels = { revise: "需修改", pass: "通过", unverified: "未验证" };
-const issueLabels = { plan: "分镜开场", frame: "首帧", video: "视频", unknown: "画面有差异，来源待确认" };
-type ContinuityEdits = Record<string, { shotNumber: number; holdings: Holding[] }>;
-function applyContinuityEdit(edits: ContinuityEdits | undefined, issue?: ContinuityIssue) {
-  if (!issue) return edits;
-  const current = edits?.[issue.shotId]?.holdings ?? [];
-  return { ...edits, [issue.shotId]: { shotNumber: issue.shotNumber,
-    holdings: [...current.filter(row => row.propId !== issue.expected.propId), issue.expected] } };
-}
 type Execution = { target?: string; downstream?: boolean; force?: boolean; reuseInputs?: boolean;
   reviewAroundShotId?: string; repairFrameNodeId?: string; directorRequireReview?: boolean; recoverFrom?: string };
 type InspectorTab = "prompt" | "parameters";
@@ -162,6 +71,12 @@ type Draft = {
   continuityEdits?: ContinuityEdits;
 };
 const blank: Draft = { edits: {}, results: {} };
+const AUTO_RUN_KEY = "littlecrew.workspace.autoRun";
+const AUTO_RUN_EVENT = "lc-workspace-auto-run";
+function readAutoRun() {
+  try { return localStorage.getItem(AUTO_RUN_KEY) === "true"; }
+  catch { return false; }
+}
 const fitPadding = () => ({ x: "28px", top: "32px", bottom: "32px" } as const);
 const engineKind = (engine: string): Board["items"][number]["kind"] =>
   engine === "compose" ? "film" : engine === "video" ? "shot" : engine === "image" ? "scene" : "data";
@@ -195,14 +110,25 @@ function shiftLibraryMentions(edit: NodeEdit, newImages: number) {
     return index >= first && index < end ? `@图片${index + newImages}` : mention;
   });
 }
+function isPureSeriesReuse(edit?: NodeEdit) {
+  return !!(
+    edit?.seriesAssetId && edit.seriesRevision === undefined && !edit.sourceText?.trim()
+    && !edit.prompt && !uploadedImages(edit).length && edit.adoptReference !== true
+  );
+}
 function editorFields(node?: EngineNode, edit?: NodeEdit) {
   const spec = node ? products[node.artifact] : undefined;
-  const directInput = edit?.seriesAssetId || edit?.referenceAudio || edit?.referenceVideo && node?.artifact === "shot.video";
+  const directTextProduct = (node?.artifact === "script.final" || node?.artifact === "script.draft") && !!edit?.textRevision;
+  const directInput = isPureSeriesReuse(edit) || edit?.seriesRevision !== undefined
+    || edit?.adoptReference === true || edit?.referenceAudio
+    || edit?.referenceVideo && node?.artifact === "shot.video" || directTextProduct;
   const controls = node?.source === undefined && !directInput ? spec?.controls ?? [] : [];
   const modelFields = (Object.keys(modelLabels) as ModelField[]).filter(field => controls.includes(field));
-  if (node?.artifact === "shot.video" && edit?.referenceVideo) modelFields.push("videoModel", "visionModel");
+  if (node?.artifact === "shot.video" && edit?.referenceVideo && !edit.adoptReference) modelFields.push("videoModel", "visionModel");
   if (edit?.seriesAssetId && edit.seriesRevision !== undefined) modelFields.push("revisionModel");
-  const fixedModel = edit?.seriesAssetId ? edit.seriesRevision === undefined ? "资产库 · 直接复用" : undefined
+  const fixedModel = edit?.adoptReference ? "直接采用上传产物"
+    : directTextProduct ? "直接采用上传/编辑文本"
+    : isPureSeriesReuse(edit) ? "资产库 · 直接复用"
     : edit?.referenceAudio ? "直接采用上传音频"
     : node?.artifact === "episode.master" ? "FFmpeg · 剪辑与混流" : undefined;
   const editableScript = node?.source ?? (node?.artifact === "script.draft" ? node.params.text || undefined : undefined);
@@ -334,6 +260,40 @@ function AddReference({ kinds, multipleImages, disabled, imagesFull, onUpload, o
   </>;
 }
 
+function DirectProductButton({ kind, disabled, onUpload }: {
+  kind: ReferenceKind; disabled: boolean; onUpload: (files: File[]) => void;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  return <>
+    <Button type="button" variant="ghost" disabled={disabled} onClick={() => input.current?.click()}
+      title="直接上传文件作为本节点产物，并供下游节点使用">
+      <Upload size={14} />直接上传产物
+    </Button>
+    <input ref={input} type="file" hidden accept={referenceSpecs[kind].accept} disabled={disabled}
+      onChange={event => {
+        const files = Array.from(event.currentTarget.files ?? []);
+        event.currentTarget.value = "";
+        if (files.length) onUpload(files);
+      }} />
+  </>;
+}
+
+function DirectScriptButton({ disabled, onUpload }: { disabled: boolean; onUpload: (file: File) => void }) {
+  const input = useRef<HTMLInputElement>(null);
+  return <>
+    <Button type="button" variant="ghost" disabled={disabled} onClick={() => input.current?.click()}
+      title="上传剧本文本（.txt / .md）直接作为本节点产物，并供下游节点使用">
+      <Upload size={14} />直接上传剧本产物
+    </Button>
+    <input ref={input} type="file" hidden accept=".txt,.md,text/plain,text/markdown" disabled={disabled}
+      onChange={event => {
+        const file = event.currentTarget.files?.[0];
+        event.currentTarget.value = "";
+        if (file) onUpload(file);
+      }} />
+  </>;
+}
+
 function ProductMenu({ options, value, disabled, onChange }: {
   options: Array<{ id: string; title: string; unavailable?: string }>;
   value?: string; disabled: boolean; onChange: (value: string) => void;
@@ -456,8 +416,9 @@ function relatedToActiveNodes(edges: Plan["edges"], active: Set<string>) {
 }
 
 function usesConnection(edge: Plan["edges"][number], edits: Draft["edits"], target?: string) {
-  const { inputMode, referenceVideo, seriesAssetId, timelineEdit, videoModel, textRevision } = edits[edge.to] ?? {};
-  if (inputMode === "manual" || seriesAssetId || textRevision) return false;
+  const edit = edits[edge.to];
+  const { inputMode, referenceVideo, seriesRevision, adoptReference, timelineEdit, videoModel, textRevision } = edit ?? {};
+  if (inputMode === "manual" || isPureSeriesReuse(edit) || seriesRevision !== undefined || adoptReference === true || textRevision) return false;
   if (target === "episode.master" && timelineEdit && ["shot.video", "shot.voice", "shot.music"].includes(edge.label ?? "")) return false;
   if (target === "previs.layouts" && edge.label === "scene.image")
     return !!edits[edge.to]?.vision && !uploadedImages(edits[edge.to]).length;
@@ -495,17 +456,19 @@ function modelUses(plan: Plan | undefined, edits: Draft["edits"], execution: Exe
     const edit = edits[id];
     const artifact = artifacts.get(id);
     const referenceOptimizer = !!referenceVisionProducts[artifact ?? ""];
-    const cloudVideo = artifact === "shot.video" && edit?.videoModel?.startsWith(registryVideoPrefix);
+    const stopsNormalGen = isPureSeriesReuse(edit) || edit?.seriesRevision !== undefined;
+    const cloudVideo = artifact === "shot.video" && edit?.adoptReference !== true && edit?.videoModel?.startsWith(registryVideoPrefix);
     if (cloudVideo && edit?.videoModel) models.add(edit.videoModel);
     if (artifact !== "review.verdict" && edit?.model) models.add(edit.model);
     const generatedFrame = artifact !== "cover.image" && artifact !== "shot.video" ||
       !uploadedImages(edit).length && !edit?.referenceVideo && !edges.some(edge => edge.to === id && edge.label === "shot.image");
-    const adoptsUpload = !edit?.imageService && (edit?.adoptReference ?? (!!artifact && products[artifact].controls?.includes("adoptReference")
+    const adoptsUpload = edit?.adoptReference === true || (edit?.adoptReference !== false && !edit?.imageService && (
+      !!artifact && products[artifact].controls?.includes("adoptReference") && artifact !== "shot.video"
       && edit?.referenceImages?.length === 1 && !edit?.sourceText?.trim() && !edit?.prompt && !edit?.promptModel
       && !(referenceOptimizer && edit?.vision)
       && !edit?.seriesReferenceIds?.length && !plannedProps.has(id)
       && !edges.some(edge => edge.to === id && (edge.label === "character.anchor_set" || edge.label === "prop.image"))));
-    if (edit?.vision || artifact === "review.verdict") {
+    if ((edit?.vision || artifact === "review.verdict") && !adoptsUpload) {
       const choices = visionChoices(artifact ?? "", visionModels);
       const visionId = edit?.visionModel ?? defaultVisionModelId;
       const title = choices.find(choice => choice.id === visionId)?.title ?? visionId;
@@ -516,13 +479,13 @@ function modelUses(plan: Plan | undefined, edits: Draft["edits"], execution: Exe
           models.add(title + "（" + workflowCheck.label + "）");
       }
       else if (!referenceOptimizer) models.add(title + "（视觉抽检）");
-      else if (!edit?.seriesAssetId && !adoptsUpload)
+      else if (!stopsNormalGen && !adoptsUpload)
         models.add(referenceVisionLabel + (uploadedImages(edit).length ? " · 读图 · " : " · 文字 · ") + title);
     }
-    if (!edit?.seriesAssetId && !adoptsUpload && !(referenceOptimizer && edit?.vision) && (!edit?.referenceVideo || cloudVideo) && edit?.promptModel &&
+    if (!stopsNormalGen && !adoptsUpload && !(referenceOptimizer && edit?.vision) && (!edit?.referenceVideo || cloudVideo) && edit?.promptModel &&
         (artifact !== "cover.image" || generatedFrame))
       models.add(referenceOptimizer ? referenceVisionLabel + " · 文字 · " + edit.promptModel : edit.promptModel + "（创意提示词）");
-    if (!edit?.seriesAssetId && !adoptsUpload && !cloudVideo && generatedFrame && edit?.imageService?.startsWith(registryImagePrefix))
+    if (!stopsNormalGen && !adoptsUpload && !cloudVideo && generatedFrame && edit?.imageService?.startsWith(registryImagePrefix))
       models.add(edit.imageService);
     if (!edits[id]?.referenceAudio && edits[id]?.voiceModel === "tts-http") models.add(speechCloudModel);
     if (!edits[id]?.referenceAudio && edits[id]?.musicModel === "cloud") models.add(musicCloudModel);
@@ -608,6 +571,48 @@ function updateShotNumber(node: EngineNode, result: Result): Result {
     ? { ...result, value: { ...result.value as object, shotNumber: node.params.shotNumber } } : result;
 }
 
+function applyReplanDraft(
+  previous: Draft,
+  replan: { request: PlanRequest; plan: Plan; reason?: string },
+  incoming: Draft["results"],
+  runId: string,
+  options?: { clearRunId?: boolean; clearNodeId?: string },
+): Draft {
+  const { request, plan: next } = replan;
+  const nodes = new Map(next.nodes.map(node => [node.id, node]));
+  const inheritedPrevisEdit = previous.edits[`previs.layouts:${request.episodeId}`];
+  const inherited = inheritedPrevisEdit ? next.nodes.flatMap(node =>
+    node.artifact === "previs.layouts" && node.scope === "shot" ? [[node.id, inheritedPrevisEdit] as const] : []) : [];
+  const previousFrameModels = (previous.request?.shotLayout ?? [])
+    .map(shot => previous.edits[`shot.image:${shot.id}`]?.imageService);
+  const frameModel = previousFrameModels[0];
+  if (frameModel && previousFrameModels.every(model => model === frameModel)) {
+    for (const node of next.nodes) {
+      if (node.artifact === "shot.image" && node.shotIdentity && !previous.edits[node.id]) {
+        inherited.push([node.id, { imageService: frameModel }]);
+      }
+    }
+  }
+  const shotNumbers = new Map(next.nodes.flatMap(node => node.shotIdentity && node.params.shotNumber
+    ? [[node.shotIdentity.id, node.params.shotNumber] as const] : []));
+  const nodeRuns = previous.nodeRuns
+    ? Object.fromEntries(Object.entries(previous.nodeRuns).filter(([id]) => id !== options?.clearNodeId && nodes.has(id)))
+    : undefined;
+  return {
+    ...previous,
+    runId: options?.clearRunId ? undefined : previous.runId,
+    nodeRuns,
+    request,
+    plan: next,
+    edits: { ...Object.fromEntries(inherited), ...Object.fromEntries(Object.entries(previous.edits).filter(([id]) => nodes.has(id))) },
+    productEdits: previous.productEdits && Object.fromEntries(Object.entries(previous.productEdits).filter(([id]) => nodes.has(id))),
+    continuityEdits: previous.continuityEdits && Object.fromEntries(Object.entries(previous.continuityEdits)
+      .flatMap(([id, change]) => shotNumbers.has(id) ? [[id, { ...change, shotNumber: shotNumbers.get(id)! }]] : [])),
+    results: mergeResults(keepResults(previous, next), Object.fromEntries(Object.entries(incoming)
+      .flatMap(([id, value]) => nodes.has(id) ? [[id, updateShotNumber(nodes.get(id)!, value)]] : [])), next, runId),
+  };
+}
+
 export function EngineWorkspace({ id, code, title, presetType, canvasHref, canvasHeading, visible, previs, showrunner, editing, series, sourceScript, textModels = [], imageServices = [], mediaModels = {}, visionModels = {} }: {
   id: string; code: string; title: string; presetType: NonNullable<Board["engineWorkflow"]>;
   sourceScript?: string;
@@ -648,6 +653,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
   });
   const [runConfirmOpen, setRunConfirmOpen] = useState(false);
   const [scriptPlanning, setScriptPlanning] = useState(false);
+  const [seriesImportDraft, setSeriesImportDraft] = useState<{ openId: number; script: string }>();
   const [directorPick, setDirectorPick] = useState<((node: EngineNode) => void)>();
   const directorMention = useRef<DirectorMentionHandle>(null);
   const [directorMentionActive, setDirectorMentionActive] = useState(false);
@@ -682,9 +688,33 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
   const client = useQueryClient();
   const [showCreationBlock, setShowCreationBlock] = useState(false);
   const [storyboardNotice, setStoryboardNotice] = useState("");
+  const [autoRun, setAutoRun] = useState(readAutoRun);
+  const [replanNotice, setReplanNotice] = useState<{
+    id: string; planHash: string; text: string; target?: string; nextCount: number;
+  }>();
+  const [pendingAutoContinue, setPendingAutoContinue] = useState("");
+  const autoContinuedPlan = useRef("");
   const triedHistoryRecovery = useRef(false);
   const bootstrapped = useRef(false);
-  const seededModels = useRef(false);
+  const seededModels = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const sync = () => setAutoRun(readAutoRun());
+    window.addEventListener(AUTO_RUN_EVENT, sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener(AUTO_RUN_EVENT, sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
+  function toggleAutoRun(next: boolean) {
+    setAutoRun(next);
+    if (!next) setPendingAutoContinue("");
+    try {
+      localStorage.setItem(AUTO_RUN_KEY, next ? "true" : "false");
+      window.dispatchEvent(new Event(AUTO_RUN_EVENT));
+    } catch { /* Browser storage can be restricted in private windows. */ }
+  }
 
   function setDraft(change: (current: Draft) => Draft, remember = false) {
     const before = readLatestDraft();
@@ -881,7 +911,12 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
         for (const node of result.nodes) {
           const oldProduct = old.get(node.id)?.artifact;
           const saved = previous.productEdits?.[node.id];
-          const current = directorEdits?.[node.id] ?? previous.edits[node.id] ?? (duplicatePrevis?.to.includes(node.id) ? previousPrevis : undefined);
+          const incomingEdit = directorEdits?.[node.id];
+          const previousWebRefs = previous.edits[node.id]?.webReferenceSources;
+          const current = incomingEdit
+            ? (previousWebRefs && !("webReferenceSources" in incomingEdit)
+              ? { ...incomingEdit, webReferenceSources: previousWebRefs } : incomingEdit)
+            : previous.edits[node.id] ?? (duplicatePrevis?.to.includes(node.id) ? previousPrevis : undefined);
           const switched = oldProduct && oldProduct !== node.artifact;
           if (switched) productEdits[node.id] = { ...saved, [oldProduct]: current ?? {} };
           else if (saved) productEdits[node.id] = saved;
@@ -966,7 +1001,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
   });
 
   const upload = useMutation({
-    mutationFn: async ({ nodeId, kind, files }: { nodeId: string; kind?: ReferenceKind; files: File[] }) => {
+    mutationFn: async ({ nodeId, kind, files, asProduct }: { nodeId: string; kind?: ReferenceKind; files: File[]; asProduct?: boolean }) => {
       const product = products[nodesById.get(nodeId)?.artifact ?? ""];
       const current = draft.edits[nodeId];
       const inputs = files.map(file => {
@@ -976,31 +1011,60 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
         return { file, type };
       });
       const images = inputs.filter(input => input.type === "referenceImage").length;
-      if (product.multipleImages && images + uploadedImages(current).length + (current?.seriesReferenceIds?.length ?? 0) > maxImageReferences)
+      if (!asProduct && product.multipleImages && images + uploadedImages(current).length + (current?.seriesReferenceIds?.length ?? 0) > maxImageReferences)
         throw new Error(`每个节点最多添加 ${maxImageReferences} 张参考图。`);
-      if ((!product.multipleImages && images > 1) || inputs.filter(input => input.type === "referenceVideo").length > 1 ||
+      if (((asProduct || !product.multipleImages) && images > 1) || inputs.filter(input => input.type === "referenceVideo").length > 1 ||
           inputs.filter(input => input.type === "referenceAudio").length > 1)
         throw new Error("当前节点每次只能添加一份此类型的素材。");
       return Promise.all(inputs.map(async ({ file, type }) => ({ type, id: type === "referenceImage" ? (await uploadWorkflowFrame(file)).frame
         : type === "referenceVideo" ? (await uploadWorkflowVideo(file)).video : (await uploadWorkflowAudio(file)).audio })));
     },
-    onSuccess: (assets, { nodeId }) => updateEdit(nodeId, edit => {
+    onSuccess: (assets, { nodeId, asProduct }) => updateEdit(nodeId, edit => {
       const multi = products[nodesById.get(nodeId)?.artifact ?? ""]?.multipleImages;
       const images = assets.filter(asset => asset.type === "referenceImage").map(asset => asset.id);
       const video = assets.find(asset => asset.type === "referenceVideo");
       const audio = assets.find(asset => asset.type === "referenceAudio");
       return {
         ...edit,
-        ...(images.length ? {
+        ...(images.length ? (asProduct ? {
+          referenceImage: multi ? undefined : images[0],
+          referenceImages: multi ? [images[0]] : undefined,
+          adoptReference: true, imageService: undefined, promptModel: undefined, vision: undefined,
+        } : {
           referenceImage: multi ? undefined : images[0],
           referenceImages: multi ? [...uploadedImages(edit), ...images] : undefined,
           sourceText: multi ? shiftLibraryMentions(edit, images.length) : edit.sourceText,
-          adoptReference: undefined, seriesAssetId: undefined, seriesRevision: undefined, revisionModel: undefined,
-        } : {}),
-        ...(video ? { referenceVideo: video.id } : {}),
+          adoptReference: undefined,
+        }) : {}),
+        ...(video ? { referenceVideo: video.id, ...(asProduct ? { adoptReference: true, videoModel: undefined, vision: undefined } : {}) } : {}),
         ...(audio ? { referenceAudio: audio.id } : {}),
       };
     }),
+  });
+
+  const uploadDirectScript = useMutation({
+    mutationFn: async ({ nodeId, documentPlan, request, directText }: {
+      nodeId: string; documentPlan: Plan; request: PlanRequest; directText: string;
+    }) => {
+      const text = directText.trim();
+      if (!text) throw new Error("剧本文本为空，请输入或上传非空剧本内容。");
+      return post<EditedText>("/v1/engine-text-artifact", {
+        plan: request, confirmedHash: documentPlan.hash, nodeId, seriesKey: series?.key, directText: text,
+      });
+    },
+    onSuccess: (edited, { nodeId, documentPlan }) => {
+      const current = readLatestDraft();
+      const previousResult = current.results[nodeId];
+      const artifact = current.plan?.nodes.find(entry => entry.id === nodeId)?.artifact
+        ?? nodesById.get(nodeId)?.artifact ?? "script.final";
+      saveText(nodeId, previousResult ?? { status: "ready", type: artifact }, documentPlan, edited);
+      if (edited.replan) {
+        const nextCount = edited.replan.plan.nodes.filter(node => node.source === undefined && node.id !== nodeId).length;
+        const text = `已按上传剧本同步画布（${edited.replan.plan.characters.length} 位角色、${edited.replan.plan.sceneCount} 场）`;
+        setStoryboardNotice(`${text}。可继续运行后续节点。`);
+        if (nextCount > 0) setReplanNotice({ id: crypto.randomUUID(), planHash: edited.replan.plan.hash, text, nextCount });
+      }
+    },
   });
 
   // Another tab can commit the run result before this tab opens the Blender project.
@@ -1028,6 +1092,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
     if (failure) setNodeRunError(failure);
     if (warning) setAssetWarning(warning);
     if (seriesKey) void client.invalidateQueries({ queryKey: seriesAssetsKey(seriesKey) });
+    let appliedReplan: { replan: NonNullable<Run["result"]>["replan"]; results: Draft["results"] } | undefined;
     setDraft(previous => {
       const nodeRuns = { ...previous.nodeRuns };
       let results = previous.results;
@@ -1041,12 +1106,24 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
         if (result && previous.plan && result.nodes[nodeId]) {
           const checked = checkedRunResults({ ...result, nodes: { [nodeId]: result.nodes[nodeId] } },
             { ...previous, results }, versionsFor(previous));
+          if (result.replan && result.planHash === previous.plan.hash && result.replan.reason === "assets") {
+            const nextState = applyReplanDraft(
+              { ...previous, results, nodeRuns, interruptedRuns },
+              result.replan,
+              checked,
+              runId,
+              { clearNodeId: nodeId },
+            );
+            appliedReplan = { replan: result.replan, results: nextState.results };
+            return nextState;
+          }
           results = mergeResults(results, checked, previous.plan, runId);
         }
         changed = true;
       }
       return changed ? { ...previous, results, nodeRuns, interruptedRuns } : previous;
-    });
+    }, Boolean(appliedReplan));
+    if (appliedReplan?.replan) notifyReplan(appliedReplan.replan, appliedReplan.results, true);
   }, [individualRuns, client, seriesKey, inputRequest, nodeVersions, versionsQuery.isPending]);
   const controls = useMutation({
     mutationFn: ({ runId, action }: { runId: string; action: "pause" | "resume" | "cancel" }) =>
@@ -1121,11 +1198,9 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
     if (data.error) setNodeRunError(data.error);
     const currentStoryboard = (results: Draft["results"] | undefined) =>
       Object.values(results ?? {}).some(entry => entry.type === "shot.list" && entry.status === "ready" && !entry.needsUpdate);
-    const replan = result?.planHash === plan?.hash && currentStoryboard(checked) ? result?.replan : undefined;
-    if (replan) {
-      const noProps = replan.request.products?.includes("prop.image") && !replan.plan.nodes.some(node => node.prop);
-      setStoryboardNotice(`镜头表已更新 · ${replan.plan.shotCount} 镜。请确认新计划后运行后续节点。${noProps ? "镜头表里没有已登记的道具。" : ""}`);
-    }
+    const replan = result?.planHash === plan?.hash && (result?.replan?.reason === "assets" || currentStoryboard(checked))
+      ? result?.replan : undefined;
+    let replannedResults: Draft["results"] | undefined;
     setDraft(previous => {
       if (previous.runId !== draft.runId) return previous;
       if (data.state === "interrupted" && data.recovery) {
@@ -1133,37 +1208,35 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
       }
       if (!result || !previous.plan) return { ...previous, runId: undefined };
       const incoming = checkedRunResults(result, previous, versionsFor(previous));
-      if (!replan || previous.plan.hash !== result.planHash || !currentStoryboard(incoming)) {
+      if (!replan || previous.plan.hash !== result.planHash || (!replan.reason && !currentStoryboard(incoming))) {
         return { ...previous, runId: undefined, results: mergeResults(previous.results, incoming, previous.plan, observedRunId) };
       }
-      const { request, plan: next } = replan;
-      const nodes = new Map(next.nodes.map(node => [node.id, node]));
-      const inheritedPrevisEdit = previous.edits[`previs.layouts:${request.episodeId}`];
-      const inherited = inheritedPrevisEdit ? next.nodes.flatMap(node =>
-        node.artifact === "previs.layouts" && node.scope === "shot" ? [[node.id, inheritedPrevisEdit] as const] : []) : [];
-      const previousFrameModels = (previous.request?.shotLayout ?? [])
-        .map(shot => previous.edits[`shot.image:${shot.id}`]?.imageService);
-      const frameModel = previousFrameModels[0];
-      if (frameModel && previousFrameModels.every(model => model === frameModel)) {
-        for (const node of next.nodes) {
-          if (node.artifact === "shot.image" && node.shotIdentity && !previous.edits[node.id]) {
-            inherited.push([node.id, { imageService: frameModel }]);
-          }
-        }
-      }
-      const shotNumbers = new Map(next.nodes.flatMap(node => node.shotIdentity && node.params.shotNumber
-        ? [[node.shotIdentity.id, node.params.shotNumber] as const] : []));
-      return {
-        ...previous, runId: undefined, request, plan: next,
-        edits: { ...Object.fromEntries(inherited), ...Object.fromEntries(Object.entries(previous.edits).filter(([id]) => nodes.has(id))) },
-        productEdits: previous.productEdits && Object.fromEntries(Object.entries(previous.productEdits).filter(([id]) => nodes.has(id))),
-        continuityEdits: previous.continuityEdits && Object.fromEntries(Object.entries(previous.continuityEdits)
-          .flatMap(([id, change]) => shotNumbers.has(id) ? [[id, { ...change, shotNumber: shotNumbers.get(id)! }]] : [])),
-        results: mergeResults(keepResults(previous, next), Object.fromEntries(Object.entries(incoming)
-          .flatMap(([id, value]) => nodes.has(id) ? [[id, updateShotNumber(nodes.get(id)!, value)]] : [])), next, observedRunId),
-      };
+      const nextState = applyReplanDraft(previous, replan, incoming, observedRunId, { clearRunId: true });
+      replannedResults = nextState.results;
+      return nextState;
     }, !!replan);
+    if (replan && replannedResults) notifyReplan(replan, replannedResults, true);
   }, [run.data, observedRunId, draft.runId, plan?.hash, client, seriesKey, inputRequest, nodeVersions, versionsQuery.isPending]);
+
+  function notifyReplan(
+    replan: NonNullable<NonNullable<Run["result"]>["replan"]>,
+    nextResults: Draft["results"],
+    fromRun: boolean,
+  ) {
+    const remaining = replan.plan.nodes.filter(entry =>
+      entry.source === undefined && nextResults[entry.id]?.status !== "ready" && !nextResults[entry.id]?.needsUpdate
+    ).length;
+    const text = replan.reason === "assets"
+      ? `已按定稿与角色设定同步画布 · ${replan.plan.characters.length} 位角色、${replan.plan.sceneCount} 场`
+      : `镜头表已更新 · ${replan.plan.shotCount} 镜${replan.request.products?.includes("prop.image") && !replan.plan.nodes.some(node => node.prop) ? "（镜头表里没有已登记的道具）" : ""}`;
+    setStoryboardNotice(`${text}。${remaining > 0 ? "可继续运行后续节点。" : ""}`);
+    if (remaining > 0) {
+      setReplanNotice({ id: crypto.randomUUID(), planHash: replan.plan.hash, text, nextCount: remaining });
+      if (fromRun && autoRun && autoContinuedPlan.current !== replan.plan.hash) {
+        setPendingAutoContinue(replan.plan.hash);
+      }
+    }
+  }
 
   const liveResults = currentRun?.result && draft.runId && !versionsQuery.isPending
     ? checkedRunResults(currentRun.result, draft, nodeVersions) : undefined;
@@ -1187,26 +1260,48 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
       collectedWorkspace.current = "";
     });
   }, [code, draft.results, nodesById, plan, series?.title, series?.workspaceRoot]);
-  // 2026-12-06：创作类节点默认绑文本模型，避免没选模型时静默走“本地规则”模板。
-  // 每个画布只播种一次；用户显式选过（包括“本地规则”）的节点不覆盖。
+  // 2026-12-06：创作类节点与动态展开节点默认绑可用文本/已配置云端出图模型，避免没选模型时走本地模板/未配置通道；
+  // 每个节点只在初次进入画布时播种一次，用户显式改选后不覆盖。
   useEffect(() => {
-    if (!plan || seededModels.current || !textModels.length) return;
-    seededModels.current = true;
-    const preferred = textModels.some(model => model.id === "deepseek-flash") ? "deepseek-flash" : textModels[0].id;
+    if (!plan) return;
+    const preferredText = textModels.some(model => model.id === "deepseek-flash") ? "deepseek-flash" : textModels[0]?.id;
     setDraft(previous => {
+      if (!previous.plan) return previous;
       let changed = false;
       const edits = { ...previous.edits };
-      for (const node of plan.nodes) {
-        const controls = products[node.artifact]?.controls ?? [];
-        if (!controls.includes("model")) continue;
+      for (const node of previous.plan.nodes) {
+        if (seededModels.current.has(node.id)) continue;
+        const spec = products[node.artifact];
+        const controls = spec?.controls ?? [];
         const current = edits[node.id];
-        if (current && "model" in current) continue;
-        edits[node.id] = { ...(current ?? {}), model: preferred };
-        changed = true;
+        let patch: Partial<NodeEdit> | undefined;
+        if (controls.includes("model") && preferredText && !(current && "model" in current)) {
+          patch = { ...patch, model: preferredText };
+        }
+        if (controls.includes("imageService") && node.artifact !== "shot.video" && !(current && "imageService" in current)) {
+          const compatible = imageServices.filter(model => !model.roles || model.roles.includes(spec?.provider));
+          const preferredImage = compatible.find(model => model.configured === true);
+          if (preferredImage) patch = { ...patch, imageService: preferredImage.id };
+        }
+        seededModels.current.add(node.id);
+        if (patch) {
+          edits[node.id] = { ...(current ?? {}), ...patch };
+          changed = true;
+        }
       }
       return changed ? { ...previous, edits } : previous;
     });
-  }, [plan, textModels, products]);
+  }, [plan, textModels, imageServices]);
+  useEffect(() => {
+    if (!autoRun || !pendingAutoContinue || !plan || plan.hash !== pendingAutoContinue) return;
+    if (running || preview.isPending || needsPlanRefresh || start.isPending) return;
+    if (plan.nodes.some(entry => !seededModels.current.has(entry.id))) return;
+    autoContinuedPlan.current = plan.hash;
+    setPendingAutoContinue("");
+    setReplanNotice(undefined);
+    const confirmModelUse = modelUses(plan, draft.edits, {}, visionModels).length > 0;
+    start.mutate({ scope: {}, confirmModelUse });
+  }, [autoRun, pendingAutoContinue, plan, running, preview.isPending, needsPlanRefresh, start, draft.edits, visionModels]);
   const occupiedNodes = relatedToActiveNodes(
     hasNodeRuns ? (plan?.edges ?? []).filter(edge => usesConnection(edge, draft.edits, nodesById.get(edge.to)?.artifact)) : [],
     new Set(nodeRunEntries.map(([nodeId]) => nodeId)),
@@ -1226,7 +1321,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
       const result = displayResult(draft.results[node.id], liveResults?.[node.id], node.artifact);
       const asset = seriesReferences.get(draft.edits[node.id]?.seriesAssetId ?? "");
       const artifactName = draft.artifactNames?.[node.id]?.[node.artifact];
-      const nodeTitle = artifactName || (asset ? `角色参考图 · ${asset.sheet.name}` : node.title);
+      const nodeTitle = artifactName || (asset ? `角色参考图-${asset.sheet.name}` : node.title);
       const image = workflowImage(result) || asset?.image, clip = workflowClip(result);
       const artifactView = !image && !clip && node.artifact !== "previs.layouts" ? workflowArtifact(result) : undefined;
       const artifactRow = artifactView?.rows.find(row => row.detail) ?? artifactView?.rows[0];
@@ -1261,7 +1356,6 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
     edges: plan?.edges.map(edge => ({ ...edge, inactive: !usesConnection(edge, draft.edits, nodesById.get(edge.to)?.artifact),
       label: edge.label && productTitles[edge.label] })) ?? [],
   }), [id, title, code, plan, draft.request?.manual, draft.edits, draft.artifactNames, draft.results, draft.previsSessions, draft.pendingEngines, liveResults, runningNodeIds, seriesReferences, nodesById]);
-  const display = useMemo(() => planDisplay(board), [board]);
   const directorNodes = useMemo(() => board.items.flatMap(item => {
     const node = nodesById.get(item.id);
     return node ? [{ ...node, title: item.title }] : [];
@@ -1277,21 +1371,27 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
   const edit: NodeEdit = (selected ? draft.edits[selected] : undefined) ?? {};
   const { editableScript, modelFields, fixedModel, canPrompt, parameters } = editorFields(node, edit);
   const pairedImageSize = parameters.includes("width") && parameters.includes("height");
-  const editingBusy = running || preview.isPending || upload.isPending || saveCharacter.isPending || needsPlanRefresh;
+  const structureBusy = running || preview.isPending || needsPlanRefresh;
+  const isNodeBusy = (nodeId?: string) => exclusiveRunning || preview.isPending || needsPlanRefresh
+    || Boolean(nodeId && (runningNodeIds.has(nodeId) || draft.nodeRuns?.[nodeId]))
+    || (upload.isPending && upload.variables?.nodeId === nodeId)
+    || (saveCharacter.isPending && saveCharacter.variables?.nodeId === nodeId)
+    || (uploadDirectScript.isPending && uploadDirectScript.variables?.nodeId === nodeId);
+  const selectedBusy = isNodeBusy(node?.id);
   const editingOpen = !!editing;
   const editingNode = editing?.nodeId ? nodesById.get(editing.nodeId) : node;
   const routeMaster = editingOpen ? (editingNode?.artifact === "episode.master" ? editingNode
     : plan?.nodes.find(entry => entry.artifact === "episode.master")) : undefined;
   const composeTarget = routeMaster?.id;
   useEffect(() => {
-    if (!editingOpen || routeMaster || editingBusy || preview.error || creatingTimeline.current) return;
+    if (!editingOpen || routeMaster || structureBusy || preview.error || creatingTimeline.current) return;
     creatingTimeline.current = true;
     const request = draft.request ?? { ...form, script: "", manual: true };
     const id = crypto.randomUUID();
     const x = Math.max(-230, ...(plan?.nodes.map(entry => entry.position.x) ?? [])) + 310;
     preview.mutate({ request: { ...request, additions: [...(request.additions ?? []), { id, artifact: "episode.master", position: { x, y: 90 } }] },
       select: `episode.master:manual-${id}`, created: true }, { onSettled: () => { creatingTimeline.current = false; } });
-  }, [editingOpen, routeMaster, editingBusy, preview.error, preview.mutate, draft.request, form, plan]);
+  }, [editingOpen, routeMaster, structureBusy, preview.error, preview.mutate, draft.request, form, plan]);
 
   function renderTimeline() {
     if (!editing) return null;
@@ -1320,7 +1420,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
     if (config.referenceAudio) sources.push({ source: `/v1/workflow-media/${config.referenceAudio}`, kind: "audio", label: "节点上传音频" });
     const result = liveResults?.[composeTarget] ?? draft.results[composeTarget];
     return <TimelineEditor key={composeTarget} title={title} code={code} backHref={canvasHref} value={config.timelineEdit} sources={sources} series={series}
-      busy={editingBusy} exported={workflowClip(result)?.video} error={storageError || start.error?.message || result?.error}
+      busy={structureBusy} exported={workflowClip(result)?.video} error={storageError || start.error?.message || result?.error}
       onClose={editing.onClose}
       onChange={timelineEdit => updateEdit(composeTarget, edit => ({ ...edit, timelineEdit }))}
       onExport={(timelineEdit, delivery) => {
@@ -1403,7 +1503,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
 
   function chooseProduct(artifact: string) {
     const product = availableProducts.find(entry => entry.id === artifact && !entry.unavailable);
-    if (!selected || !product || editingBusy || node?.artifact === artifact) return;
+    if (!selected || !product || structureBusy || node?.artifact === artifact) return;
     const retained = node ? draft.request?.productOverrides?.[node.id] : undefined;
     const retainedIndex = retained?.shotId ? plan?.shotLayout?.findIndex(row => row.id === retained.shotId) ?? -1 : -1;
     const retainedNumber = retainedIndex >= 0 ? retainedIndex + 1 : retained?.shotNumber;
@@ -1427,7 +1527,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
 
   function splitPrevis(entry: EngineNode, shots: { shotId: string }[]) {
     const request = draft.request;
-    if (!request || editingBusy || shots.length < 2 || shots.length > maxShot) return;
+    if (!request || structureBusy || shots.length < 2 || shots.length > maxShot) return;
     const position = engineNodePosition(entry, request.manual);
     const additions = shots.slice(1).map((shot, index) => ({
       id: crypto.randomUUID(), artifact: "previs.layouts", shotNumber: index + 2,
@@ -1461,7 +1561,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
 
   function removeEngineLinks(links: NonNullable<PlanRequest["links"]>) {
     const request = draft.request;
-    if (!request || editingBusy) return;
+    if (!request || structureBusy) return;
     const removed = (edge: { from: string; to: string }) =>
       links.some(link => link.from === edge.from && link.to === edge.to);
     const excludedLinks = [...(request.excludedLinks ?? []).filter(link => !removed(link)), ...links.map(({ from, to }) => ({ from, to }))];
@@ -1469,7 +1569,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
   }
 
   function deleteNode() {
-    if (!nodeToDelete || editingBusy) return;
+    if (!nodeToDelete || structureBusy) return;
     const { id } = nodeToDelete;
     if (draft.pendingEngines?.[id]) {
       setDraft(previous => ({ ...previous, pendingEngines: Object.fromEntries(Object.entries(previous.pendingEngines ?? {})
@@ -1512,9 +1612,12 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
     if (readLatestDraft().plan?.hash !== documentPlan.hash) return;
     setDraft(previous => {
       const next = edited.replan?.plan ?? documentPlan;
+      const liveIds = new Set(next.nodes.map(entry => entry.id));
       const results = keepResults(previous, next);
+      const nextEdits = Object.fromEntries(Object.entries(previous.edits).filter(([id]) => liveIds.has(id)));
+      nextEdits[nodeId] = { ...nextEdits[nodeId], textRevision: edited.revisionId };
       return { ...previous, plan: next, request: edited.replan?.request ?? previous.request,
-        edits: { ...previous.edits, [nodeId]: { ...previous.edits[nodeId], textRevision: edited.revisionId } },
+        edits: nextEdits,
         results: mergeResults(results, { [nodeId]: { status: "ready", type: result.type, value: edited.value,
           runId: result.runId, textRevision: edited.revisionId } }, next),
       };
@@ -1525,13 +1628,13 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
     if (!node) return;
     updateEdit(node.id, current => ({ ...current, [key]: value,
       ...(key === "model" && !value ? { prompt: undefined, temperature: undefined } : {}),
-      ...(key === "prompt" || key === "imageService" ? { adoptReference: undefined } : {}),
+      ...(key === "imageService" && value && current.adoptReference !== true ? { adoptReference: undefined } : {}),
     }));
   }
   function numberInput(key: keyof typeof numberControls) {
     const [label, min, max, step] = numberControls[key];
     return <input type="number" aria-label={label} min={min} max={max} step={step} placeholder="默认"
-      value={edit[key] ?? ""} disabled={editingBusy}
+      value={edit[key] ?? ""} disabled={selectedBusy}
       onChange={event => setControl(key, Number.isFinite(event.target.valueAsNumber) ? event.target.valueAsNumber : undefined)}
       onBlur={event => {
         if (!event.target.value || event.target.validity.valid) return;
@@ -1555,7 +1658,6 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
       webReferenceSources: source ? { ...(multi ? edit.webReferenceSources : {}), [frame]: source }
         : multi ? edit.webReferenceSources : undefined,
       sourceText: multi ? shiftLibraryMentions(edit, 1) : edit.sourceText,
-      seriesAssetId: undefined, seriesRevision: undefined, revisionModel: undefined,
       adoptReference: source && products[target.artifact].controls?.includes("adoptReference") ? false : undefined,
     }));
     return "";
@@ -1570,7 +1672,9 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
   }
   function inputPanel(entry: EngineNode, showSource = true) {
     const input = draft.edits[entry.id] ?? {};
+    const nodeBusy = isNodeBusy(entry.id);
     const kinds = products[entry.artifact].references ?? [];
+    const isDirectScript = entry.artifact === "script.final" || entry.artifact === "script.draft";
     const placeholder = sourcePlaceholder(entry.artifact);
     const hasConnections = plan?.edges.some(edge => edge.to === entry.id);
     const files = uploadedImages(input);
@@ -1590,7 +1694,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
       }
       if (!files.length) return;
       event.preventDefault();
-      if (!editingBusy) upload.mutate({ nodeId: entry.id, files });
+      if (!nodeBusy) upload.mutate({ nodeId: entry.id, files });
     }
     const references = [
       ...Array.from({ length: files.length + chosenRefs.length }, (_, index) => `图片${index + 1}`),
@@ -1604,36 +1708,41 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
     const characterLinks = input.inputMode === "manual" ? [] : (plan?.edges ?? [])
       .filter(edge => edge.to === entry.id && edge.label === "character.anchor_set");
     const change = (patch: Partial<NodeEdit>) => updateEdit(entry.id, current => ({ ...current, ...patch }));
-    if (input.seriesAssetId) {
-      const asset = seriesReferences.get(input.seriesAssetId);
-      const revising = input.seriesRevision !== undefined;
-      return <div className="engine-reference-controls">
-        <span className="engine-section-title">素材</span>
-        {asset && <div className="engine-reference-preview"><ReferencePreviewImage src={asset.image} alt={asset.sheet.name} /></div>}
-        <small>{asset ? `${asset.sheet.name} · ${asset.label} · 来源 ${asset.episode}` : "已选用系列人物资产"}</small>
-        <label className="engine-field">使用方式
-          <select disabled={editingBusy} value={revising ? "revise" : "reuse"}
-            onChange={event => change(event.target.value === "revise" ? { seriesRevision: "" } : { seriesRevision: undefined, revisionModel: undefined })}>
-            <option value="reuse">直接复用</option>
-            <option value="revise">用作改图参考</option>
-          </select>
-        </label>
-        {revising && <label className="engine-field">改图说明
-          <textarea rows={3} maxLength={1200} value={input.seriesRevision} disabled={editingBusy}
-            placeholder="例如 只把蓝色外套改成深灰风衣，保留五官、发型和构图"
-            onChange={event => change({ seriesRevision: event.target.value })} />
-        </label>}
-        {revising && <small>改图使用 {seriesEditTitle(input.revisionModel)}。</small>}
-        <div className="engine-reference-uploads">
-          {series && <Button type="button" disabled={editingBusy} onClick={() => setSeriesPickerNode(entry.id)}>更换定妆</Button>}
-          <Button type="button" variant="ghost" disabled={editingBusy}
-            onClick={() => change({ seriesAssetId: undefined, seriesRevision: undefined, revisionModel: undefined })}>取消选用</Button>
-        </div>
-      </div>;
-    }
+    const seriesAsset = input.seriesAssetId ? seriesReferences.get(input.seriesAssetId) : undefined;
+    const revisingSeriesAsset = input.seriesRevision !== undefined;
+    const supportsAdopt = !!products[entry.artifact].controls?.includes("adoptReference");
+    const directProductKind: ReferenceKind | undefined = entry.artifact === "shot.video" ? "referenceVideo"
+      : (entry.engine === "voice" || entry.engine === "music") ? "referenceAudio"
+      : (supportsAdopt && kinds.includes("referenceImage")) ? "referenceImage" : undefined;
+    const canToggleAdopt = supportsAdopt && (
+      entry.artifact === "shot.video" ? !!input.referenceVideo : files.length === 1
+    );
+    const optionalPromptArtifact = entry.artifact === "character.anchor_set" || entry.artifact === "scene.image" || entry.artifact === "prop.image";
     return <div className="engine-input-content" onPaste={pasteReference}>
       {kinds.length > 0 && <div className="engine-reference-controls">
         <span className="engine-section-title">素材</span>
+        {input.seriesAssetId && <div className="engine-reference-controls">
+          {seriesAsset && <div className="engine-reference-preview"><ReferencePreviewImage src={seriesAsset.image} alt={seriesAsset.sheet.name} /></div>}
+          <small>{seriesAsset ? `${seriesAsset.sheet.name} · ${seriesAsset.label} · 来源 ${seriesAsset.episode}` : "已选用系列人物资产"}</small>
+          <label className="engine-field">使用方式
+            <select disabled={nodeBusy} value={revisingSeriesAsset ? "revise" : "reuse"}
+              onChange={event => change(event.target.value === "revise" ? { seriesRevision: "" } : { seriesRevision: undefined, revisionModel: undefined })}>
+              <option value="reuse">直接复用（留空描述直接输出，加描述则基于该定妆扩展生成）</option>
+              <option value="revise">用作改图参考</option>
+            </select>
+          </label>
+          {revisingSeriesAsset && <label className="engine-field">改图说明
+            <textarea rows={3} maxLength={1200} value={input.seriesRevision} disabled={nodeBusy}
+              placeholder="例如 只把蓝色外套改成深灰风衣，保留五官、发型和构图"
+              onChange={event => change({ seriesRevision: event.target.value })} />
+          </label>}
+          {revisingSeriesAsset && <small>改图使用 {seriesEditTitle(input.revisionModel)}。</small>}
+          <div className="engine-reference-uploads">
+            {series && <Button type="button" disabled={nodeBusy} onClick={() => setSeriesPickerNode(entry.id)}>更换定妆</Button>}
+            <Button type="button" variant="ghost" disabled={nodeBusy}
+              onClick={() => change({ seriesAssetId: undefined, seriesRevision: undefined, revisionModel: undefined })}>取消选用</Button>
+          </div>
+        </div>}
         <div className="engine-reference-strip">
           {files.map((asset, index) => <div key={asset} className="engine-reference-thumb">
             <ReferencePreviewImage src={"/v1/workflow-media/" + asset} alt={`参考图 ${index + 1}`} />
@@ -1641,13 +1750,14 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
             {input.webReferenceSources?.[asset] && <a className="engine-reference-web-origin" href={input.webReferenceSources[asset].url}
               target="_blank" rel="noreferrer" title={input.webReferenceSources[asset].title} aria-label={`打开参考图 ${index + 1} 的网页来源`}><Globe size={13} /></a>}
             <Button type="button" variant="ghost" className="engine-icon-button" aria-label={`移除参考图 ${index + 1}`}
-              disabled={editingBusy} onClick={() => {
+              disabled={nodeBusy} onClick={() => {
                 upload.reset();
                 const remaining = files.filter(file => file !== asset);
                 change({ referenceImage: undefined, referenceImages: remaining.length ? remaining : undefined,
                   webReferenceSources: input.webReferenceSources && Object.fromEntries(Object.entries(input.webReferenceSources)
                     .filter(([frame]) => frame !== asset)),
-                  adoptReference: undefined, sourceText: removeImageMention(input.sourceText, index + 1) });
+                  adoptReference: remaining.length === 1 && input.adoptReference === true ? true : undefined,
+                  sourceText: removeImageMention(input.sourceText, index + 1) });
               }}><X size={12} /></Button>
           </div>)}
           {chosenRefs.map((id, index) => {
@@ -1657,19 +1767,27 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
               <ReferencePreviewImage src={asset.image} alt={asset.sheet.name} />
               <span className="engine-reference-index" aria-hidden="true">{files.length + index + 1}</span>
               <Button type="button" variant="ghost" className="engine-icon-button" aria-label={`移除${asset.sheet.name}参考图`}
-                disabled={editingBusy} onClick={() => change({ seriesReferenceIds: chosenRefs.filter(key => key !== id),
+                disabled={nodeBusy} onClick={() => change({ seriesReferenceIds: chosenRefs.filter(key => key !== id),
                   sourceText: removeImageMention(input.sourceText, files.length + index + 1) })}><X size={12} /></Button>
             </div>;
           })}
           <AddReference kinds={kinds}
             multipleImages={!!products[entry.artifact].multipleImages}
-            disabled={editingBusy}
+            disabled={nodeBusy}
             imagesFull={!!products[entry.artifact].multipleImages && files.length + chosenRefs.length >= maxImageReferences}
             onUpload={(kind, files) => upload.mutate({ nodeId: entry.id, kind, files })}
             onLibrary={series ? () => setSeriesPickerNode(entry.id) : undefined}
             onCanvas={kinds.includes("referenceImage") ? () => setCanvasPicker({ nodeId: entry.id }) : undefined}
             onSearch={products[entry.artifact].webReferenceSearch ? () => setWebSearchNode(entry.id) : undefined} />
         </div>
+        {(series || directProductKind) && <div className="engine-reference-uploads">
+          {series && <Button type="button" variant="ghost" disabled={nodeBusy}
+            onClick={() => setSeriesPickerNode(entry.id)}>
+            <Search size={14} />搜索资产库
+          </Button>}
+          {directProductKind && <DirectProductButton kind={directProductKind} disabled={nodeBusy}
+            onUpload={selectedFiles => upload.mutate({ nodeId: entry.id, kind: directProductKind, files: selectedFiles, asProduct: true })} />}
+        </div>}
         {!previs && canvasPicker?.nodeId === entry.id && <div className="engine-reference-pick" role="status">
           <span>{canvasPicker.error || "点击画布上已有图片的节点"}</span>
           <Button type="button" variant="ghost" onClick={() => setCanvasPicker(undefined)}>取消选择</Button>
@@ -1684,14 +1802,26 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
             {kind === "referenceVideo" ? <video src={src} aria-label={name} controls playsInline preload="metadata" />
               : <audio src={src} aria-label={name} controls preload="metadata" />}
             <Button type="button" variant="ghost" className="engine-icon-button" aria-label={`移除${name}`}
-              title={`移除${name}`} disabled={editingBusy} onClick={() => {
+              title={`移除${name}`} disabled={nodeBusy} onClick={() => {
                 upload.reset();
-                change({ [kind]: undefined });
+                change({ [kind]: undefined, ...(kind === "referenceVideo" && entry.artifact === "shot.video" ? { adoptReference: undefined } : {}) });
               }}>
               <X size={12} />
             </Button>
           </div>;
         })}
+        {canToggleAdopt && <div className="engine-input-mode">
+          <span>上传用途</span>
+          <div role="group" aria-label="上传用途">
+            <button type="button" aria-pressed={input.adoptReference !== true} disabled={nodeBusy}
+              onClick={() => change({ adoptReference: false })}>用作参考素材</button>
+            <button type="button" aria-pressed={input.adoptReference === true} disabled={nodeBusy}
+              onClick={() => change({ adoptReference: true, imageService: undefined, videoModel: undefined, promptModel: undefined, vision: undefined })}>直接作为本节点产物</button>
+          </div>
+        </div>}
+        {input.adoptReference === true && (
+          <small>将直接输出上传文件作为本节点产物并传给下游，跳过模型生成。</small>
+        )}
         {input.referenceAudio && (entry.engine === "voice" || entry.engine === "music") &&
           <small>上传音频将直接用作本节点的产物。</small>}
         {mixedVideo && !supportsMixedVideo && <small role="status">图片和视频已保留。请选择支持混合参考的视频模型，例如 88api Seedance。</small>}
@@ -1701,28 +1831,76 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
           : upload.error && <p className="form-error" role="alert">{upload.error.message}</p>)}
       </div>}
       {showSource && placeholder && <div className="engine-input-section">
-        <span className="engine-section-title">描述</span>
-        <InlinePrompt value={input.sourceText ?? ""} references={references} disabled={editingBusy}
-          placeholder={referenceExamples.length && entry.artifact !== "shot.voice"
-            ? `输入你的描述，用 @ 引用素材，例如：${referenceExamples.join("，")}` : placeholder}
-          onChange={value => change({ sourceText: value || undefined, adoptReference: undefined })} />
+        <span className="engine-section-title">{optionalPromptArtifact ? "补充描述（可选）" : "描述"}</span>
+        <InlinePrompt value={input.sourceText ?? ""} references={references} disabled={nodeBusy}
+          placeholder={optionalPromptArtifact
+            ? "可选：留空时直接按上游设定或所选资产生成，填写则补充额外要求…"
+            : referenceExamples.length && entry.artifact !== "shot.voice"
+              ? `输入你的描述，用 @ 引用素材，例如：${referenceExamples.join("，")}` : placeholder}
+          onChange={value => change({
+            sourceText: value || undefined,
+            adoptReference: input.adoptReference === true ? true : undefined,
+          })} />
+      </div>}
+      {isDirectScript && plan && draft.request && <div className="engine-reference-controls">
+        <div className="engine-reference-uploads">
+          <DirectScriptButton disabled={nodeBusy}
+            onUpload={file => {
+              void file.text().then(text => uploadDirectScript.mutate({
+                nodeId: entry.id, documentPlan: plan, request: draft.request!, directText: text,
+              }));
+            }} />
+          {input.sourceText?.trim() && <Button type="button" variant="ghost" disabled={nodeBusy}
+            onClick={() => uploadDirectScript.mutate({
+              nodeId: entry.id, documentPlan: plan, request: draft.request!, directText: input.sourceText!,
+            })}>直接采用描述为产物</Button>}
+          {input.textRevision && <Button type="button" variant="ghost" disabled={nodeBusy}
+            onClick={() => change({ textRevision: undefined })}>恢复模型生成</Button>}
+        </div>
+        {input.textRevision && <small>已直接采用上传/编辑剧本作为本节点产物并同步下游。</small>}
+        {uploadDirectScript.variables?.nodeId === entry.id && (uploadDirectScript.isPending ? <small role="status">正在应用剧本产物…</small>
+          : uploadDirectScript.error && <p className="form-error" role="alert">{uploadDirectScript.error.message}</p>)}
       </div>}
       {(hasConnections || input.inputMode === "manual") && <div className="engine-input-mode">
         <span>取材方式</span>
         <div role="group" aria-label="取材方式">
-          <button type="button" aria-pressed={input.inputMode !== "manual"} disabled={editingBusy}
+          <button type="button" aria-pressed={input.inputMode !== "manual"} disabled={nodeBusy}
             onClick={() => change({ inputMode: undefined })}>沿连线取材</button>
-          <button type="button" aria-pressed={input.inputMode === "manual"} disabled={editingBusy}
+          <button type="button" aria-pressed={input.inputMode === "manual"} disabled={nodeBusy}
             onClick={() => change({ inputMode: "manual" })}>仅用本节点</button>
         </div>
       </div>}
     </div>;
   }
-  function confirm(target?: string, downstream?: boolean, force?: boolean, reuseInputs = !!target && !!force && !downstream) {
-    setExecution({ target, downstream, force, reuseInputs });
+  function confirm(
+    target?: string,
+    downstream?: boolean,
+    force?: boolean,
+    reuseInputs?: boolean,
+    options?: { skipAutoRun?: boolean; directorRequireReview?: boolean },
+  ) {
+    const defaultReuse = reuseInputs ?? (
+      !!target && !!force && !downstream && !!plan && plan.edges
+        .filter(edge => edge.to === target && usesConnection(edge, draft.edits, nodesById.get(target)?.artifact))
+        .every(edge => nodesById.get(edge.from)?.source !== undefined || draft.results[edge.from]?.status === "ready")
+    );
+    const scope: Execution = {
+      target, downstream, force, reuseInputs: defaultReuse,
+      ...(options?.directorRequireReview ? { directorRequireReview: true } : {}),
+    };
+    const singleTarget = !previsConfirmation && !pendingRepair ? singleNodeTarget(scope) : undefined;
+    const blocked = exclusiveRunning || hasNodeRuns && (!singleTarget || occupiedNodes.has(singleTarget));
+    setExecution(scope);
     setPrevisConfirmation(undefined);
     setPendingRepair(undefined);
+    setReplanNotice(undefined);
     start.reset();
+    if (autoRun && !options?.skipAutoRun && !blocked && !start.isPending && plan) {
+      const confirmModelUse = modelUses(plan, draft.edits, scope, visionModels).length > 0;
+      setRunConfirmOpen(false);
+      start.mutate({ scope, nodeTarget: singleTarget || undefined, confirmModelUse });
+      return;
+    }
     setRunConfirmOpen(true);
   }
 
@@ -1733,7 +1911,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
     setSelected(repairNode);
     setNodeTool({ id: repairNode, tool: issue.canApply ? "parameters" : "prompt" });
     if (!issue.canApply) return;
-    confirm(issue.videoNodeId ?? repairNode, false, true, false);
+    confirm(issue.videoNodeId ?? repairNode, false, true, false, { skipAutoRun: true });
     if (issue.videoNodeId)
       setExecution({ target: issue.videoNodeId, force: true, reuseInputs: false, repairFrameNodeId: repairNode });
     setPendingRepair(issue);
@@ -1753,16 +1931,16 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
 
   function generatePrevis(target: string, onGenerated: PrevisGenerated) {
     const reuseInputs = (plan?.edges ?? []).filter(edge => edge.to === target && usesConnection(edge, draft.edits, nodesById.get(edge.to)?.artifact))
-      .every(edge => draft.results[edge.from]?.status === "ready");
+      .every(edge => nodesById.get(edge.from)?.source !== undefined || draft.results[edge.from]?.status === "ready");
     const scope = { target, downstream: false, force: true, reuseInputs };
     setExecution(scope);
     start.reset();
-    if (modelUses(plan, draft.edits, scope, visionModels).length) {
+    if (!autoRun && modelUses(plan, draft.edits, scope, visionModels).length) {
       setPrevisConfirmation({ onGenerated });
       setRunConfirmOpen(true);
       return;
     }
-    start.mutate({ scope, confirmModelUse: false, onGenerated });
+    start.mutate({ scope, confirmModelUse: modelUses(plan, draft.edits, scope, visionModels).length > 0, onGenerated });
   }
 
   const confirmTarget = !previsConfirmation && !pendingRepair ? singleNodeTarget(execution) : undefined;
@@ -1826,6 +2004,31 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
     setDraft(previousDraft => ({ ...previousDraft, previsSessions: { ...sessions } }));
   }
 
+  function applyPrevisEdits(entries: NonNullable<DirectorChange["previsEdits"]>) {
+    setDraft(previous => {
+      const sessions = { ...(previous.previsSessions ?? {}) };
+      for (const [nodeId, shotEdits] of Object.entries(entries)) {
+        const layouts = previsLayouts(previous.results[nodeId]);
+        if (!layouts.length) continue;
+        const basis = JSON.stringify(layouts);
+        const current = sessions[nodeId]?.basis === basis ? sessions[nodeId] : {
+          basis, layouts, selected: layouts[0]?.shotId, edits: {}, previews: {},
+        } as PrevisSession;
+        const edits = { ...current.edits };
+        const previews = { ...current.previews };
+        for (const [shotId, raw] of Object.entries(shotEdits)) {
+          const patch = raw as PrevisEdit;
+          edits[shotId] = { ...(edits[shotId] ?? {}), ...patch,
+            shot: { ...(edits[shotId]?.shot ?? {}), ...(patch.shot ?? {}) } };
+          delete previews[shotId];
+        }
+        sessions[nodeId] = { ...current, edits, previews };
+      }
+      return { ...previous, previsSessions: sessions,
+        results: markResults(previous.results, Object.keys(entries)) };
+    });
+  }
+
   async function applyDirectorChange(change: DirectorChange, expected: DirectorContext) {
     const { op, target, runId, handoff } = change;
     if (change.op === "stop-previs") {
@@ -1833,29 +2036,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
       return;
     }
     if (change.op === "previs-edit") {
-      const entries = change.previsEdits ?? {};
-      setDraft(previous => {
-        const sessions = { ...(previous.previsSessions ?? {}) };
-        for (const [nodeId, shotEdits] of Object.entries(entries)) {
-          const layouts = previsLayouts(previous.results[nodeId]);
-          if (!layouts.length) continue;
-          const basis = JSON.stringify(layouts);
-          const current = sessions[nodeId]?.basis === basis ? sessions[nodeId] : {
-            basis, layouts, selected: layouts[0]?.shotId, edits: {}, previews: {},
-          } as PrevisSession;
-          const edits = { ...current.edits };
-          const previews = { ...current.previews };
-          for (const [shotId, raw] of Object.entries(shotEdits)) {
-            const patch = raw as PrevisEdit;
-            edits[shotId] = { ...(edits[shotId] ?? {}), ...patch,
-              shot: { ...(edits[shotId]?.shot ?? {}), ...(patch.shot ?? {}) } };
-            delete previews[shotId];
-          }
-          sessions[nodeId] = { ...current, edits, previews };
-        }
-        return { ...previous, previsSessions: sessions,
-          results: markResults(previous.results, Object.keys(entries)) };
-      });
+      applyPrevisEdits(change.previsEdits ?? {});
       return;
     }
     if (change.op === "download-master") {
@@ -1934,8 +2115,9 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
       setStoryboardNotice(`已存入资产库 · ${change.name}`);
       return;
     }
-    if (["plan", "add", "remove", "link", "unlink"].includes(op)) {
+    if (["plan", "add", "remove", "link", "unlink", "batch"].includes(op)) {
       await preview.mutateAsync({ request: change.request, directorEdits: change.edits as Draft["edits"] });
+      if (op === "batch" && change.previsEdits) applyPrevisEdits(change.previsEdits);
     } else if ((op === "edit" || op === "rework") && target) {
       setDraft(previous => {
         if (!previous.plan) return previous;
@@ -1949,8 +2131,8 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
     }
     if (handoff) {
       showrunner?.openCanvas(false);
-      confirm(handoff.target ?? undefined, handoff.downstream, handoff.force, handoff.reuseInputs);
-      if (handoff.directorRequireReview) setExecution(previous => ({ ...previous, directorRequireReview: true }));
+      confirm(handoff.target ?? undefined, handoff.downstream, handoff.force, handoff.reuseInputs,
+        { directorRequireReview: handoff.directorRequireReview });
     }
   }
 
@@ -2028,7 +2210,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
         } : undefined,
         onCharacter: seriesPickerProduct === "character.anchor_set" ? (asset, mode) => {
           updateEdit(seriesPickerNode, current => ({
-            ...current, seriesAssetId: asset.id, referenceImage: undefined, referenceImages: undefined, adoptReference: undefined,
+            ...current, seriesAssetId: asset.id, adoptReference: undefined,
             seriesRevision: mode === "revise" ? "" : undefined,
             revisionModel: mode === "revise" ? current.revisionModel : undefined,
           }));
@@ -2040,7 +2222,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
   const webSearchProduct = webSearchTarget && products[webSearchTarget.artifact];
   const webSearchDialog = webSearchTarget && webSearchProduct?.webReferenceSearch && <WebReferenceSearch key={webSearchTarget.id}
     title={webSearchProduct.title} onClose={() => setWebSearchNode(undefined)}
-    canAdd={!editingBusy && (!webSearchProduct.multipleImages || uploadedImages(draft.edits[webSearchTarget.id]).length
+    canAdd={!isNodeBusy(webSearchTarget.id) && (!webSearchProduct.multipleImages || uploadedImages(draft.edits[webSearchTarget.id]).length
       + (draft.edits[webSearchTarget.id]?.seriesReferenceIds?.length ?? 0) < maxImageReferences)}
     onUse={(frame, { title, url }) => attachImage(webSearchTarget.id, `/v1/workflow-media/${frame}`, { title, url })} />;
 
@@ -2061,8 +2243,9 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
     updateEdit(entry.id, current => ({ ...current, ...patch }));
 
   function hasCreativeModel(entry: EngineNode, current: NodeEdit) {
-    return !entry.source && !current.seriesAssetId && (!current.referenceVideo || current.videoModel?.startsWith(registryVideoPrefix)) &&
-      (!current.adoptReference || current.imageService) && ["image", "video"].includes(entry.engine);
+    const stopsNormalGen = isPureSeriesReuse(current) || current.seriesRevision !== undefined;
+    return !entry.source && !stopsNormalGen && (!current.referenceVideo || current.videoModel?.startsWith(registryVideoPrefix)) &&
+      (!current.adoptReference || current.imageService) && current.adoptReference !== true && ["image", "video"].includes(entry.engine);
   }
 
   function renderModelPicker(entry: EngineNode, current: NodeEdit, field: ModelField) {
@@ -2105,7 +2288,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
       preset: textPreset(entry.artifact), value: current.reasoningEffort,
       onChange: (effort?: Effort) => editModels(entry, { reasoningEffort: effort }),
     } : undefined;
-    return <ModelMenu key={field} label={label} model={uploadedVideo && currentModel === "h3" ? "" : currentModel} disabled={editingBusy} vision={usesVision}
+    return <ModelMenu key={field} label={label} model={uploadedVideo && currentModel === "h3" ? "" : currentModel} disabled={isNodeBusy(entry.id)} vision={usesVision}
       choices={requiredVision ? choices : [{ id: "", title: defaultTitle, provider: "默认" }, ...choices]} reasoning={reasoning}
       onChange={model => {
         const value = model || undefined;
@@ -2140,16 +2323,17 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
     const usesVision = fields.includes("visionModel") && (current.vision || requiredVision)
       && (!referenceOptimizer || hasCreativeModel(entry, current));
     const visionId = current.visionModel ?? defaultVisionModelId;
+    const nodeBusy = isNodeBusy(entry.id);
     return <>
       {fields.includes("model") && current.model && <ModelSampling model={current.model}
-        label={modelLabels.model} preset={textPreset(entry.artifact)} disabled={editingBusy} outputLimit
+        label={modelLabels.model} preset={textPreset(entry.artifact)} disabled={nodeBusy} outputLimit
         value={{ temperature: current.temperature, effort: current.reasoningEffort, maxTokens: current.maxTokens }}
         onChange={(next: Tuning) => editModels(entry, { temperature: next.temperature, reasoningEffort: next.effort, maxTokens: next.maxTokens })} />}
       {usesVision && <ModelSampling model={visionId}
-        label={referenceOptimizer ? referenceVisionLabel : "VLM"} preset="vision" disabled={editingBusy} value={{ temperature: current.visionTemperature, effort: current.visionEffort }}
+        label={referenceOptimizer ? referenceVisionLabel : "VLM"} preset="vision" disabled={nodeBusy} value={{ temperature: current.visionTemperature, effort: current.visionEffort }}
         onChange={next => editModels(entry, { visionTemperature: next.temperature, visionEffort: next.effort })} />}
       {hasCreativeModel(entry, current) && current.promptModel && !(referenceOptimizer && usesVision) && <ModelSampling model={current.promptModel}
-        label={referenceOptimizer ? referenceVisionLabel : "创意提示词"} preset="creative" disabled={editingBusy} value={{ temperature: current.promptTemperature, effort: current.promptEffort }}
+        label={referenceOptimizer ? referenceVisionLabel : "创意提示词"} preset="creative" disabled={nodeBusy} value={{ temperature: current.promptTemperature, effort: current.promptEffort }}
         onChange={next => editModels(entry, { promptTemperature: next.temperature, promptEffort: next.effort })} />}
 
     </>;
@@ -2160,8 +2344,14 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
       view={showrunner.view} onToggleView={showrunner.onToggleView} onExpression={showrunner.onExpression}
       title={title} code={code} conversationId={id} nodes={directorNodes} results={{ ...draft.results, ...liveResults }}
       canvasProjects={showrunner.canvasProjects} surfaceCanvasId={showrunner.surfaceCanvasId} onChooseCanvas={showrunner.onChooseCanvas}
-      activeNodes={runningNodeIds} busy={editingBusy} runHistory={draft.runHistory}
+      activeNodes={runningNodeIds} busy={structureBusy} runHistory={draft.runHistory}
       context={directorContext} onApply={applyDirectorChange} selectedId={directorSelection}
+      autoRun={autoRun} onAutoRunChange={toggleAutoRun}
+      replanNotice={replanNotice} onContinueWorkflow={() => {
+        const target = replanNotice?.target;
+        setReplanNotice(undefined);
+        if (plan) confirm(target);
+      }}
       picking={!!directorPick} onPickNode={pick => {
         setDirectorPick(() => pick);
         if (pick) showrunner.openCanvas(true);
@@ -2173,12 +2363,17 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
         setSelected(target); setNodeTool({ id: target, tool: "parameters" }); setScriptEdit(undefined);
         setDirectorFocus({ id: target });
       }}
-      onImportScript={text => {
-        setForm(current => text ? { ...current, script: text } : current);
+      onImportScript={(text, options) => {
+        if (options?.seriesMode && text) {
+          setSeriesImportDraft({ openId: Date.now(), script: text });
+        } else {
+          setSeriesImportDraft(undefined);
+          setForm(current => text ? { ...current, script: text } : current);
+        }
         setScriptPlanning(true);
       }} />}
     {showrunner && <ShowrunnerDialog open={planning} onClose={() => setScriptPlanning(false)}
-      request={form} onChange={setForm} pending={preview.isPending} running={running}
+      request={form} onChange={setForm} pending={preview.isPending} running={running} seriesDraft={seriesImportDraft}
       error={preview.error?.message} replacing={draft.request?.manual}
       onCreateEpisodes={showrunner.createEpisodes} seriesPending={showrunner.seriesPending} seriesError={showrunner.seriesError}
       seriesDestination={<p>{series ? `分集将添加到「${series.title}」` : "分集将创建一个新系列"}</p>}
@@ -2244,7 +2439,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
         modelParameters={layoutNode && <>
           {renderModelTuning(layoutNode, layoutEdit, ["model", "visionModel"])}
           {layoutEdit.model && <label className="engine-field">模型专用指令
-            <textarea rows={3} maxLength={5000} className="engine-prompt" disabled={editingBusy}
+            <textarea rows={3} maxLength={5000} className="engine-prompt" disabled={isNodeBusy(layoutNode.id)}
               value={layoutEdit.prompt ?? layoutNode.params.prompt ?? ""}
               onChange={event => updateLayoutModel({ prompt: event.target.value })} />
           </label>}
@@ -2345,7 +2540,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
         </div>}
         {pair.issues.map(issue => <div key={issue.shotId + issue.expected.propId + issue.kind} className="engine-continuity-issue">
           <p>第 {issue.shotNumber} 镜 · {issueLabels[issue.kind]}。预期 {issue.expected.character}{handNames[issue.expected.hand]}持{issue.expected.prop}，{issue.kind === "plan" ? "分镜写为" : "画面显示"} {issue.actual.character}{handNames[issue.actual.hand]}持{issue.actual.prop}。</p>
-          {(issue.canApply || issue.targetNodeId) && node && <Button type="button" variant="ghost" disabled={editingBusy}
+          {(issue.canApply || issue.targetNodeId) && node && <Button type="button" variant="ghost" disabled={structureBusy}
             onClick={() => repairContinuity(node.id, issue)}>{issue.canApply ? "修正开场持物并重跑" : "前往返工节点"}</Button>}
         </div>)}
       </li>)}
@@ -2389,7 +2584,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
   </div>;
 
   const productSelect = <ProductMenu options={availableProducts} value={node?.artifact} onChange={chooseProduct}
-    disabled={editingBusy || !availableProducts.some(product => !product.unavailable && product.id !== node?.artifact)} />;
+    disabled={structureBusy || !availableProducts.some(product => !product.unavailable && product.id !== node?.artifact)} />;
   const productPicker = pendingEngine && selected && activeTool && <section key={selected}
     className="engine-inspector engine-inspector--product-only nodrag nopan nowheel" aria-label="选择引擎产物"
     onClick={event => event.stopPropagation()} onDoubleClick={event => event.stopPropagation()}>
@@ -2413,13 +2608,13 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
         {(registerableCharacter || characterDownloadUrl) &&
           <div className="engine-reference-controls">
             <div className="engine-reference-uploads">
-              {registerableCharacter && <Button type="button" disabled={editingBusy} onClick={() => saveCharacter.mutate({
+              {registerableCharacter && <Button type="button" disabled={selectedBusy} onClick={() => saveCharacter.mutate({
                 nodeId: node.id, reference: registerableCharacter,
               })}><UsersRound size={14} />{registerableCharacter.sourceAssetId ? "另存为新造型" : "登记为角色定妆"}</Button>}
               {characterDownloadUrl && <Button asChild variant="ghost">
                 <a href={characterDownloadUrl} download><Download size={14} />下载产物</a>
               </Button>}
-              {registerableCharacter?.sourceAssetId && <Button type="button" variant="ghost" disabled={editingBusy}
+              {registerableCharacter?.sourceAssetId && <Button type="button" variant="ghost" disabled={selectedBusy}
                 onClick={() => saveCharacter.mutate({
                   nodeId: node.id, reference: registerableCharacter, continueEditing: true,
                 })}>另存并继续改</Button>}
@@ -2429,7 +2624,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
               : saveCharacter.error && <p className="form-error" role="alert">{saveCharacter.error.message}</p>)}
           </div>}
         {activeTool === "prompt" && editableScript !== undefined && <label className="engine-field">剧本
-          <textarea rows={3} maxLength={12000} disabled={running}
+          <textarea rows={3} maxLength={12000} disabled={selectedBusy}
             value={scriptEdit ?? editableScript} onChange={event => setScriptEdit(event.target.value)} />
         </label>}
         {activeTool === "prompt" && inputPanel(node, editableScript === undefined)}
@@ -2437,21 +2632,21 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
           <span className="engine-section-title">视觉圣经</span>
           <div className="engine-visual-selects">
             <label className="engine-field">画风
-              <select value={edit.stylePreset ?? (node.params as Record<string, string | undefined>)?.stylePreset ?? ""} disabled={running}
+              <select value={edit.stylePreset ?? (node.params as Record<string, string | undefined>)?.stylePreset ?? ""} disabled={selectedBusy}
                 onChange={event => setControl("stylePreset", event.target.value)}>
                 <option value="">跟随项目</option>
                 {visualStyleOptions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
               </select>
             </label>
             <label className="engine-field">灯光
-              <select value={edit.lighting ?? (node.params as Record<string, string | undefined>)?.lighting ?? ""} disabled={running}
+              <select value={edit.lighting ?? (node.params as Record<string, string | undefined>)?.lighting ?? ""} disabled={selectedBusy}
                 onChange={event => setControl("lighting", event.target.value)}>
                 <option value="">跟随项目</option>
                 {visualLightingOptions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
               </select>
             </label>
             <label className="engine-field">色彩
-              <select value={edit.colorPreset ?? (node.params as Record<string, string | undefined>)?.colorPreset ?? ""} disabled={running}
+              <select value={edit.colorPreset ?? (node.params as Record<string, string | undefined>)?.colorPreset ?? ""} disabled={selectedBusy}
                 onChange={event => setControl("colorPreset", event.target.value)}>
                 <option value="">跟随项目</option>
                 {visualColorOptions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
@@ -2460,13 +2655,13 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
           </div>
         </div>}
         {activeTool === "prompt" && splitShots && splitShots.length > 1 && splitShots.length <= maxShot &&
-          <Button type="button" variant="ghost" disabled={editingBusy} onClick={() => splitPrevis(node, splitShots)}>
+          <Button type="button" variant="ghost" disabled={structureBusy} onClick={() => splitPrevis(node, splitShots)}>
             拆分为逐镜白模
           </Button>}
         {activeTool === "prompt" && canPrompt && <details>
           <summary>{node.engine === "image" ? "附加画风" : "模型专用指令"}</summary>
           <textarea className="engine-prompt" aria-label="附加提示词" placeholder="输入额外的生成要求…"
-          rows={3} maxLength={5000} disabled={running} value={edit.prompt ?? node.params.prompt ?? ""}
+          rows={3} maxLength={5000} disabled={selectedBusy} value={edit.prompt ?? node.params.prompt ?? ""}
           onChange={event => setControl("prompt", event.target.value)} />
         </details>}
         {activeTool === "parameters" && <div className="engine-section">
@@ -2493,7 +2688,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
           {parameters.map(field => {
             if (pairedImageSize && ["width", "height", "steps", "seed"].includes(field)) return null;
             if (field === "videoResolution") return <label key={field} className="engine-field engine-field--wide">输出视频分辨率
-              <select value={outputResolution(edit.videoResolution)} disabled={editingBusy}
+              <select value={outputResolution(edit.videoResolution)} disabled={selectedBusy}
                 onChange={event => setControl("videoResolution", event.target.value)}>
                 {Object.keys(catalog.videoOutputResolutions).map(tier => <option key={tier} value={tier}>{tier}</option>)}
               </select>
@@ -2506,7 +2701,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
             return <label key={field} className={key === "negativePrompt"
               ? "engine-field engine-field--wide engine-negative-prompt" : "engine-field engine-field--wide"}>{textControls[key]}
                 <textarea rows={1} placeholder={key === "negativePrompt" ? "输入不希望出现的内容" : undefined}
-                maxLength={key === "negativePrompt" || key === "instruction" ? 5000 : 100} value={edit[key] ?? ""} disabled={editingBusy}
+                maxLength={key === "negativePrompt" || key === "instruction" ? 5000 : 100} value={edit[key] ?? ""} disabled={selectedBusy}
                 onChange={event => setControl(key, event.target.value || undefined)} />
             </label>;
           })}
@@ -2517,7 +2712,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
       </div>
       {activeTool === "prompt" && editableScript !== undefined && scriptEdit !== undefined && draft.request &&
         <Button type="button" variant="primary" className="engine-save-script"
-          disabled={editingBusy} onClick={() => {
+          disabled={selectedBusy} onClick={() => {
             if (draft.request) preview.mutate({ request: { ...draft.request, script: scriptEdit,
               shotLayoutBasis: draft.request.shotLayoutBasis ?? plan?.storyboardBasis }, select: node.id });
           }}>保存剧本</Button>}
@@ -2535,27 +2730,33 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
       {canvasHeading}
     </header>
     {!!plan?.nodes.length && <NavigationAction>
+      <button type="button" role="switch" aria-checked={autoRun}
+        className={autoRun ? "engine-autorun-toggle is-active" : "engine-autorun-toggle"}
+        title="开启后运行节点、扩展画布及非高风险编排将跳过确认弹窗直接执行"
+        onClick={() => toggleAutoRun(!autoRun)}>
+        {autoRun ? "免确认 · 开" : "免确认"}
+      </button>
       <Button type="button" variant="primary" className="app-nav-primary"
-        title={plan.awaitingStoryboard ? "生成镜头表" : "运行计划"} disabled={editingBusy}
+        title={plan.awaitingStoryboard ? "生成镜头表" : "运行计划"} disabled={structureBusy}
         onClick={() => confirm(plan.awaitingStoryboard ? plan.nodes.find(entry => entry.artifact === "shot.list")?.id : undefined)}>
         <Play size={14} aria-hidden="true" />{running ? "运行中" : "运行"}
       </Button>
     </NavigationAction>}
-    <ProductionCanvas key={board.id} board={board} display={display} selected={selected}
+    <ProductionCanvas key={board.id} board={board} selected={selected}
       selectedDetail={productPicker || inspectorPanel}
       onRenameArtifact={(nodeId, type, name) => setDraft(previous => {
         if (!type || !previous.plan?.nodes.some(node => node.id === nodeId && node.artifact === type)) return previous;
         return { ...previous, artifactNames: { ...previous.artifactNames,
           [nodeId]: { ...previous.artifactNames?.[nodeId], [type]: name } } };
       }, true)}
-      history={history} historyDisabled={editingBusy}
+      history={history} historyDisabled={structureBusy}
       runningNodeIds={runningNodeIds}
       engineActions={id => {
         const entry = nodesById.get(id);
         const nodeBusy = exclusiveRunning || start.isPending || preview.isPending || upload.isPending || saveCharacter.isPending || needsPlanRefresh ||
           occupiedNodes.has(id) || hasNodeRuns && plan?.shotMode === "storyboard" && entry?.artifact === "shot.list";
         return {
-          onDelete: editingBusy ? undefined : () => { preview.reset(); setDeleteTarget(id); },
+          onDelete: structureBusy ? undefined : () => { preview.reset(); setDeleteTarget(id); },
           onRun: !entry || nodeBusy || (id === selected && scriptEdit !== undefined) ? undefined : () => confirm(id, false, true),
           onViewDocument: entry && (() => setDocumentId(id)),
           onOpenTimeline: entry?.artifact === "episode.master" ? () => {
@@ -2593,7 +2794,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
           : id && draft.pendingEngines?.[id] ? { id, tool: "prompt" } : undefined);
       }}
       getFitPadding={fitPadding} connectionError={connectionError}
-      onConnectCards={connectNodes} onRemoveLinks={removeEngineLinks} readOnly allowLinkRemoval={!editingBusy}
+      onConnectCards={connectNodes} onRemoveLinks={removeEngineLinks} readOnly allowLinkRemoval={!structureBusy}
       allowConnections={!running && !preview.isPending}
       onCreateAt={(position, anchor) => openAdd(position, anchor)}
       onMoveNode={(id, position) => updatePendingEngine(id, { position })}
@@ -2604,7 +2805,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
       emptyHint="双击空白处新建引擎节点" />
     {!!plan?.nodes.length && ((continuityFollowup && nodesById.has(continuityFollowup.report)) || running && controlRunId) && <div className="engine-actions studio-glass" role="group" aria-label="计划工具">
       {continuityFollowup && nodesById.has(continuityFollowup.report) && <Button type="button"
-        disabled={editingBusy} onClick={recheckContinuity}>复核第 {continuityFollowup.number} 镜衔接</Button>}
+        disabled={structureBusy} onClick={recheckContinuity}>复核第 {continuityFollowup.number} 镜衔接</Button>}
       {running && controlRunId && <div className="engine-run-controls"
         aria-label={selectedRun ? `${nodesById.get(selectedRun.nodeId)?.title ?? "节点"}的运行控制` : "计划运行控制"}>
         {hasNodeRuns && selectedRun && <small>{nodesById.get(selectedRun.nodeId)?.title}</small>}
@@ -2637,7 +2838,16 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
       </p>}
       {!planning && !runConfirmOpen && !picker && !nodeToDelete && preview.error && <p className="board-notice" role="alert">{preview.error.message}</p>}
       {needsPlanRefresh && preview.error && draft.request && <Button type="button" onClick={() => refreshPlan({ request: draft.request!, refresh: true })}>重试更新画布</Button>}
-      {storyboardNotice && <p className="board-notice" role="status">{storyboardNotice}</p>}
+      {storyboardNotice && <div className="board-notice" role="status">
+        <span>{storyboardNotice}</span>
+        {replanNotice && replanNotice.planHash === plan?.hash && !running && (
+          <Button type="button" variant="ghost" onClick={() => {
+            const target = replanNotice.target;
+            setReplanNotice(undefined);
+            confirm(target);
+          }}>继续运行后续节点</Button>
+        )}
+      </div>}
       {showCreationBlock && (running || preview.isPending) && <p className="board-notice" role="status">
         {running ? "当前计划正在运行，结束后可新建节点。" : "画布正在更新，请稍后再试。"}
       </p>}
@@ -2651,7 +2861,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
     {referenceLibrary}
     {webSearchDialog}
     {documentItem && <WorkflowTextEditor key={documentItem.id} item={documentItem} result={documentResult}
-      onClose={() => setDocumentId(undefined)} disabled={editingBusy}
+      onClose={() => setDocumentId(undefined)} disabled={isNodeBusy(documentItem.id)}
         source={documentItem.engineId === "text" && !documentItem.media && plan && draft.request &&
           (documentResult?.status === "ready" || documentItem.document?.trim()) ? {
           plan: draft.request, confirmedHash: plan.hash, nodeId: documentItem.id, seriesKey: series?.key,
@@ -2671,7 +2881,7 @@ export function EngineWorkspace({ id, code, title, presetType, canvasHref, canva
         <div className="form-actions">
           <Button type="button" variant="ghost" disabled={preview.isPending}
             onClick={() => { preview.reset(); setDeleteTarget(undefined); }}>取消</Button>
-          <Button type="button" variant="primary" disabled={editingBusy} onClick={deleteNode}>
+          <Button type="button" variant="primary" disabled={structureBusy} onClick={deleteNode}>
             {preview.isPending ? "正在删除…" : "确认删除"}
           </Button>
         </div>

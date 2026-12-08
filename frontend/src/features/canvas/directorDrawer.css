@@ -146,6 +146,34 @@
 .director-estimate { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 12px; }
 .director-risk { color: #684623; padding-inline-start: 9px; border-inline-start: 2px solid #a58456; }
 .director-error { color: #942825; }
+.director-diagnosis {
+  display: grid; gap: 4px; padding: 8px 10px; border-radius: 9px;
+  border-inline-start: 3px solid #b4433f; background: #9428250e; color: #5b1d1b; font-size: 12px;
+}
+.director-diagnosis strong { font-weight: 600; }
+.director-diagnosis p { margin: 0; color: #713431; }
+.director-notes { display: grid; gap: 10px; font-size: 13px; }
+.director-notes-hint, .director-notes-empty { margin: 0; color: var(--director-muted); font-size: 12px; }
+.director-notes-form { display: flex; gap: 6px; align-items: center; }
+.director-notes-form select, .director-notes-form input {
+  height: 34px; padding: 0 9px; border: 1px solid var(--director-rule); border-radius: 8px;
+  background: #fff; color: var(--director-ink); font: inherit;
+}
+.director-notes-form input { flex: 1; min-width: 0; }
+.director-notes-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; max-height: 40vh; overflow: auto; }
+.director-notes-list li {
+  display: grid; grid-template-columns: auto 1fr auto; gap: 8px; align-items: center;
+  padding: 7px 9px; border-radius: 8px; background: var(--director-inset);
+}
+.director-note-tag {
+  padding: 2px 6px; border-radius: 6px; background: #e3e5df; color: var(--director-ink); font-size: 11px;
+}
+.director-note-text { min-width: 0; overflow-wrap: anywhere; }
+.director-note-del {
+  display: grid; place-items: center; width: 26px; height: 26px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--director-muted); cursor: pointer;
+}
+.director-note-del:hover { background: #94282514; color: #942825; }
 .director-proposal footer, .director-result footer { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 7px; padding-top: 5px; }
 .director-proposal footer button, .director-result footer :is(button, a) {
   display: inline-flex; align-items: center; gap: 5px; padding: 6px 11px; border: 0;
@@ -192,6 +220,9 @@
   border-radius: 9px; background: transparent; color: var(--director-ink); font: inherit; font-size: 12px;
 }
 .director-tool:not(:disabled):hover { background: var(--director-inset); }
+.director-autorun-toggle { white-space: nowrap; color: var(--director-muted); }
+.director-autorun-toggle.is-active { background: #ede6f9; color: #5b3596; font-weight: 600; }
+.director-autorun-toggle.is-active:not(:disabled):hover { background: #e3d7f6; }
 .director-send { width: 35px; height: 35px; border-radius: 50%; background: #151618; color: white; }
 .director-composer-menu {
   position: fixed; inset: auto; margin: 0; padding: 6px; width: min(248px, calc(100vw - 28px));
@@ -348,11 +379,23 @@
 }
 .director-bubble--assistant { background: #e8edf7; }
 
-/* 变更节点选择（2026-12-06）：确认卡里勾选要应用/重跑的节点，前置自动捆绑。 */
-.director-node-select { display: grid; gap: 4px; margin-top: 8px; max-height: 180px; overflow: auto; font-size: 12px; }
-.director-node-select > p { margin: 0 0 2px; color: var(--director-muted); }
-.director-node-select label { display: flex; align-items: center; gap: 6px; }
-.director-node-select input { width: auto; min-height: 0; accent-color: var(--director-ink); }
+/* 变更节点选择（2026-12-08）：确认卡里用点选标签选中要应用/重跑的节点，前置自动捆绑。 */
+.director-node-select { display: grid; gap: 6px; margin-top: 8px; max-height: 200px; overflow: auto; font-size: 12px; }
+.director-node-select > p { margin: 0; color: var(--director-muted); }
+.director-node-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.director-node-pill {
+  display: inline-flex; align-items: center; gap: 2px;
+  padding: 4px 10px; border-radius: 999px;
+  border: 1px solid #d5d9e2; background: #f6f7fa; color: #5c6370;
+  font: inherit; font-size: 12px; line-height: 1.4; cursor: pointer;
+  transition: background-color .14s ease, border-color .14s ease, color .14s ease;
+}
+.director-node-pill:hover:not(:disabled) { border-color: #9ba9d9; color: var(--director-ink); }
+.director-node-pill--selected {
+  border-color: #2f54eb; background: #e8efff; color: #163399; font-weight: 560;
+}
+.director-node-pill--selected small { color: #405bb5; }
+.director-node-pill:disabled { opacity: 0.55; cursor: not-allowed; }
 .director-node-select small { color: var(--director-muted); }
 
 /* 对话轮次刻度（2026-12-06，重做）：右侧对话面板左侧，一条消息一个刻度，

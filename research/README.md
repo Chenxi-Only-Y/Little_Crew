@@ -22,9 +22,9 @@
 | `comfyui-internals` | ComfyUI 官方源码快照（仅 README 入库，行号依据） | 有 |
 | `consistency-calibration` | 一致性阈值标定（漂移图 + 度量脚本） | 有 |
 | `demo` | 答辩演示素材（旧版流程截图、幻灯片） | 子目录有 |
-| `deploy` | 容器构建与冒烟日志片段 | 无 |
-| `episodes` | 历史单集运行产物与证据图 | 无 |
-| `experiments` | 实验矩阵原始结果（A1/A2…、消融与盲判） | 无 |
+| `deploy` | 容器构建与冒烟日志片段 | 子目录有 |
+| `episodes` | 历史单集运行产物与证据图 | 子目录有 |
+| `experiments` | 实验矩阵原始结果（A1/A2…、消融与盲判） | 子目录有 |
 | `github-survey` | 同类项目源码调研（`src-*/` 快照不入库） | 无 |
 | `h3-controlnet` | 官方 ControlNet 样片（媒体不入库） | 有 |
 | `lighting-effect` | 灯光有无的 A/B 对照 | 有 |
@@ -41,7 +41,7 @@
 | `script-rounds` | 剧本闭环逐轮快照（154 个 `EF*.json`，一次性脚本轮次） | 无 |
 | `series` | 系列运行（多集台账、边界返工证据、试点） | 子目录有 |
 | `storyboard-model` | 分镜模型对比原始输出 | 无 |
-| `threshold-calibration` | 65 分阈值的 10 次标定（详见附录 A） | 有 |
+| `threshold-calibration` | 65 分阈值的 10 次标定（详见本目录 README 及 `docs/00 §6.19`） | 有 |
 | `token-usage` | 代表调用的 token 用量 | 无 |
 | `tts-throughput` | TTS 吞吐（wav 样本 + 结果 JSON） | 无 |
 | `video-mode` | 视频模式验收（片段 + `README.md`） | 有 |
@@ -49,5 +49,5 @@
 
 ## 已知缺口
 
-- **21 个目录没有独立 README**（见上表"无"）。它们靠本索引 + 目录内文件自述；补 README 时请写清**样本条件**与**可复现命令**。
+- **18 个目录没有独立 README**（见上表"无"）。它们靠本索引 + 目录内文件自述；补 README 时请写清**样本条件**与**可复现命令**。
 - `script-rounds/` 的 154 个 JSON 是脚本检查的逐轮快照，只对"当时怎么迭代的"有意义。归档策略未定：要么压成一份汇总后移出，要么保持现状并在此说明（现为后者）。

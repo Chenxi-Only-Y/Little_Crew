@@ -57,17 +57,23 @@ def preferred_avg(single_min: float, single_max: float, *,
                   avg_target: str = "", allow_long: bool = False) -> float:
     """导演的"目标平均镜头时长"落到具体秒数。
 
-    - `偏短`：贴着下限（镜头更碎、节奏更赶）
-    - `偏长`：靠上限，但**不允许长镜头时留出余量**
+    - `偏短`：贴着下限（镜头更碎、节奏更赶），保证在 [lo, mid] 内
+    - `偏长`：靠上限，但**不允许长镜头时留出余量**，保证在 [mid, hi] 内
     - 其它：取中值
     """
     lo, hi = float(single_min), float(single_max)
+    if hi < lo:
+        hi = lo
+    mid = (lo + hi) / 2.0
     t = str(avg_target or "").strip()
     if t in ("偏短", "短", "short"):
-        return round(lo * 1.4, 2)
+        val = lo + (hi - lo) * 0.2
+        return round(min(mid, max(lo, val)), 2)
     if t in ("偏长", "长", "long"):
-        return round(hi * (0.9 if allow_long else 0.75), 2)
-    return round((lo + hi) / 2.0, 2)
+        frac = 0.85 if allow_long else 0.65
+        val = lo + (hi - lo) * frac
+        return round(min(hi, max(mid, val)), 2)
+    return round(mid, 2)
 
 
 def speech_floor(lines, *, inter_gap: float = 0.25) -> float:
@@ -369,7 +375,8 @@ def audit(quotas, shots) -> dict:
     total = len(per)
     ok = sum(1 for r in per.values()
              if r["quota"]["shotMin"] <= r["shots"] <= r["quota"]["shotMax"]
-             and r["seconds"] <= r["quota"]["sceneSeconds"] + 1e-6)
+             and r["seconds"] <= r["quota"]["sceneSeconds"] + 1e-6
+             and r["maxShot"] <= r["quota"]["singleMax"] + 1e-6)
     return {"kind": "scene.audit", "scenes": list(per.values()),
             "findings": findings, "sceneCount": total,
             "compliantScenes": ok,
@@ -431,21 +438,34 @@ def redistribute(quotas, audit, *, round_no: int = 1, max_rounds: int = 1) -> di
             keep = max(dn["used"] * 1.5, dn["used"] + 1.0)
             spare = min(spare, max(0.0, dn["cap"] - keep))
             give = min(spare, need)
-            if give <= 1e-6:
+            rounded_give = round(give, 1)
+            if rounded_give <= 0.0:
                 continue
-            tk["cap"] = round(tk["cap"] + give, 1)
-            dn["cap"] = round(dn["cap"] - give, 1)
-            need -= give
+            tk["cap"] = round(tk["cap"] + rounded_give, 1)
+            dn["cap"] = round(dn["cap"] - rounded_give, 1)
+            need -= rounded_give
             moves.append({"from": dn["q"]["sceneId"], "to": tk["q"]["sceneId"],
-                          "seconds": round(give, 1)})
+                          "seconds": rounded_give})
 
     applied = []
-    for m in moves:
-        for r in rows:
-            if r["q"]["sceneId"] == m["to"]:
-                r["q"]["sceneSeconds"] = r["cap"]
-            elif r["q"]["sceneId"] == m["from"]:
-                r["q"]["sceneSeconds"] = r["cap"]
+    touched = {m["to"] for m in moves} | {m["from"] for m in moves}
+    for r in rows:
+        q = r["q"]
+        if q.get("sceneId") not in touched:
+            continue
+        q["sceneSeconds"] = r["cap"]
+        if "singleMin" in q and "singleMax" in q:
+            rebuilt = scene_quota(
+                scene_seconds=r["cap"],
+                single_min=q["singleMin"],
+                single_max=q["singleMax"],
+                longest_cap=q.get("longestCap", q["singleMax"]),
+                priority=q.get("priority", 3),
+                role=q.get("role", ""),
+                speech_floor_seconds=q.get("minSceneSeconds", 0.0),
+            )
+            q.update({k: v for k, v in rebuilt.items() if k not in ("sceneId", "role")})
+            q["sceneSeconds"] = r["cap"]
     for m in moves:
         applied.append(m)
     return {"kind": "quota.redistribution", "applied": bool(moves),

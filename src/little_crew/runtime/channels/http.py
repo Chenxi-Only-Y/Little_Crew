@@ -186,13 +186,18 @@ class HttpChannel:
         view = type(self)(backend,
                           timeout_s=getattr(self, "timeout_s", 300),
                           poll_interval_s=getattr(self, "poll_interval_s", 0.2))
-        # 其余与后端无关的设置照抄 —— 漏抄会让"换了后端就丢了 key/上限"
-        for name in ("api_key", "max_polls", "channel_id"):
+        # 仅复制真正跨后端无关的限流设置；同一端点+同一环境变量名时才复用已注入密钥
+        same_auth = (
+            getattr(backend, "endpoint", "") == getattr(self.backend, "endpoint", "")
+            and getattr(backend, "api_key_env", "") == getattr(self.backend, "api_key_env", "")
+        )
+        copy_names = ("max_polls", "api_key", "channel_id") if same_auth else ("max_polls",)
+        for name in copy_names:
             if hasattr(self, name) and hasattr(view, name):
-                try:
-                    setattr(view, name, getattr(self, name))
-                except Exception:                             # noqa: BLE001
-                    pass
+                val = getattr(self, name)
+                if name == "api_key" and not val:
+                    continue
+                setattr(view, name, val)
         return view
 
     def available(self) -> tuple[bool, str]:
@@ -202,11 +207,12 @@ class HttpChannel:
         if not self.backend.endpoint:
             return False, "通道未声明 endpoint（可在 config/.env 中提供默认值）"
         base = self.backend.endpoint.rstrip("/")
+        insecure = bool(getattr(self.backend, "insecure_tls", False))
         # 探测根路径或 /health；两者都不响应才算不可用
         for probe in ("/health", "/"):
             try:
                 req = urllib.request.Request(base + probe, method="GET")
-                with _net.urlopen(req, timeout=5):
+                with _net.urlopen(req, timeout=5, insecure=insecure):
                     return True, ""
             except urllib.error.HTTPError:
                 # 有 HTTP 响应即说明服务在（4xx/5xx 也算「活着」）
@@ -243,8 +249,11 @@ class HttpChannel:
         # 之后每次用同一个键重试都直接返回那个 FAILED 句柄，请求根本不再发
         # （审计 M-14）。
         rec = self._records.get(job.idempotency_key)
-        if rec is not None and (bool(rec.handle.channel_id)
-                                or rec.handle.status is not JobStatus.FAILED):
+        if rec is not None and (
+            bool(rec.handle.channel_id)
+            or rec.handle.status is not JobStatus.FAILED
+            or (rec.submitted and rec.handle.status is JobStatus.UNKNOWN)
+        ):
             rec.attempts += 1
             return rec.handle
 
@@ -274,7 +283,12 @@ class HttpChannel:
         try:
             raw = self._request(job, job.request)
         except ChannelError as e:
-            handle.status = JobStatus.FAILED
+            status = (e.detail or {}).get("status") if isinstance(e.detail, Mapping) else None
+            definitive_reject = (
+                e.code == "F-SUBMIT-VALID"
+                or (isinstance(status, int) and 400 <= status < 500 and status not in (408, 429))
+            )
+            handle.status = JobStatus.FAILED if definitive_reject else JobStatus.UNKNOWN
             handle.error = e
             return handle
 

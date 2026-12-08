@@ -22,7 +22,7 @@
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[dev,runtime]"
+.\.venv\Scripts\python.exe -m pip install -e ".[dev,runtime,media]"
 .\.venv\Scripts\little-crew.exe serve --host 127.0.0.1 --port 8787
 ```
 
@@ -50,7 +50,7 @@ npm --prefix frontend run build
 | 入口 | 操作与结果 |
 | --- | --- |
 | 手动搭画布 | 从项目菜单新建单集并选模板，或双击空白添加引擎。选中节点后指定产物、添加素材和选择模型。匹配的产物可自动连线，也可手动连接。 |
-| 总导演 | 从导航打开总导演，粘贴或上传剧本，选择画风、节奏和产物，生成并确认计划后再运行。 |
+| 小导（总导演） | 从全站底部 AI 球唤醒小导，输入需求、粘贴/上传剧本或导入系列分集，支持批编排、直接上传剧本/媒体成品、逐节点点选确认或免确认直接运行。 |
 | 预演台与剪辑台 | 从导航或对应节点进入独立页面。预演台编辑三维白模并渲染单镜，也可以生成可编辑 Blender 工程。剪辑台汇集视频和音轨，剪辑并导出 MP4。 |
 | 整集流水线 | 将剧本交给 CLI 或 `POST /v1/episode`，由后端按既有阶段编排。运行任务、报告和交付物可回到工作台查看。 |
 
@@ -60,14 +60,15 @@ npm --prefix frontend run build
 .\.venv\Scripts\little-crew.exe episode --script 剧本.txt --render-path local --out outputs/episode
 ```
 
-整集流水线支持显式开启逐场终稿概念图。系列脚本支持全剧、分集、分类预算和 Tier3 场景上限。画布的项目列表、布局和草稿目前保存在当前浏览器。更多信息见 [职业与画布工作流](docs/23-职业与画布工作流.md)。
+整集流水线支持显式开启逐场终稿概念图。系列脚本支持全剧、分集、分类预算和 Tier3 场景上限。项目与画布保存在当前浏览器或桌面 WebView，并支持配置本机工作区根目录归纳各集媒体文件。更多信息见 [职业与画布工作流](docs/23-职业与画布工作流.md)。
 
 ## 文档
 
-- [文档索引](docs/README.md)用于查找运行、开发和研究资料。
-- [部署与外部服务](docs/21-部署与外部服务.md)说明路径启动、已有服务连接、密钥和容器部署。
-- [架构总纲](ARCHITECTURE.md)和[前端规范](docs/22-前端架构与交互规范.md)说明模块边界。
-- [模型、参考素材与资产库](docs/25-模型-参考素材与资产库.md)说明模型扫描、视觉解读、创意提示词、网页搜图和跨集复用。
+- [文档索引](docs/README.md) · [当前交接](HANDOFF.md) · [项目结构](STRUCTURE.md)
+- [部署与外部服务](docs/21-部署与外部服务.md)说明路径启动、已有服务连接、密钥、桌面打包与容器部署。
+- [架构总纲](ARCHITECTURE.md)、[前端规范](docs/22-前端架构与交互规范.md)和[文件层次边界](docs/24-文件层次与前后端边界规范.md)说明模块与契约边界。
+- [职业与画布工作流](docs/23-职业与画布工作流.md)说明画布制作、小导编排与工作区目录。
+- [模型、参考素材与资产库](docs/25-模型-参考素材与资产库.md)说明模型扫描、视觉解读、直接上传产物、网页搜图和跨集复用。
 - [预演、视频与剪辑](docs/26-预演-视频与剪辑.md)说明三维操作、Blender 工程、镜头视频四档分辨率和时间线导出。
 - [当前状态、验证与待办](docs/20-待办清单.md)统一记录功能状态、证据和验证缺口。
 - [变更记录](CHANGELOG.md)保留版本历史。
@@ -75,7 +76,7 @@ npm --prefix frontend run build
 ## 验证
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest tests/test_engine_canvas.py tests/test_node_workflow.py tests/test_architecture.py tests/test_reference_search.py tests/test_edit_timeline.py
+.\.venv\Scripts\python.exe -m pytest tests/test_engine_canvas.py tests/test_node_workflow.py tests/test_director.py tests/test_director_sessions.py tests/test_director_agent.py tests/test_architecture.py tests/test_reference_search.py tests/test_edit_timeline.py
 .\.venv\Scripts\python.exe tests/run_all.py
 npm --prefix frontend run build
 ```

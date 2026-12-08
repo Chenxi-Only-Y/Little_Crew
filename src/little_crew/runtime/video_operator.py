@@ -171,9 +171,10 @@ def render(image, out_path, *, duration: float, size=(768, 1024), fps: int = 24,
     if backend == "h3":
         if export_h3:
             return _export_h3_clip(image, Path(str(out_path)), duration=duration, fps=fps,
-                                   size=size, prompt=prompt, ffmpeg=ffmpeg, timeout=timeout)
+                                   size=size, prompt=prompt, steps=h3_steps,
+                                   ffmpeg=ffmpeg, timeout=timeout)
         return _render_h3(image, out_path, duration=duration, fps=fps,
-                          prompt=prompt)
+                          prompt=prompt, steps=h3_steps, timeout=timeout)
     if backend == "cloud":
         return {"ok": False, "seconds": 0.0, "bytes": 0, "sha256": "",
                 "backend": "cloud",
@@ -267,11 +268,11 @@ def _seconds(path: Path, ffmpeg: str) -> float:
 
 
 def _export_h3_clip(image, out: Path, *, duration: float, fps: int, size: tuple[int, int],
-                    prompt: str, ffmpeg: str, timeout: float) -> dict:
+                    prompt: str, ffmpeg: str, timeout: float, steps: int = 8) -> dict:
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent) as directory:
         source = Path(directory) / "native.mp4"
-        result = _render_h3(image, source, duration=duration, fps=fps, prompt=prompt)
+        result = _render_h3(image, source, duration=duration, fps=fps, prompt=prompt, steps=steps)
         if not result["ok"]:
             return result
         exported = Path(directory) / "export.mp4"
@@ -315,8 +316,11 @@ def _render_h3_job(image, out_path, *, duration: float, fps: int = 24,
     import base64
     import json as _json
     import time
+    from urllib.parse import urljoin
     import urllib.request
     from pathlib import Path
+    from little_crew.agent import cancellation as _canc
+    from little_crew import net as _net
 
     img = Path(str(image))
     if not img.is_file():
@@ -353,9 +357,20 @@ def _render_h3_job(image, out_path, *, duration: float, fps: int = 24,
     deadline = time.time() + timeout
     url = ""
     while time.time() < deadline:
-        time.sleep(5)
+        if _canc.cancelled():
+            return _err("H3 任务已被取消")
+        time.sleep(min(1.0, max(0.2, deadline - time.time())))
+        if _canc.cancelled():
+            return _err("H3 任务已被取消")
+        # 再分段等待剩余时间，确保 1s 内响应取消
+        for _ in range(4):
+            if time.time() >= deadline or _canc.cancelled():
+                break
+            time.sleep(min(1.0, max(0.0, deadline - time.time())))
+        if _canc.cancelled():
+            return _err("H3 任务已被取消")
         try:
-            with urllib.request.urlopen(
+            with _net.urlopen(
                     f"{_h3_url()}/v1/videos/generations/{jid}", timeout=60) as r:
                 st = _json.loads(r.read().decode("utf-8", "replace"))
         except Exception:                                     # noqa: BLE001
@@ -363,8 +378,12 @@ def _render_h3_job(image, out_path, *, duration: float, fps: int = 24,
         status = str(st.get("status") or "").lower()
         if status in ("succeeded", "success", "done", "completed"):
             data = st.get("data") or st.get("output") or []
-            url = (data[0].get("url") if isinstance(data, list) and data else "") \
-                or str(st.get("url") or "")
+            if isinstance(data, dict):
+                url = str(data.get("url") or "")
+            elif isinstance(data, list) and data:
+                first = data[0]
+                url = str(first.get("url") if isinstance(first, dict) else first or "")
+            url = url or str(st.get("url") or "")
             break
         if status in ("failed", "error", "cancelled"):
             return _err(f"任务失败：{str(st.get('error') or st)[:160]}")
@@ -373,8 +392,9 @@ def _render_h3_job(image, out_path, *, duration: float, fps: int = 24,
 
     out = Path(str(out_path))
     out.parent.mkdir(parents=True, exist_ok=True)
+    full_url = url if url.startswith(("http://", "https://")) else urljoin(_h3_url().rstrip("/") + "/", url)
     try:
-        with urllib.request.urlopen(url, timeout=300) as r:
+        with _net.urlopen(full_url, timeout=300) as r:
             out.write_bytes(r.read())
     except Exception as e:                                    # noqa: BLE001
         return _err(f"下载产物失败：{type(e).__name__}: {e}")

@@ -547,7 +547,7 @@ def merge_episode(base: str | Path, *, episode_id: str, title: str = "",
         return data
 
     with _lock(base, timeout_s=timeout_s) as info:
-        data = load(base)
+        data = load(base, strict=True)
         cast_before = len(data.get("cast") or {})
         out = _mutate(data)
         if isinstance(out, Mapping):

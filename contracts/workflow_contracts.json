@@ -100,7 +100,9 @@
     "variants": {
       "character.sheet": {"model": true},
       "character.anchor_set": {
-        "optional": ["art.bible", "character.sheet"]
+        "required": [],
+        "any": ["script.final", "character.sheet"],
+        "optional": ["script.final", "art.bible", "character.sheet"]
       }
     }
   },
@@ -217,8 +219,7 @@
         ],
         "optional": [],
         "any": [
-          "script.final",
-          "dialogue.plan"
+          "script.final"
         ]
       },
       "shot.music": {

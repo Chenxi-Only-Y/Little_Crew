@@ -399,14 +399,16 @@ def build_report(workdir: Path, *, title: str = "") -> Path:
 
     A("<h2>参数</h2>")
     if params_used:
-        _proj = params_used.get("project") or {}
-        _crew = params_used.get("crewLlm") or {}
+        _raw_proj = params_used.get("project")
+        _proj = _raw_proj if isinstance(_raw_proj, Mapping) else {}
+        _raw_crew = params_used.get("crewLlm")
+        _crew_cfg = _raw_crew if isinstance(_raw_crew, Mapping) else {}
         if _proj:
             _items = "、".join(f"{k}={v}" for k, v in _proj.items()
                               if v not in (None, "", 0, False))
             A(f"<div class='box'>项目参数：{_esc(_items or '全部默认')}</div>")
         _rows = [f"{role}: " + "、".join(f"{k}={v}" for k, v in values.items())
-                 for role, values in _crew.items() if isinstance(values, dict) and values]
+                 for role, values in _crew_cfg.items() if isinstance(values, dict) and values]
         if _rows:
             A("<details><summary>职业模型设置</summary><ul>")
             for row in _rows:
@@ -538,7 +540,7 @@ def build_report(workdir: Path, *, title: str = "") -> Path:
           f"<b>{'通过' if _da.get('ok') else '缺项'}</b></div>")
         _cf = compliance.get("contentFirstPass") or {}
         A(f"<div class='kv'><span>内容初审</span>"
-          f"<b>{'已做（' + str(_cf.get('reviewed')) + ' 张）' if _cf.get('performed') else '未做'}</b></div>")
+          f"<b>{'已做（' + _esc(_cf.get('reviewed')) + ' 张）' if _cf.get('performed') else '未做'}</b></div>")
         _hr = compliance.get("humanReview") or []
         A(f"<div class='kv'><span>人工/法务复审</span><b>{_esc(len(_hr))} 项</b></div>")
         if _hr:
@@ -556,7 +558,8 @@ def build_report(workdir: Path, *, title: str = "") -> Path:
                      ("素材登记", "✓ " + str(len(ai_labels.get("sources") or ())) + " 项"
                       if ai_labels.get("sourceRegistryOk") else "✗ 缺项")):
             A(f"<div class='kv'><span>{_esc(k)}</span><b>{_esc(v)}</b></div>")
-        _where = ai_labels.get("aiLabels", {}).get("where") or []
+        _ail = ai_labels.get("aiLabels")
+        _where = (_ail.get("where") if isinstance(_ail, Mapping) else None) or []
         if _where:
             A("<ul class='tight'>" + "".join(f"<li>{_esc(w)}</li>" for w in _where[:5]) + "</ul>")
         A("</div>")
@@ -679,7 +682,7 @@ def build_report(workdir: Path, *, title: str = "") -> Path:
           "<div class='kv'><span>场景数</span>"
           f"<b>{_esc(len(_sv))}</b></div>"
           f"<div class='kv'><span>Tier2（四视图）</span><b>"
-          f"{_esc(sum(1 for v in _sv.values() if int(v.get('tier') or 1) >= 2))}</b></div>"
+          f"{_esc(sum(1 for v in _sv.values() if isinstance(v, Mapping) and int(v.get('tier') or 1) >= 2))}</b></div>"
           f"<div class='kv'><span>成本</span><b>¥{_esc(scene_views.get('costCny') or 0)}</b></div>"
           f"<div class='kv'><span>含人物警告（QC）</span><b>{_esc(scene_views.get('peopleWarnings') or 0)}</b></div>"
           "<div class='kv'><span>说明</span><b>Tier1=空景锚点；Tier2=+反向/45°/正俯"

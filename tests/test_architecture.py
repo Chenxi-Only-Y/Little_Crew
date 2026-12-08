@@ -80,12 +80,6 @@ LAYER_ORDER: list[str] = [
 #: 避免新增文件因放在包根而静默绕过守卫。
 ROOT_LEVEL_EXEMPT: frozenset[str] = frozenset({
     "__init__.py",
-    "version.py",     # 版本与标识的单一来源；其自身已被登记为层 "version"
-    # 运行期配置读取。与 `version.py` 同一处理：
-    # **既登记为层（使其"零内部依赖"这一性质被持续检查），
-    # 又豁免"必须在子目录里"这条形式要求** ——
-    # 它只有几十行，为它建一个目录只会多一层无意义的嵌套。
-    "config.py",      # 已登记为层 "config"
     # `net.py`：**跨层共用的 HTTP/TLS 策略**（agent / compiler / runtime / cli 都要发请求）。
     # 不登记为层，因为它没有"层"的语义，只是标准库 syslib 的一层薄封装；
     # 放进 config 会误导后人以为它是配置。豁免只是为了满足"必须在子目录里"的形式要求。
@@ -114,11 +108,14 @@ def layer_of(path: Path) -> str | None:
     """从文件路径推断所属层。
 
     - 位于子目录中的文件 -> 该子目录名（即层名）
-    - 位于包根的直接成员 -> 若在 ``ROOT_LEVEL_EXEMPT`` 中则返回 ``None``（豁免），
+    - 位于包根的直接成员 -> 若对应层名在 ``LAYER_ORDER``（如 ``version.py`` / ``config.py``）
+      则返回该层名使其接受层序守卫；若在 ``ROOT_LEVEL_EXEMPT`` 中则返回 ``None``（豁免）；
       否则返回一个**不存在的层名**，使上层逻辑报出违规而非静默跳过。
     """
     rel = path.relative_to(SRC)
     if len(rel.parts) == 1:
+        if rel.suffix == ".py" and rel.stem in LAYER_ORDER:
+            return rel.stem
         # 包根文件：豁免者返回 None，未豁免者返回其文件名（必然不在 LAYER_ORDER 中，
         # 从而在 main() 里被识别为"未声明归属的文件"并报出）
         if rel.parts[0] in ROOT_LEVEL_EXEMPT:
@@ -128,6 +125,21 @@ def layer_of(path: Path) -> str | None:
         # 子目录豁免（插件包：不是流水线的层；核心反向 import 由专门检查守）
         return None
     return rel.parts[0]
+
+
+def _walk_without_version_lazy(tree: ast.AST, path: Path) -> list[ast.AST]:
+    """Traverse AST nodes, skipping lazy protocol-version lookup inside version.protocol_versions()."""
+    if path.relative_to(SRC) != Path("version.py"):
+        return list(ast.walk(tree))
+    nodes: list[ast.AST] = []
+    stack: list[ast.AST] = [tree]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.FunctionDef) and cur.name == "protocol_versions":
+            continue
+        nodes.append(cur)
+        stack.extend(ast.iter_child_nodes(cur))
+    return nodes
 
 
 def parse_imports(path: Path) -> tuple[list[str], bool]:
@@ -141,7 +153,7 @@ def parse_imports(path: Path) -> tuple[list[str], bool]:
             targets.append(parts[1])
 
     package = ["little_crew", *path.relative_to(SRC).parts[:-1]] if path.is_relative_to(SRC) else []
-    for node in ast.walk(tree):
+    for node in _walk_without_version_lazy(tree, path):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 record(alias.name.split("."))
@@ -463,6 +475,116 @@ def _check_frontend_backend_boundary() -> list[str]:
             problems.append(
                 f"{frontend.relative_to(ROOT)} 没有 import {_CONTRACT_FILE} —— "
                 f"前端不得自带副本（两份契约必然漂移）")
+    return problems
+
+
+def _check_role_engine_contracts() -> list[str]:
+    """三契约交叉守卫：DEFAULT_ROSTER / workflow_contracts / engines / role_params 必须对齐。"""
+    import json
+
+    problems: list[str] = []
+    src_path = str(ROOT / "src")
+    if src_path not in sys.path:
+        sys.path.insert(0, src_path)
+
+    from little_crew.agent.roster import DEFAULT_ROSTER
+    from little_crew.runtime import director_harness, node_workflow
+
+    engines_path = ROOT / "contracts" / "engines.json"
+    wf_path = ROOT / "contracts" / "workflow_contracts.json"
+    rp_path = ROOT / "contracts" / "role_params.json"
+    for p in (engines_path, wf_path, rp_path):
+        if not p.is_file():
+            problems.append(f"契约文件缺失：{p.relative_to(ROOT)}")
+    if problems:
+        return problems
+
+    engines_data = json.loads(engines_path.read_text(encoding="utf-8"))
+    wf_contracts = json.loads(wf_path.read_text(encoding="utf-8"))
+    role_params = json.loads(rp_path.read_text(encoding="utf-8"))
+
+    roster_by_id = {str(s.agent_id): s for s in DEFAULT_ROSTER}
+    wf_ids = set(wf_contracts)
+    rp_ids = set(role_params.get("roles") or {})
+    if set(roster_by_id) != wf_ids:
+        problems.append(
+            f"默认名册与 workflow_contracts 职位集合不一致："
+            f"名册多={sorted(set(roster_by_id) - wf_ids)}，"
+            f"契约多={sorted(wf_ids - set(roster_by_id))}"
+        )
+    if set(roster_by_id) != rp_ids:
+        problems.append(
+            f"默认名册与 role_params.roles 职位集合不一致："
+            f"名册多={sorted(set(roster_by_id) - rp_ids)}，"
+            f"参数表多={sorted(rp_ids - set(roster_by_id))}"
+        )
+
+    all_outputs: set[str] = set()
+    for spec in DEFAULT_ROSTER:
+        all_outputs.update(str(x) for x in (spec.produces or ()))
+    for entry in wf_contracts.values():
+        all_outputs.update(str(x) for x in (entry.get("outputs") or ()))
+
+    all_products: dict[str, tuple[str, dict]] = {}
+    for engine_name, engine_entry in (engines_data.get("engines") or {}).items():
+        for artifact, product in (engine_entry.get("products") or {}).items():
+            all_products[artifact] = (engine_name, product)
+            provider = str(product.get("provider") or "")
+            if provider not in roster_by_id:
+                problems.append(f"engines.json 产物 {artifact!r} 的 provider={provider!r} 不在默认名册")
+                continue
+            wf_outs = set((wf_contracts.get(provider) or {}).get("outputs") or ())
+            if artifact not in wf_outs:
+                problems.append(f"workflow_contracts[{provider!r}].outputs 缺少引擎产物 {artifact!r}")
+            spec_outs = {str(x) for x in (roster_by_id[provider].produces or ())}
+            if artifact not in spec_outs:
+                problems.append(f"{provider}.SPEC.produces 缺少引擎产物 {artifact!r}")
+
+    allowed_external = {"source.novel", "episode.master", "delivery.evidence"}
+    def _check_inputs(role_id: str, scope_name: str, spec_dict: dict) -> None:
+        for port_key in ("required", "optional", "many", "any"):
+            for art in spec_dict.get(port_key) or ():
+                if art not in all_outputs and art not in allowed_external:
+                    problems.append(
+                        f"workflow_contracts[{role_id!r}].{scope_name}.{port_key} 引用了无人产出的产物 {art!r}"
+                    )
+
+    for role_id, entry in wf_contracts.items():
+        _check_inputs(role_id, "role", entry)
+        for variant_name, variant_spec in (entry.get("variants") or {}).items():
+            if isinstance(variant_spec, dict):
+                _check_inputs(role_id, f"variants[{variant_name!r}]", variant_spec)
+
+    num_controls = engines_data.get("numericControls") or {}
+    img_fields = (((role_params.get("groups") or {}).get("image") or {}).get("fields") or {})
+    for key, spec in num_controls.items():
+        expected_bounds = (spec["min"], spec["max"])
+        actual_bounds = node_workflow.PARAM_NUMBERS.get(key)
+        if actual_bounds != expected_bounds:
+            problems.append(
+                f"node_workflow.PARAM_NUMBERS[{key!r}]={actual_bounds} 与 engines.json {expected_bounds} 不一致"
+            )
+        if key in ("width", "height", "steps", "seed") and key in img_fields:
+            rp_bounds = (img_fields[key].get("min"), img_fields[key].get("max"))
+            if rp_bounds != expected_bounds:
+                problems.append(
+                    f"role_params.json image.{key} 范围 {rp_bounds} 与 engines.json {expected_bounds} 不一致"
+                )
+
+    default_prods = set(engines_data.get("defaultProducts") or ())
+    extra_prods = set(engines_data.get("storyboardDefaultExtras") or ())
+    if not (default_prods <= set(all_products)):
+        problems.append(f"engines.json defaultProducts 含未注册产物：{sorted(default_prods - set(all_products))}")
+    if not (extra_prods <= set(all_products)):
+        problems.append(f"engines.json storyboardDefaultExtras 含未注册产物：{sorted(extra_prods - set(all_products))}")
+
+    gates = set(engines_data.get("gateArtifacts") or ())
+    review_products = set(((engines_data.get("engines") or {}).get("review") or {}).get("products") or {})
+    if not (gates <= review_products):
+        problems.append(f"engines.json gateArtifacts 必须都在 review 引擎下：{sorted(gates - review_products)}")
+    if gates != set(director_harness._GATES):
+        problems.append(f"director_harness._GATES={sorted(director_harness._GATES)} 与 engines.json gateArtifacts={sorted(gates)} 不一致")
+
     return problems
 
 
@@ -923,11 +1045,13 @@ def storage_main() -> int:
     problems = (_check_storage() + _check_config_precedence()
                 + _check_gitignore_shadows_src() + _check_gitignore_scope()
                 + _check_frontend_backend_boundary()
+                + _check_role_engine_contracts()
                 + _check_check_module_contract()
                 + _check_docs_numbering() + _check_research_index())
     if not problems:
         print("结果：PASS（项目根合规 · 凭据在项目外 · 配置取值规则成立"
               " · .gitignore 作用范围正确 · 前后端只经 contracts/ 交汇"
+              " · 职业与引擎三契约交叉对齐"
               " · 自检脚本全部登记 · 文档编号成组连续且全在索引里"
               " · research/ 证据目录全部登记）")
         print("=" * 74)

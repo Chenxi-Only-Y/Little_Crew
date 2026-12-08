@@ -22,13 +22,15 @@ function modelSettings(model: string) {
   return { levels: [] as Effort[], fixedTemperature: false };
 }
 
-function resolveEffort(model: string, preset: Preset, effort?: Effort) {
+function resolveEffort(model: string, preset: Preset, effort?: Effort, fallbackEffort: Effort = "high") {
   const { levels } = modelSettings(model);
   const desired = effort ?? catalog.modelPresets[preset].effort as Effort;
-  return levels.includes(desired) ? desired : levels.includes("high") ? "high" : undefined;
+  if (levels.includes(desired)) return desired;
+  if (levels.includes(fallbackEffort)) return fallbackEffort;
+  return levels.includes("high") ? "high" : levels[0];
 }
 
-type Reasoning = { preset: Preset; value?: Effort; onChange: (effort?: Effort) => void };
+type Reasoning = { preset: Preset; value?: Effort; fallbackEffort?: Effort; onChange: (effort?: Effort) => void };
 type ModelOption = CanvasModelChoice & { detail?: string };
 type ModelView = "models" | "effort";
 
@@ -57,7 +59,7 @@ export function ModelMenu({ label, model, choices, disabled, onChange, reasoning
   const [page, setPage] = useState<ModelView>();
   const selected = choices.find(choice => choice.id === model);
   const title = selected?.menuTitle ?? selected?.title ?? "已移除的模型";
-  const effort = reasoning && resolveEffort(model, reasoning.preset, reasoning.value);
+  const effort = reasoning && resolveEffort(model, reasoning.preset, reasoning.value, reasoning.fallbackEffort);
   const view = effort ? page ?? "effort" : "models";
 
   function showView(next: ModelView) {
@@ -151,7 +153,7 @@ export function ModelMenu({ label, model, choices, disabled, onChange, reasoning
                 disabled={disabled || choice.configured === false} aria-pressed={choice.id === model}
                 onClick={() => {
                   if (choice.id !== model) onChange(choice.id);
-                  if (reasoning && resolveEffort(choice.id, reasoning.preset, reasoning.value)) showView("effort");
+                  if (reasoning && resolveEffort(choice.id, reasoning.preset, reasoning.value, reasoning.fallbackEffort)) showView("effort");
                   else popup.current?.hidePopover();
                 }}>
                 <span>{choice.menuTitle ?? choice.title}</span>

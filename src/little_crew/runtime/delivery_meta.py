@@ -185,15 +185,13 @@ def collect_sources(*, models: Iterable[str] = (),
     """素材登记：每条都要有 `source` 与 `license`（缺一个就记为 UNKNOWN）。"""
     out: list[dict[str, Any]] = []
 
-    # ① 模型（从 LicenseGate 目录取许可）
+    # ① 模型（从 LicenseGate 目录取许可，支持内置 model_id -> license_id 别名）
     try:
-        from little_crew.governance.license import LICENSE_CATALOG
-
-        cat = dict(LICENSE_CATALOG)
+        from little_crew.governance.license import lookup_license
     except Exception:                                         # noqa: BLE001
-        cat = {}
+        lookup_license = None
     for m in dict.fromkeys(str(x) for x in models if str(x).strip()):
-        info = cat.get(m)
+        info = lookup_license(m) if lookup_license is not None else None
         if info is not None:
             out.append({"kind": "model", "name": m,
                         "source": "models 授权目录（governance/license.py）",
@@ -305,6 +303,8 @@ def build_delivery_meta(*, workdir: Path, episode_id: str,
             where.append(str(p.relative_to(wd)) if wd in p.parents else p.name)
         elif p.is_file():
             errors.append(f"mp4 元数据注入失败：{p.name}")
+        elif str(m).strip():
+            errors.append(f"mp4 文件不存在，无法注入元数据：{p.name}")
 
     meta = {
         "aiLabels": {"explicit": bool(endcard.is_file() or labeled),

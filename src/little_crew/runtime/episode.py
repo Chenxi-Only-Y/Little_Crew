@@ -1513,7 +1513,7 @@ class EpisodeRunner:
                                      "shots": len(_obj["shot.list"].shots),
                                      "error": "", "resumed": True})
                 _sb_retries = -1
-        for _i in range(1 + max(0, _sb_retries)):
+        for _i in range(0 if _sb_retries < 0 else 1 + _sb_retries):
             # ---- 逐场分镜（2026-11-09）----
             #
             # `storyboard_per_scene` 早就写好（"结构上消灭输出被截断"），
@@ -2092,7 +2092,10 @@ class EpisodeRunner:
 
         self._stage_final(picked, per_shot_artifacts)
 
-        self._stage_image_review(picked, per_shot_artifacts, artifact_hashes)
+        self._stage_image_review(
+            picked, per_shot_artifacts, artifact_hashes,
+            attempted=len(batch.rendered) + len(batch.cache_hits) + len(batch.failed),
+        )
 
         manifest, evidence = self.assembler.assemble(
             episode_id=self.episode_id, title=self.title,
@@ -2145,7 +2148,8 @@ class EpisodeRunner:
         except Exception:                                    # noqa: BLE001
             pass
 
-        failed = tuple({"graphId": o.graph_id, "failure": o.failure.value,
+        failed = tuple({"graphId": o.graph_id,
+                        "failure": getattr(o.failure, "value", str(o.failure)),
                         "reason": o.reason[:200]} for o in batch.failed)
         # `ok` 同时看**硬规则**与**门禁**。
         #
@@ -2796,12 +2800,16 @@ class EpisodeRunner:
                                   + ("· ⚠️ 削波" if _mix.get("clipped") else ""))
                         else:
                             print(f"  ⚠️ 混流失败：{_mix['error']}")
+                except StopRequested:
+                    raise
                 except Exception as _e_mx:                # noqa: BLE001
                     print(f"  ⚠️ 混流未运行：{type(_e_mx).__name__}: {_e_mx}")
                 _rep = _trk["report"]
                 print(f"  配音：{len(_trk['utterances'])} 句"
                       f"（台词抽出 {len(_lines)} · 丢弃 {len(_trk['dropped'])}）"
                       f" · 失败 {_rep['failed']} · 对齐均差 {_rep['align']['meanAbs']}s")
+            except StopRequested:
+                raise
             except Exception as _e_v:                          # noqa: BLE001
                 print(f"  ⚠️ 配音未运行：{type(_e_v).__name__}: {_e_v}")
 
@@ -3778,6 +3786,8 @@ class EpisodeRunner:
                         _p0.write_bytes(bytes(_n0))
         except Exception:
             pass
+        from little_crew.runtime.render import FailureKind as _FailureKind
+
         outcomes: list[CacheOutcome] = []
         prefix = f"G-{self.episode_id}-"
         by_id = {r.get("shotId"): r for r in (res.get("records") or [])}
@@ -3791,7 +3801,7 @@ class EpisodeRunner:
                 except Exception:                             # noqa: BLE001
                     outcomes.append(CacheOutcome(
                         graph_id=f"{prefix}{sid}", ok=False,
-                        failure="artifact-missing",
+                        failure=_FailureKind.CHANNEL_ERROR,
                         reason=f"产物读不到：{p}"))
                     continue
                 _reused = bool(rec.get("reused"))
@@ -3814,7 +3824,7 @@ class EpisodeRunner:
             else:
                 outcomes.append(CacheOutcome(
                     graph_id=f"{prefix}{sid}", ok=False,
-                    failure="render-failed",
+                    failure=_FailureKind.JOB_FAILED,
                     reason=str(rec.get("error") or "云端渲染失败")[:160]))
         batch = CachedBatch(outcomes=tuple(outcomes))
         # ---- 费用台账（2026-11-15）：云端调用数/复用数/估算费用 ----
@@ -4093,7 +4103,8 @@ class EpisodeRunner:
               f"（人工复审 {human} 项；blocking={bool(report.get('blocking'))}）")
         return {"ok": True, "report": dict(report)}
 
-    def _stage_image_review(self, picked, per_shot_artifacts, artifact_hashes):
+    def _stage_image_review(self, picked, per_shot_artifacts, artifact_hashes,
+                            *, attempted: int | None = None):
         """渲染产物可数审片（2026-11-10 抽出）。
 
         只审可数项（存在/尺寸/体积/串镜）—— 本机没有视觉能力时，
@@ -4155,8 +4166,11 @@ class EpisodeRunner:
             # 没渲染时每个镜头都会被记成 `missing-artifact` 严重缺陷，
             # 一次 27 镜就是 27 条 error —— 看起来像灾难，实际是"没跑渲染"。
             # 判据：**一镜都没尝试渲染且没有失败**（真有失败时仍然要报）。
-            _attempted = int(getattr(self, "rendered", 0) or 0) + int(
-                getattr(self, "failed", 0) or 0)
+            if attempted is not None:
+                _attempted = int(attempted)
+            else:
+                _attempted = int(getattr(self, "rendered", 0) or 0) + int(
+                    getattr(self, "failed", 0) or 0)
             if _attempted == 0:
                 _review["skipped"] = "dry-run（未尝试渲染），审片不适用"
                 print("  审片（可数项）：未渲染 —— 跳过（不是通过）")
@@ -4201,7 +4215,7 @@ class EpisodeRunner:
         """
         _retryable = {"channel_unavailable", "needs_reconcile"}
         bad = [o for o in (getattr(batch, "outcomes", ()) or ())
-               if not o.ok and str(getattr(o, "failure", "")) in _retryable]
+               if not o.ok and (getattr(o.failure, "value", None) or str(getattr(o, "failure", "") or "")) in _retryable]
         if not bad:
             return batch, 0
         _ids = {str(getattr(o, "graph_id", "")) for o in bad}
@@ -4315,9 +4329,25 @@ class EpisodeRunner:
 
                 _t_retry.sleep(0.4)
                 _plan2 = compile_clip_plan(
-                    manifest.as_dict(), resolve=resolver,
+                    _man, resolve=resolver,
                     width=self.video_width, height=self.video_height)
                 if len(_plan2.clips) > len(plan.clips):
+                    if _ov and _plan2.clips:
+                        from little_crew.runtime.video import (
+                            ClipPlan as _ClipPlan,
+                            ShotClip as _ShotClip,
+                        )
+                        _Plan2Clips = [
+                            _ShotClip(shot_id=_c.shot_id, image=_c.image,
+                                      duration_sec=_c.duration_sec,
+                                      camera_movement=_c.camera_movement,
+                                      width=_c.width, height=_c.height,
+                                      video=Path(str(_ov[_c.shot_id])))
+                            if (_ov.get(_c.shot_id) and Path(str(_ov[_c.shot_id])).is_file())
+                            else _c
+                            for _c in _plan2.clips
+                        ]
+                        _plan2 = _ClipPlan(clips=tuple(_Plan2Clips), problems=_plan2.problems)
                     print(f"  ↻ 成片计划重试：{len(plan.clips)} → {len(_plan2.clips)} 镜"
                           f"（产物解析延迟）")
                     plan = _plan2

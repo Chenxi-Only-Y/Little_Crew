@@ -363,6 +363,7 @@ class RenderSession:
         job_id: str = "",
         wait: bool = True,
         on_progress: Any = None,
+        on_submitted: Any = None,
     ) -> RenderOutcome:
         """编译并渲染一个 IR。
 
@@ -444,6 +445,8 @@ class RenderSession:
                     compile_result=result, notice_count=len(result.notices),
                     seconds=time.perf_counter() - t0)
             self._remember_submission(self._submitted, idem, handle)
+            if on_submitted is not None and getattr(handle, "channel_id", ""):
+                on_submitted(handle)
 
         if not wait:
             return RenderOutcome(
@@ -466,6 +469,7 @@ class RenderSession:
         expect: str = "image",
         provenance: Mapping[str, Any] | None = None,
         wait: bool = True,
+        on_submitted: Any = None,
     ) -> RenderOutcome:
         """走 HTTP 通道渲染一次（不经过节点图编译）。
 
@@ -474,7 +478,14 @@ class RenderSession:
         """
         t0 = time.perf_counter()
 
-        ok_avail, why = self.channel.available()
+        from little_crew.runtime.channels.http import _is_local as _http_is_local
+        import os as _os
+
+        ok_avail, why = True, ""
+        if _http_is_local(getattr(backend, "endpoint", "")) or str(
+            _os.environ.get("LITTLE_CREW_PROBE_CLOUD", "")
+        ).strip():
+            ok_avail, why = self.channel.available()
         if not ok_avail:
             return RenderOutcome(
                 graph_id=job_id, ok=False,
@@ -509,6 +520,8 @@ class RenderSession:
                     reason=f"提交异常 {type(exc).__name__}：{exc}",
                     seconds=time.perf_counter() - t0)
             self._remember_submission(self._submitted, idem, handle)
+            if on_submitted is not None and getattr(handle, "channel_id", ""):
+                on_submitted(handle)
 
         if not wait:
             return RenderOutcome(

@@ -146,6 +146,7 @@ def decode_png(blob: bytes) -> tuple[int, int, list[bytes], int]:
     pos = 8
     width = height = 0
     channels = 3
+    color = -1
     idat = bytearray()
     palette: bytes | None = None
 
@@ -156,6 +157,8 @@ def decode_png(blob: bytes) -> tuple[int, int, list[bytes], int]:
         pos += 12 + ln                                  # 4 长度 + 4 标签 + 4 CRC
 
         if tag == b"IHDR":
+            if len(data) < 13:
+                raise DecodeError("PNG IHDR 块长度不足")
             width, height, depth, color, comp, filt, inter = struct.unpack(
                 ">IIBBBBB", data[:13])
             if depth != 8:
@@ -175,6 +178,9 @@ def decode_png(blob: bytes) -> tuple[int, int, list[bytes], int]:
     if not width or not height:
         raise DecodeError("PNG 缺 IHDR")
 
+    if color == 3 and palette is None:
+        raise DecodeError("索引色 PNG 缺少 PLTE 调色板块")
+
     try:
         raw = zlib.decompress(bytes(idat))
     except zlib.error as e:
@@ -184,8 +190,9 @@ def decode_png(blob: bytes) -> tuple[int, int, list[bytes], int]:
     rows = _unfilter(raw, width=width, height=height,
                      channels=channels, bpp=bpp)
 
-    # 调色板图 -> 展开成 RGB，避免下游处理 1 通道索引值
-    if palette is not None:
+    # 调色板图（color == 3）-> 展开成 RGB，避免下游处理 1 通道索引值；
+    # RGB(2)/RGBA(6) 若携带可选推荐 PLTE 块不得展开。
+    if color == 3 and palette is not None:
         expanded: list[bytes] = []
         for row in rows:
             buf = bytearray()
@@ -278,11 +285,37 @@ class ConsistencyDescriptor:
                                ) -> dict[str, float]:
         """逐维相似度（0~1）—— 用于回答"哪一维不一致"。"""
         return {
-            "palette": _hist_similarity(self.palette, other.palette),
+            "palette": _circular_hist_similarity(self.palette, other.palette),
             "layout": _cosine(self.layout, other.layout),
             "lighting": _hist_similarity(self.lighting, other.lighting),
             "richness": _hist_similarity(self.richness, other.richness),
         }
+
+
+def _circular_hist_similarity(a: Sequence[float], b: Sequence[float]) -> float:
+    """环形色相直方图相似度（0~1）：显式处理全灰空直方图与 0°/360° 环回。"""
+    n = len(a)
+    if n == 0 or len(b) != n:
+        return 0.0
+    sa, sb = sum(a), sum(b)
+    if sa <= 1e-9 and sb <= 1e-9:
+        return 1.0
+    if sa <= 1e-9 or sb <= 1e-9:
+        return 0.0
+    if n == 1:
+        return 1.0
+    na = [v / sa for v in a]
+    nb = [v / sb for v in b]
+    pref: list[float] = []
+    acc = 0.0
+    for va, vb in zip(na, nb):
+        acc += va - vb
+        pref.append(acc)
+    sp = sorted(pref)
+    med = sp[n // 2] if n % 2 else 0.5 * (sp[n // 2 - 1] + sp[n // 2])
+    emd = sum(abs(p - med) for p in pref)
+    max_dist = max(1.0, n / 2.0)
+    return max(0.0, min(1.0, 1.0 - emd / max_dist))
 
 
 def _hist_similarity(a: Sequence[float], b: Sequence[float]) -> float:
@@ -412,8 +445,8 @@ def describe_bytes(blob: bytes) -> ConsistencyDescriptor:
         sr, sg, sb = sum_r[gy], sum_g[gy], sum_b[gy]
         cn = count[gy]
         if gray:
-            # 单通道（灰度/调色板已展开则不会走到这里）
-            vals = row
+            # 灰度（1 通道）或灰度+Alpha（2 通道：按 channels 步进只读亮度）
+            vals = row[0::channels] if channels > 1 else row
             for gx in range(_GRID):
                 for lo, hi in col_bounds[gx]:
                     s = 0.0

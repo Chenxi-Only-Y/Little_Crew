@@ -1120,6 +1120,17 @@ class ComfyCompiler:
             files_by_port={p: tuple(v for _, v in pairs)
                            for p, pairs in files_by_port.items()},
         )
+        if self.model_source_kind == "model.checkpoint" and "ckpt_name" in files_by_port:
+            ms_rule = self.rules.get("model.checkpoint")
+            ms_ct = self.matrix.first_available(ms_rule.class_types) if ms_rule else None
+            if ms_ct and ms_ct not in reqs:
+                ms_spec = self.matrix.spec(ms_ct)
+                if ms_spec is not None and ms_spec.has_port("ckpt_name"):
+                    reqs[ms_ct] = PortRequirement(
+                        files={"ckpt_name": tuple(v for _, v in files_by_port["ckpt_name"])},
+                        required=True,
+                        install_hint=ms_rule.install_hint if ms_rule else "",
+                    )
         drifts = self.matrix.detect_drift(reqs)
 
         # 2) 预判：**必需**的 class_type 或文件缺失 -> 直接阻断
@@ -1320,6 +1331,8 @@ class ComfyCompiler:
                         ir_node_id=nid,
                         detail={"installHint": rule.install_hint},
                     )
+                skip_set.add(nid)
+                remap.update(self._remap_table({nid}, deps, nodes))
                 skipped_constraints.update(
                     (node.get("semantic") or {}).get("constraintRefs", ())
                 )
@@ -2051,8 +2064,23 @@ class ComfyCompiler:
         优先级：模型加载器 / 已注入的前置加载器 > 图中最近的一个同类型提供者。
         都找不到则留空 —— 由编译末尾的**产出完整性终检**兜底报错。
         """
+        consumers: dict[str, set[str]] = {}
+        for gid, gnode in graph.items():
+            for val in (gnode.get("inputs") or {}).values():
+                ref = _as_edge_ref(val)
+                if ref is not None:
+                    consumers.setdefault(ref[0], set()).add(gid)
+        exclude: set[str] = {nid}
+        stack = [nid]
+        while stack:
+            cur = stack.pop()
+            for dep_gid in consumers.get(cur, ()):
+                if dep_gid not in exclude:
+                    exclude.add(dep_gid)
+                    stack.append(dep_gid)
+
         for pname, pspec in spec.inputs_required.items():
-            if pname in inputs:
+            if pname in inputs or not pspec.is_link:
                 continue
             dtype = pspec.dtype
 
@@ -2067,7 +2095,7 @@ class ComfyCompiler:
             #
             #   所以来源必须随类型一起记录，而不是靠"类型 -> 假设的节点"推。
             src = model_outputs.get(dtype)
-            if graph and src is not None:
+            if graph and src is not None and src[0] not in exclude:
                 msid, idx = src
                 inputs[pname] = [msid, idx]
                 notices.append(DegradationNotice(
@@ -2083,7 +2111,7 @@ class ComfyCompiler:
                 continue
 
             # ② 图中最近的一个同类型提供者
-            provider = self._find_provider(graph, dtype)
+            provider = self._find_provider(graph, dtype, exclude=exclude)
             if provider is None:
                 continue
             pid, pidx = provider
@@ -2105,6 +2133,8 @@ class ComfyCompiler:
         self,
         graph: Mapping[str, Any],
         dtype: str,
+        *,
+        exclude: set[str] | frozenset[str] = frozenset(),
     ) -> tuple[str, int] | None:
         """在已编译图中找**最近一个**输出该类型的节点。
 
@@ -2113,6 +2143,8 @@ class ComfyCompiler:
         """
         best: tuple[str, int] | None = None
         for gid, gnode in graph.items():
+            if gid in exclude:
+                continue
             gspec = self.matrix.spec(str(gnode.get("class_type", "")))
             if gspec is None:
                 continue
@@ -2176,28 +2208,58 @@ class ComfyCompiler:
         fallback = self._model_source_default_id()
         for sid in skip_set:
             src_node = nodes.get(sid) or {}
+            srule = self.rules.get(str(src_node.get("kind") or ""))
+            primary_port = (
+                str(srule.output_ports[0])
+                if srule is not None and srule.output_ports
+                else "MODEL"
+            )
             seen: set[str] = {sid}
-            frontier: list[str] = [
-                str(v["ref"])
-                for v in (src_node.get("inputs") or {}).values()
-                if isinstance(v, Mapping) and "ref" in v
-            ]
+            inputs_map = src_node.get("inputs") or {}
+            frontier: list[tuple[str, str]] = []
+            secondary: list[tuple[str, str]] = []
+            for in_name, v in inputs_map.items():
+                if not isinstance(v, Mapping) or "ref" not in v:
+                    continue
+                pair = (str(v["ref"]), str(v.get("port") or primary_port))
+                if (str(v.get("port") or "").upper() == primary_port.upper()
+                        or str(in_name).upper() == primary_port.upper()):
+                    frontier.append(pair)
+                else:
+                    secondary.append(pair)
+            frontier.extend(secondary)
             # 广度优先：先近后远
-            anchor: str | None = None
+            anchor: tuple[str, str] | None = None
             while frontier and anchor is None:
-                nxt: list[str] = []
-                for cand in frontier:
+                nxt: list[tuple[str, str]] = []
+                for cand, cand_port in frontier:
                     if cand in seen:
                         continue
                     seen.add(cand)
                     if cand not in skip_set and cand in nodes:
-                        anchor = cand
+                        anchor = (cand, cand_port)
                         break
-                    nxt.extend(deps.get(cand, ()))
+                    cnode = nodes.get(cand) or {}
+                    c_inputs = cnode.get("inputs") or {}
+                    c_pri: list[tuple[str, str]] = []
+                    c_sec: list[tuple[str, str]] = []
+                    for cv in c_inputs.values():
+                        if isinstance(cv, Mapping) and "ref" in cv:
+                            cpair = (str(cv["ref"]), str(cv.get("port") or cand_port))
+                            if str(cv.get("port") or "").upper() == primary_port.upper():
+                                c_pri.append(cpair)
+                            else:
+                                c_sec.append(cpair)
+                    if c_pri or c_sec:
+                        nxt.extend(c_pri)
+                        nxt.extend(c_sec)
+                    else:
+                        for d_id in deps.get(cand, ()):
+                            nxt.append((d_id, cand_port))
                 frontier = nxt
 
             # 兜底：图上找不到就从自动注入的模型源取（模型/条件类端口的主要来源）
-            out[sid] = (anchor or fallback, "MODEL")
+            out[sid] = anchor or (fallback, primary_port)
         return out
 
     def _model_source_default_id(self) -> str:
@@ -2231,6 +2293,13 @@ class ComfyCompiler:
             for pname, val in (gnode.get("inputs") or {}).items():
                 ref = _as_edge_ref(val)
                 if ref is None:
+                    if (isinstance(val, (list, tuple)) and len(val) == 2
+                            and isinstance(val[0], str) and val[0] in graph
+                            and (isinstance(val[1], bool)
+                                 or not isinstance(val[1], int)
+                                 or val[1] < 0)):
+                        bad_index.append(
+                            f"{gid}.{pname} -> {val[0]}[{val[1]!r}]（非法输出索引）")
                     continue
                 tgt, idx = ref
                 tnode = graph.get(tgt)
@@ -2333,24 +2402,40 @@ class ComfyCompiler:
         target = spec.port(cname)
         if target is None:
             return True
+        src_id = str(src_ir_node.get("id") or "")
+        chosen_ct = chosen_by_node.get(src_id)
+        if chosen_ct:
+            src_spec = self.matrix.spec(chosen_ct)
+            if src_spec is not None and src_spec.outputs:
+                outs_u = [str(d).upper() for d in src_spec.outputs]
+                kn = str(src_port).upper()
+                if kn in _KNOWN_PORT_TYPES and kn not in outs_u:
+                    return False
+                if kn in outs_u:
+                    return kn == str(target.dtype).upper()
         dtype = self._ir_port_dtype(src_ir_node, src_port, chosen_by_node)
         if dtype is None:
             return True  # 无从判断则不阻拦
         return dtype == target.dtype
 
-    @staticmethod
     def _ir_port_dtype(
+        self,
         ir_node: Mapping[str, Any],
         port: str,
         chosen_by_node: Mapping[str, str],
     ) -> str | None:
-        """推断 IR 某个输出端口的 ComfyUI 类型。
-
-        约定：IR 的输出端口名**直接用 ComfyUI 的类型名**（``MODEL`` / ``CLIP`` /
-        ``IMAGE`` / ``CONDITIONING`` / ``LATENT`` / ``VAE`` / ``MASK``）。
-        这也是 ``_output_index`` 的既有约定，故此处保持一致。
-        """
+        """推断 IR 某个输出端口的 ComfyUI 类型。"""
         kn = str(port).upper()
+        src_id = str(ir_node.get("id") or "")
+        chosen_ct = chosen_by_node.get(src_id)
+        if chosen_ct:
+            src_spec = self.matrix.spec(chosen_ct)
+            if src_spec is not None and src_spec.outputs:
+                outs_u = [str(d).upper() for d in src_spec.outputs]
+                if kn in outs_u:
+                    return kn
+                if kn in _KNOWN_PORT_TYPES:
+                    return None
         if kn in _KNOWN_PORT_TYPES:
             return kn
         return None
@@ -2612,9 +2697,24 @@ class ComfyCompiler:
         nid: str, ir_port: str, cname: str,
     ) -> Any:
         """解析 graph.bindings 引用，如 CHAR-0007.anchorSet.front 或 CHAR-0007.loraFile。"""
-        parts = binding_path.split(".")
-        root = parts[0]
         bindings = ir.get("bindings") or {}
+        root = None
+        rest_path = ""
+        for cand in sorted((str(k) for k in bindings), key=len, reverse=True):
+            if binding_path == cand:
+                root = cand
+                rest_path = ""
+                break
+            if binding_path.startswith(cand + "."):
+                root = cand
+                rest_path = binding_path[len(cand) + 1:]
+                break
+        if root is None:
+            parts = binding_path.split(".")
+            root = parts[0]
+            rest_parts = parts[1:]
+        else:
+            rest_parts = rest_path.split(".") if rest_path else []
         if root not in bindings:
             raise CompileError(
                 CompileErrorCode.MISSING_BINDING,
@@ -2623,7 +2723,7 @@ class ComfyCompiler:
                 detail={"available": sorted(bindings)},
             )
         cur: Any = bindings[root]
-        for p in parts[1:]:
+        for p in rest_parts:
             if isinstance(cur, Mapping) and p in cur:
                 cur = cur[p]
             else:
@@ -2786,8 +2886,12 @@ class ComfyCompiler:
                 linputs: dict[str, Any] = {}
                 # 加载器自己通常也需要模型源
                 if lrule.requires_model_source and model_outputs:
-                    linputs["model"] = [self._model_source_id_for(graph),
-                                        model_outputs.get("MODEL", 0)]
+                    msrc_ref = model_outputs.get("MODEL")
+                    if msrc_ref is not None:
+                        msrc_id, msrc_idx = msrc_ref
+                    else:
+                        msrc_id, msrc_idx = self._model_source_id_for(graph), 0
+                    linputs["model"] = [msrc_id, msrc_idx]
                 for pname, dflt in lrule.defaults.items():
                     linputs[pname] = dflt
                 lspec0 = self.matrix.spec(lchosen)
@@ -2950,9 +3054,13 @@ class ComfyCompiler:
                 explicit.get("params") or {},
                 outputs_map(chosen, explicit["id"]), notices, auto_injected)
 
+        src_inputs: dict[str, Any] = {**rule.defaults, file_param: ckpt}
+        ms_spec = self.matrix.spec(chosen)
+        if ms_spec is not None:
+            src_inputs = {k: v for k, v in src_inputs.items() if ms_spec.has_port(k)}
         graph[src_id] = {
             "class_type": chosen,
-            "inputs": {file_param: ckpt},
+            "inputs": src_inputs,
             "_meta": {"title": "模型加载（自动注入）", "irNodeId": src_id},
         }
         auto_injected.append(src_id)
@@ -3074,11 +3182,25 @@ class ComfyCompiler:
 
         declared_ckpt = False
         needs_model_source = False
+        want_types = self._model_provided_types() if self.model_source_kind == "model.checkpoint" else frozenset()
         for node in ir.get("nodes", ()):
             kind = node.get("kind")
             rule = self.rules.get(kind) if kind else None
             if rule is not None and rule.requires_model_source:
                 needs_model_source = True
+            elif rule is not None and not needs_model_source and want_types:
+                planned = {
+                    cname for ir_p, cname in rule.port_map.items()
+                    if (node.get("inputs") or {}).get(ir_p) is not None
+                }
+                ct = self.matrix.first_available(rule.class_types)
+                nspec = self.matrix.spec(ct) if ct else None
+                if nspec is not None and any(
+                    p.dtype in want_types
+                    for pn, p in nspec.inputs_required.items()
+                    if pn not in planned
+                ):
+                    needs_model_source = True
 
             if kind == "identity.lora":
                 sem = node.get("semantic") or {}
@@ -3092,7 +3214,8 @@ class ComfyCompiler:
                     add(port_of_kind["model.checkpoint"], str(kind), str(ck))
                     declared_ckpt = True
 
-        if needs_model_source and not declared_ckpt:
+        if (self.model_source_kind == "model.checkpoint"
+                and needs_model_source and not declared_ckpt):
             add(port_of_kind["model.checkpoint"], "model.checkpoint",
                 self.default_checkpoint)
 

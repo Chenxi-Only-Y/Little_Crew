@@ -140,12 +140,14 @@ def _text_models() -> list[ModelSpec]:
                 body_template=(
                     '{"model": "deepseek-flash",'
                     ' "messages": {messages},'
-                    ' "temperature": {temperature}}'
+                    ' "temperature": {temperature},'
+                    ' "max_tokens": {max_tokens}}'
                 ),
                 body_template_json=(
                     '{"model": "deepseek-flash",'
                     ' "messages": {messages},'
                     ' "temperature": {temperature},'
+                    ' "max_tokens": {max_tokens},'
                     ' "response_format": {"type": "json_object"}}'
                 ),
                 response_path="choices.0.message.content",
@@ -179,6 +181,7 @@ def _text_models() -> list[ModelSpec]:
                     '{"model": "qwen3.8-max",'
                     ' "messages": [{"role": "user", "content": "{prompt}"}],'
                     ' "temperature": {temperature},'
+                    ' "max_tokens": {max_tokens},'
                     # Qwen3 论文评测：思考 0.6/0.95；非思考 0.7/0.8
                     ' "top_p": {top_p}}'
                 ),
@@ -216,12 +219,14 @@ def _text_models() -> list[ModelSpec]:
                 body_template=(
                     '{"model": "mimo-v2.6-flash",'
                     ' "messages": {messages},'
-                    ' "temperature": {temperature}}'
+                    ' "temperature": {temperature},'
+                    ' "max_completion_tokens": {max_tokens}}'
                 ),
                 body_template_json=(
                     '{"model": "mimo-v2.6-flash",'
                     ' "messages": {messages},'
                     ' "temperature": {temperature},'
+                    ' "max_completion_tokens": {max_tokens},'
                     ' "response_format": {"type": "json_object"}}'
                 ),
                 response_path="choices.0.message.content",
@@ -429,6 +434,7 @@ def _image_models() -> list[ModelSpec]:
             ),),
             capability=Capability(),
             cost=CostProfile(kind="cloud"),
+            license_id="image-cloud",
             maturity=Maturity.EXPERIMENTAL,
             notes=("**未真跑**：需要 IMAGE_API_KEY。声明的意义是"
                    "让'本地/云端'在**同一条 IR** 上可切换（通道不同，架构一致）。"),
@@ -709,6 +715,7 @@ def _audio_models() -> list[ModelSpec]:
             ),),
             capability=Capability(native_audio=True),
             cost=CostProfile(kind="local"),
+            license_id="breeze-tts-local",
             maturity=Maturity.PRODUCTION,
             notes=("**零成本、离线**：本机 breeze-tts-2（Q8_0/GGUF）server。"
                    "实测 0.89 秒/句（1.5x 实时）；音色由目录里的 wav 决定。"),

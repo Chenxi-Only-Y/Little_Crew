@@ -100,11 +100,16 @@ class BudgetLedger:
     def remaining(self) -> Budget:
         with self._lock:
             lim = self.limits
+            unlim = Budget.unlimited()
             return Budget(
-                tokens=max(0, lim.tokens - self.spent_tokens),
-                cny=max(0.0, round(lim.cny - self.spent_cny, 6)),
-                wall_ms=max(0, lim.wall_ms - self.spent_wall_ms),
-                steps=max(0, lim.steps - self.spent_steps),
+                tokens=(max(0, lim.tokens - self.spent_tokens)
+                        if lim.tokens else unlim.tokens),
+                cny=(max(0.0, round(lim.cny - self.spent_cny, 6))
+                     if lim.cny else unlim.cny),
+                wall_ms=(max(0, lim.wall_ms - self.spent_wall_ms)
+                         if lim.wall_ms else unlim.wall_ms),
+                steps=(max(0, lim.steps - self.spent_steps)
+                       if lim.steps else unlim.steps),
             )
 
     def unlimited(self) -> bool:
@@ -116,6 +121,8 @@ class BudgetLedger:
 
         wall_ms 只在"已经用光"时拒绝 —— 不能预测下一次要跑多久。
         """
+        if steps < 0 or wall_ms < 0 or tokens < 0 or cny < 0:
+            raise ValueError("预算请求参数不能为负数")
         if self.unlimited():
             return True, ""
         with self._lock:
@@ -123,9 +130,15 @@ class BudgetLedger:
             if lim.steps and self.spent_steps + steps > lim.steps:
                 return False, (f"步数预算用尽（已用 {self.spent_steps}/{lim.steps}，"
                                f"本次需要 {steps}）")
-            if lim.tokens and tokens and self.spent_tokens + tokens > lim.tokens:
+            if lim.tokens and (
+                self.spent_tokens >= lim.tokens
+                or (tokens > 0 and self.spent_tokens + tokens > lim.tokens)
+            ):
                 return False, (f"token 预算用尽（已用 {self.spent_tokens}/{lim.tokens}）")
-            if lim.cny and cny and self.spent_cny + cny > lim.cny + 1e-9:
+            if lim.cny and (
+                self.spent_cny >= lim.cny - 1e-9
+                or (cny > 0 and self.spent_cny + cny > lim.cny + 1e-9)
+            ):
                 return False, (f"花费预算用尽（已用 {self.spent_cny:.4f}/{lim.cny:.4f} 元）")
             if lim.wall_ms and self.spent_wall_ms >= lim.wall_ms:
                 return False, (f"墙钟预算用尽（已用 {self.spent_wall_ms}/{lim.wall_ms} ms）")
@@ -142,31 +155,41 @@ class BudgetLedger:
         真机实测：预算 2 步，剧本双审并发时**用掉了 3 步**（"已用 3/2"）。
         所以判定与占用必须在**同一把锁**里完成。
         """
+        if steps < 0 or wall_ms < 0 or tokens < 0 or cny < 0:
+            raise ValueError("预算预占参数不能为负数")
         if self.unlimited():
             with self._lock:
-                self.spent_steps += max(0, int(steps))
+                self.spent_steps += int(steps)
             return True, ""
         with self._lock:
             lim = self.limits
             if lim.steps and self.spent_steps + steps > lim.steps:
                 return False, (f"步数预算用尽（已用 {self.spent_steps}/{lim.steps}，"
                                f"本次需要 {steps}）")
-            if lim.tokens and tokens and self.spent_tokens + tokens > lim.tokens:
+            if lim.tokens and (
+                self.spent_tokens >= lim.tokens
+                or (tokens > 0 and self.spent_tokens + tokens > lim.tokens)
+            ):
                 return False, f"token 预算用尽（已用 {self.spent_tokens}/{lim.tokens}）"
-            if lim.cny and cny and self.spent_cny + cny > lim.cny + 1e-9:
+            if lim.cny and (
+                self.spent_cny >= lim.cny - 1e-9
+                or (cny > 0 and self.spent_cny + cny > lim.cny + 1e-9)
+            ):
                 return False, f"花费预算用尽（已用 {self.spent_cny:.4f}/{lim.cny:.4f} 元）"
             if lim.wall_ms and self.spent_wall_ms >= lim.wall_ms:
                 return False, f"墙钟预算用尽（已用 {self.spent_wall_ms}/{lim.wall_ms} ms）"
-            self.spent_steps += max(0, int(steps))
+            self.spent_steps += int(steps)
             return True, ""
 
     def settle(self, *, wall_ms: int = 0, tokens: int = 0, cny: float = 0.0,
                usage_reported: bool = False) -> None:
         """调用结束后的结算（步数已在 `reserve()` 里占过，这里不再加）。"""
+        if wall_ms < 0 or tokens < 0 or cny < 0:
+            raise ValueError("预算结算参数不能为负数")
         with self._lock:
-            self.spent_wall_ms += max(0, int(wall_ms))
-            self.spent_tokens += max(0, int(tokens))
-            self.spent_cny = round(self.spent_cny + max(0.0, float(cny)), 6)
+            self.spent_wall_ms += int(wall_ms)
+            self.spent_tokens += int(tokens)
+            self.spent_cny = round(self.spent_cny + float(cny), 6)
             self.calls += 1
             if usage_reported:
                 self.usage_reported += 1
@@ -176,11 +199,13 @@ class BudgetLedger:
     def charge(self, *, wall_ms: int = 0, steps: int = 1,
                tokens: int = 0, cny: float = 0.0,
                usage_reported: bool = False) -> None:
+        if wall_ms < 0 or steps < 0 or tokens < 0 or cny < 0:
+            raise ValueError("预算记账参数不能为负数")
         with self._lock:
-            self.spent_wall_ms += max(0, int(wall_ms))
-            self.spent_steps += max(0, int(steps))
-            self.spent_tokens += max(0, int(tokens))
-            self.spent_cny = round(self.spent_cny + max(0.0, float(cny)), 6)
+            self.spent_wall_ms += int(wall_ms)
+            self.spent_steps += int(steps)
+            self.spent_tokens += int(tokens)
+            self.spent_cny = round(self.spent_cny + float(cny), 6)
             self.calls += 1
             if usage_reported:
                 self.usage_reported += 1

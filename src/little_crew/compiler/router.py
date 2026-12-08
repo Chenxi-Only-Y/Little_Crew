@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
+from urllib.parse import urlsplit
 
 from little_crew.governance.license import (
     DeploymentContext,
@@ -113,7 +114,7 @@ class ModelRouter:
     ) -> RouteDecision:
         """求解。返回带淘汰理由的决策。"""
         decision = RouteDecision()
-        allow = set(only_models) if only_models else None
+        allow = set(only_models) if only_models is not None else None
 
         # 1) task 匹配
         candidates: list[ModelSpec] = []
@@ -139,21 +140,25 @@ class ModelRouter:
                 candidates.remove(spec)
                 decision.rejected.append(Rejection(
                     spec.model_id, "channel", "该模型无远端 API 通道（用户要求 API）"))
+            elif self._pick_backend(spec, profile) is None:
+                candidates.remove(spec)
+                decision.rejected.append(Rejection(
+                    spec.model_id, "channel",
+                    "该模型当前没有可用的执行通道（端点未配置或与通道形态不匹配）"))
 
         # 3) 授权门禁（硬约束）
+        verdicts_by_model: dict[str, Any] = {}
         for spec in list(candidates):
-            v = self.gate.check(spec.license_id, ctx) if spec.license_id else None
+            v = self.gate.check(spec.license_id or spec.model_id, ctx)
             if v is not None:
                 decision.verdicts.append(v)
+                verdicts_by_model[spec.model_id] = v
                 if not v.allowed:
                     candidates.remove(spec)
                     decision.rejected.append(Rejection(
                         spec.model_id, "license", v.reason,
                         {"verdict": v.verdict.value, "rule": v.triggered_rule}))
                     continue
-            if v is not None and v.attribution_text:
-                if v.attribution_text not in decision.attributions:
-                    decision.attributions.append(v.attribution_text)
 
         # 4) 能力必满足
         for spec in list(candidates):
@@ -183,6 +188,9 @@ class ModelRouter:
         decision.chosen = ranked[0]
         decision.alternatives = ranked[1:]
         decision.backend = self._pick_backend(decision.chosen, profile)
+        chosen_verdict = verdicts_by_model.get(decision.chosen.model_id)
+        if chosen_verdict is not None and chosen_verdict.attribution_text:
+            decision.attributions.append(chosen_verdict.attribution_text)
         return decision
 
     # ---- 内部 ----------------------------------------------------------
@@ -250,27 +258,47 @@ class ModelRouter:
 
     def _pick_backend(self, spec: ModelSpec, profile: TaskProfile) -> Backend | None:
         """在模型的多条通道里选一条。用户指定形态优先，否则本地优先。"""
-        if profile.channel == "local":
-            order = (BackendKind.COMFYUI, BackendKind.PROCESS, BackendKind.HTTP)
-        elif profile.channel == "api":
-            order = (BackendKind.HTTP,)
-        else:
-            # 不限时本地优先：成本为 0，符合"先本地后云端"的默认取向
-            order = (BackendKind.COMFYUI, BackendKind.PROCESS, BackendKind.HTTP)
+        def _ep(b: Backend) -> str:
+            return (b.endpoint or self.default_endpoints.get(b.kind, "")).strip()
 
-        for kind in order:
+        if profile.channel == "local":
+            for kind in (BackendKind.COMFYUI, BackendKind.PROCESS, BackendKind.HTTP):
+                for b in spec.backends:
+                    if b.kind is not kind:
+                        continue
+                    if kind is BackendKind.HTTP:
+                        if not _ep(b) or not _is_local_endpoint(b, self.default_endpoints):
+                            continue
+                    return b
+            return None
+
+        if profile.channel == "api":
+            for b in spec.backends:
+                if b.kind is not BackendKind.HTTP:
+                    continue
+                if _ep(b) and not _is_local_endpoint(b, self.default_endpoints):
+                    return b
+            return None
+
+        # 不限时本地优先：成本为 0，符合"先本地后云端"的默认取向
+        for kind in (BackendKind.COMFYUI, BackendKind.PROCESS, BackendKind.HTTP):
             for b in spec.backends:
                 if b.kind is not kind:
                     continue
-                if profile.channel is None and kind is BackendKind.HTTP \
-                        and not _is_local_endpoint(b, self.default_endpoints):
-                    # 不限形态时，远端 API 排在本地之后
+                if kind is BackendKind.HTTP and (
+                    not _ep(b) or not _is_local_endpoint(b, self.default_endpoints)
+                ):
                     continue
                 return b
-        return spec.backends[0] if spec.backends else None
+        for b in spec.backends:
+            if b.kind is BackendKind.HTTP and _ep(b):
+                return b
+        return None
 
 
 def _is_local_endpoint(b: Backend, defaults: Mapping[BackendKind, str]) -> bool:
-    ep = b.endpoint or defaults.get(b.kind, "")
-    return any(h in ep.lower() for h in ("127.0.0.1", "localhost", "0.0.0.0",
-                                         "::1", "host.docker.internal"))
+    ep = (b.endpoint or defaults.get(b.kind, "")).strip()
+    if not ep:
+        return False
+    host = (urlsplit(ep).hostname or "").lower()
+    return host in {"127.0.0.1", "localhost", "0.0.0.0", "::1", "host.docker.internal"}

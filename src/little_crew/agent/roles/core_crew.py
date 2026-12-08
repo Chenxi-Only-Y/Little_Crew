@@ -1,4 +1,4 @@
-"""默认单集剧组插件（14 个职位，2026-11-24 第一批合并）。
+"""默认单集剧组插件（15 个职位，含 prop_designer；2026-11-24 第一批合并）。
 
 第一批合并：
 · 白模预演师 → 分镜师（产物 previs.layouts 归分镜）
@@ -29,6 +29,7 @@ from . import (
     production_designer,
     scene_designer,
     character_designer,
+    prop_designer,
     continuity_supervisor,
     previs,
     storyboard_artist,
@@ -56,12 +57,12 @@ POST_SPEC = replace(
 )
 REVIEW_SPEC = replace(
     review_board.SPEC,
-    produces=("review.verdict", "continuity.report", "continuity.sheet", "qc.report"),
+    produces=("review.verdict", "review.precompose", "continuity.report", "continuity.sheet", "qc.report"),
     capabilities=("review.board", "continuity.check", "shot.qc"),
     requires=("shot.image",),
 )
 
-#: 14 个职位（声明顺序即编制/报告的默认顺序）
+#: 15 个职位（声明顺序即编制/报告的默认顺序）
 _ROLES = (
     producer,
     screenwriter,
@@ -69,6 +70,7 @@ _ROLES = (
     production_designer,
     scene_designer,
     character_designer,
+    prop_designer,
     storyboard_artist,
     first_frame_designer,
     gaffer,
@@ -130,7 +132,7 @@ _PROVIDERS = {role.SPEC.agent_id: role.IMPLEMENTATIONS for role in LEGACY_PROVID
 PLUGIN = PluginManifest(
     name="core_crew",
     version="0.2.0",
-    description="14 个核心剧组职位（默认名册；3 个旧职位已合并为隐藏 provider）",
+    description="15 个核心剧组职位（默认名册；3 个旧职位已合并为隐藏 provider）",
     provides={"crew.roster": lambda: SPECS},
     positions=SPECS,
     implementations=_IMPLEMENTATIONS,

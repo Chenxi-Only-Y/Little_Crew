@@ -17,6 +17,8 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
+from little_crew.runtime.render import FailureKind
+
 __all__ = ["RECORD", "record_path", "load", "save", "upsert", "bump_hint",
            "view", "complete", "to_batch"]
 
@@ -130,8 +132,9 @@ def to_batch(workdir: str | Path, *, episode_id: str = "") -> Any:
                 graph_id=f"{prefix}{sid}", ok=True, from_cache=True,
                 artifacts={f"{sid}.png": out.read_bytes()}, seconds=0.0))
         else:
+            _fk = FailureKind.JOB_FAILED if rec.get("status") == "failed" else FailureKind.CHANNEL_ERROR
             outcomes.append(CacheOutcome(
                 graph_id=f"{prefix}{sid}", ok=False,
-                failure="artifact-missing",
+                failure=_fk,
                 reason=f"manifest 记录不可用：status={rec.get('status')}"))
     return CachedBatch(outcomes=tuple(outcomes))

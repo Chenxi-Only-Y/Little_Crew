@@ -41,7 +41,9 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -202,6 +204,7 @@ class RenderCheckpoint:
         self.path = self.root / self.LEDGER
         self.episode_id = episode_id
         self._records: dict[str, CheckpointRecord] = {}
+        self._lock = threading.RLock()
         self.load_error = ""
         self._load()
 
@@ -241,16 +244,23 @@ class RenderCheckpoint:
         否则写到一半崩溃会留下半个 JSON —— 而半个 JSON 比没有更糟：
         它会触发上面那条"损坏隔离"路径，把在途任务全部变成 fresh。
         """
-        payload = {
-            "version": 1,
-            "episodeId": self.episode_id,
-            "updatedAt": time.time(),
-            "records": [r.as_dict() for r in self._records.values()],
-        }
-        tmp = self.path.with_suffix(f".tmp{os.getpid()}")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1),
-                       encoding="utf-8")
-        tmp.replace(self.path)
+        with self._lock:
+            payload = {
+                "version": 1,
+                "episodeId": self.episode_id,
+                "updatedAt": time.time(),
+                "records": [r.as_dict() for r in self._records.values()],
+            }
+            tmp = self.path.with_name(
+                f"{self.path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+            )
+            try:
+                tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=1),
+                               encoding="utf-8")
+                tmp.replace(self.path)
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                raise
 
     # ---- 写入 ----------------------------------------------------------
 
@@ -357,7 +367,15 @@ class RenderCheckpoint:
         return ResumePlan(done=tuple(done), reconcile=tuple(rec),
                           todo=tuple(todo), fresh=fresh)
 
-    def reconcile_now(self, channel: Any) -> dict[str, JobState]:
+    def reconcile_now(
+        self,
+        channel: Any,
+        *,
+        fetcher: Any = None,
+        cache: Any = None,
+        catalog_hash: str = "",
+        rule_version: str = "",
+    ) -> dict[str, JobState]:
         """向服务端对账在途任务，并把结果落盘。
 
         返回 ``{job_id: 新状态}``。
@@ -395,7 +413,40 @@ class RenderCheckpoint:
                 continue
             status = str(getattr(getattr(h, "status", None), "value", ""))
             if status == "succeeded":
-                arts = tuple(_name_of(a) for a in getattr(h, "artifacts", ()))
+                raw_arts = tuple(getattr(h, "artifacts", ()))
+                arts = tuple(_name_of(a) for a in raw_arts)
+                if fetcher is not None and cache is not None:
+                    blobs: dict[str, bytes] = {}
+                    dl_err = ""
+                    for ref, nm in zip(raw_arts, arts):
+                        if not nm:
+                            dl_err = "产物缺少合法文件名"
+                            break
+                        try:
+                            blobs[nm] = fetcher(ref)
+                        except Exception as exc:              # noqa: BLE001
+                            dl_err = f"对账下载产物失败（{nm}）：{type(exc).__name__}: {exc}"
+                            break
+                    if not blobs and not dl_err:
+                        dl_err = "服务端报告完成但未返回任何产物"
+                    if dl_err:
+                        r.error = dl_err
+                        self._flush()
+                        out[r.job_id] = JobState.SUBMITTED
+                        continue
+                    try:
+                        cache.store(
+                            ir_hash=r.fingerprint or r.idempotency_key,
+                            artifacts=blobs,
+                            catalog_hash=catalog_hash,
+                            rule_version=rule_version,
+                            extra_provenance={"jobId": r.job_id, "reconciled": True},
+                        )
+                    except Exception as exc:                  # noqa: BLE001
+                        r.error = f"对账写入缓存失败：{type(exc).__name__}: {exc}"
+                        self._flush()
+                        out[r.job_id] = JobState.SUBMITTED
+                        continue
                 self.mark_succeeded(r.job_id, arts)
                 out[r.job_id] = JobState.SUCCEEDED
             elif status == "failed":

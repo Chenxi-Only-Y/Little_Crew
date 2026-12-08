@@ -67,6 +67,7 @@ ARTIFACT_TITLES: dict[str, str] = {
     "script.planning": "策划意见", "art.bible": "美术方案",
     "scene.library": "场景设定", "scene.image": "场景参考图",
     "character.sheet": "角色设定", "character.anchor_set": "角色参考",
+    "prop.image": "道具参考图",
     "continuity.report": "场记报告", "continuity.sheet": "场记设定",
     "qc.report": "质检报告", "previs.layouts": "白模布局",
     "shot.list": "镜头表", "shot.image": "镜头首帧", "lighting.plan": "灯光方案",

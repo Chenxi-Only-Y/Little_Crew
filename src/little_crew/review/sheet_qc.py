@@ -180,7 +180,11 @@ def judge(image_path: str | Path, *, client: Any = None,
         for k, _name in items:
             hit = got.get(k)
             if hit is None:
-                cur = merged.setdefault(k, {"verdict": "unclear", "reason": "模型未覆盖该项"})
+                if k not in merged:
+                    merged[k] = {"verdict": "unclear", "reason": "模型未覆盖该项"}
+                elif merged[k].get("verdict") != "fail":
+                    merged[k]["verdict"] = "unclear"
+                    merged[k]["reason"] = merged[k].get("reason") or "模型在复核轮次未覆盖该项"
                 attempt_results.append("uncovered")
                 continue
             cur = merged.setdefault(k, dict(hit))
@@ -207,7 +211,7 @@ def judge(image_path: str | Path, *, client: Any = None,
     if out["failed"]:
         out["verdict"] = "revise"
         out["claim"] = "发现硬缺陷，需修"
-    elif out["unclear"] == 0 and out["passed"] == len(items):
+    elif items and out["unclear"] == 0 and out["passed"] == len(items):
         out["verdict"] = "no_defect"
         out["claim"] = "未发现硬缺陷（不等于合格；审美/比例未判定）"
     else:

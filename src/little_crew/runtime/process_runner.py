@@ -20,11 +20,14 @@ import subprocess
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Callable, Iterator
 
 from little_crew.agent import cancellation as agent_cancellation
 
-_LOCAL = threading.local()
+_CANCEL_CHECK: ContextVar[Callable[[], bool] | None] = ContextVar(
+    "little_crew_proc_cancel_check", default=None
+)
 _GRACE_SECONDS = 3.0
 
 
@@ -33,8 +36,8 @@ class ProcessCancelled(RuntimeError):
 
 
 def bind_cancel(check: Callable[[], bool] | None) -> Any:
-    previous = (getattr(_LOCAL, "cancel", None), agent_cancellation.bind(check))
-    _LOCAL.cancel = check
+    previous = (_CANCEL_CHECK.get(), agent_cancellation.bind(check))
+    _CANCEL_CHECK.set(check)
     return previous
 
 
@@ -43,7 +46,7 @@ def restore_cancel(previous: Any) -> None:
         local_previous, agent_previous = previous
     except (TypeError, ValueError):
         local_previous, agent_previous = previous, None
-    _LOCAL.cancel = local_previous
+    _CANCEL_CHECK.set(local_previous)
     agent_cancellation.restore(agent_previous)
 
 
@@ -57,7 +60,7 @@ def cancellation(check: Callable[[], bool] | None) -> Iterator[None]:
 
 
 def _cancelled() -> bool:
-    check = getattr(_LOCAL, "cancel", None)
+    check = _CANCEL_CHECK.get()
     return bool((check and check()) or agent_cancellation.cancelled())
 
 
@@ -99,9 +102,12 @@ def run(args: Any, *, input: Any = None, capture_output: bool = False, text: boo
     """``subprocess.run`` 的兼容版本；额外支持线程内绑定的取消信号。"""
     stdout = kwargs.pop("stdout", subprocess.PIPE if capture_output else None)
     stderr = kwargs.pop("stderr", subprocess.PIPE if capture_output else None)
-    process = subprocess.Popen(args, stdin=stdin if stdin is not None else (subprocess.PIPE if input is not None else None),
-                               stdout=stdout, stderr=stderr, cwd=cwd, env=env,
-                               text=text, **_popen_options(), **kwargs)
+    process = subprocess.Popen(
+        args,
+        stdin=stdin if stdin is not None else (subprocess.PIPE if input is not None else subprocess.DEVNULL),
+        stdout=stdout, stderr=stderr, cwd=cwd, env=env,
+        text=text, **_popen_options(), **kwargs,
+    )
     deadline = None if timeout is None else time.monotonic() + float(timeout)
     out: Any = None
     err: Any = None

@@ -241,6 +241,10 @@ def _is_enum_decl(type_decl: Any) -> tuple[bool, tuple[str, ...] | None]:
     if isinstance(head, (list, tuple)):
         return True, tuple(str(v) for v in head)
     if isinstance(head, str) and head.upper() in _ENUM_TYPE_TOKENS:
+        if len(type_decl) >= 2 and isinstance(type_decl[1], Mapping):
+            opts = type_decl[1].get("options")
+            if isinstance(opts, (list, tuple)):
+                return True, tuple(str(v) for v in opts)
         return True, None
     return False, None
 
@@ -545,9 +549,12 @@ class CapabilityMatrix:
                         remedy=req.port_aliases.get(pname, "") or "检查节点版本是否匹配",
                     ))
                     continue
-                if want_type and p.dtype != want_type and p.dtype != "COMBO":
+                if want_type and p.dtype != want_type and not (
+                    p.dtype == "COMBO" and want_type.upper() not in LINK_PORT_DTYPES
+                ):
                     drifts.append(Drift(
-                        kind=DriftKind.PORT_TYPE_CHANGED, severity=Severity.BLOCKER,
+                        kind=DriftKind.PORT_TYPE_CHANGED,
+                        severity=Severity.BLOCKER if req.required else Severity.WARNING,
                         class_type=ct, port=pname,
                         detail=f"端口 {ct}.{pname} 类型不符",
                         expected=want_type, observed=p.dtype,
@@ -586,7 +593,8 @@ class CapabilityMatrix:
                 actual = self.enum_values(ct, pname)
                 if actual is None:
                     drifts.append(Drift(
-                        kind=DriftKind.PORT_MISSING, severity=Severity.BLOCKER,
+                        kind=DriftKind.PORT_MISSING,
+                        severity=Severity.BLOCKER if req.required else Severity.WARNING,
                         class_type=ct, port=pname,
                         detail=f"节点 {ct} 上不存在文件型输入 {pname}，无法校验模型文件是否在位",
                         remedy="检查该自定义节点版本；文件型输入名可能已变更",
@@ -595,7 +603,8 @@ class CapabilityMatrix:
                 for val in wanted:
                     if val not in actual:
                         drifts.append(Drift(
-                            kind=DriftKind.FILE_MISSING, severity=Severity.BLOCKER,
+                            kind=DriftKind.FILE_MISSING,
+                            severity=Severity.BLOCKER,
                             class_type=ct, port=pname,
                             detail=f"模型文件不在目标环境：{ct}.{pname} = {val!r}",
                             expected=val, observed=list(actual)[:8],
@@ -619,6 +628,12 @@ class CapabilityMatrix:
                     remedy="确认自定义节点包是否被卸载",
                 ))
                 continue
+            if not old.deprecated and new.deprecated:
+                drifts.append(Drift(
+                    kind=DriftKind.NODE_DEPRECATED, severity=Severity.WARNING,
+                    class_type=ct, detail=f"节点 {ct} 相对基线已被标记废弃",
+                    remedy="迁移到官方推荐的替代节点",
+                ))
             for pname in sorted(set(old.inputs_required) | set(old.inputs_optional)):
                 op = old.port(pname)
                 np_ = new.port(pname)
@@ -629,20 +644,41 @@ class CapabilityMatrix:
                         detail=f"端口 {ct}.{pname} 在基线中存在，现已消失",
                         remedy="检查该自定义节点是否降级",
                     ))
-                elif op and np_ and op.dtype != np_.dtype:
-                    drifts.append(Drift(
-                        kind=DriftKind.PORT_TYPE_CHANGED, severity=Severity.WARNING,
-                        class_type=ct, port=pname,
-                        detail=f"端口 {ct}.{pname} 类型由 {op.dtype} 变为 {np_.dtype}",
-                        expected=op.dtype, observed=np_.dtype,
-                        remedy="端口类型变化意味着工作流语义可能已变，需复核规则表",
-                    ))
+                else:
+                    if op and op.dtype != np_.dtype:
+                        drifts.append(Drift(
+                            kind=DriftKind.PORT_TYPE_CHANGED, severity=Severity.WARNING,
+                            class_type=ct, port=pname,
+                            detail=f"端口 {ct}.{pname} 类型由 {op.dtype} 变为 {np_.dtype}",
+                            expected=op.dtype, observed=np_.dtype,
+                            remedy="端口类型变化意味着工作流语义可能已变，需复核规则表",
+                        ))
+                    if op and not op.required and np_.required:
+                        drifts.append(Drift(
+                            kind=DriftKind.PORT_TYPE_CHANGED, severity=Severity.WARNING,
+                            class_type=ct, port=pname,
+                            detail=f"端口 {ct}.{pname} 由 optional 升级为 required",
+                            expected="optional", observed="required",
+                            remedy="需确认编译规则是否已显式提供该必填参数",
+                        ))
+                    if op and op.enum_values is not None and np_.enum_values is not None:
+                        removed = sorted(set(op.enum_values) - set(np_.enum_values))
+                        if removed:
+                            drifts.append(Drift(
+                                kind=DriftKind.ENUM_VALUE_MISSING, severity=Severity.WARNING,
+                                class_type=ct, port=pname,
+                                detail=f"端口 {ct}.{pname} 枚举值缩减，缺失 {removed[:8]}",
+                                expected=removed[0], observed=list(np_.enum_values)[:8],
+                                remedy="确认节点包或模型目录是否变化",
+                            ))
             for pname in sorted(set(new.inputs_required) | set(new.inputs_optional)):
                 if not old.has_port(pname):
+                    is_req_no_dflt = (pname in new.inputs_required and new.inputs_required[pname].default is None)
                     drifts.append(Drift(
-                        kind=DriftKind.PORT_ADDED, severity=Severity.INFO,
+                        kind=DriftKind.PORT_ADDED,
+                        severity=Severity.WARNING if is_req_no_dflt else Severity.INFO,
                         class_type=ct, port=pname,
-                        detail=f"端口 {ct}.{pname} 为新增",
+                        detail=f"端口 {ct}.{pname} 为新增" + ("（必填且无默认值）" if is_req_no_dflt else ""),
                     ))
             if len(old.outputs) != len(new.outputs):
                 drifts.append(Drift(
@@ -651,6 +687,14 @@ class CapabilityMatrix:
                     detail=f"输出数量由 {len(old.outputs)} 变为 {len(new.outputs)}",
                     expected=len(old.outputs), observed=len(new.outputs),
                     remedy="输出索引可能已变化，编译规则中的 outputIndex 需重新映射",
+                ))
+            elif old.outputs != new.outputs:
+                drifts.append(Drift(
+                    kind=DriftKind.PORT_TYPE_CHANGED, severity=Severity.BLOCKER,
+                    class_type=ct,
+                    detail=f"输出类型或顺序由 {old.outputs} 变为 {new.outputs}",
+                    expected=list(old.outputs), observed=list(new.outputs),
+                    remedy="输出索引类型已变，需重新校验编译规则映射",
                 ))
 
             # 缓存失效钩子的变化：直接改变缓存键的计算方式，属于 ABI 变化

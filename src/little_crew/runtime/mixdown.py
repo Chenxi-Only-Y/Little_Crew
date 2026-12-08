@@ -166,17 +166,30 @@ def build(rows, out_wav, *, ffmpeg: str = "ffmpeg", ambient: bool = True,
                              target_lufs=target_lufs, target_tp=target_tp)
         if not _ap.get("ok"):
             # 归一失败不能把成片搞没：**先**把临时文件复制成最终产物（未归一的），
-            # 再删临时文件；顺序反了就等于把成片删了（写这段时差点犯）。
-            try:
-                import shutil as _sh
+            # 复制失败则保留 _render_path 并明确返回 ok=False，绝不删唯一产物。
+            import shutil as _sh
 
+            try:
                 _sh.copyfile(str(_render_path), str(out_wav))
-            except Exception:                                # noqa: BLE001
-                pass
+            except Exception as copy_err:                     # noqa: BLE001
+                return {
+                    "ok": False, "seconds": 0.0,
+                    "error": f"响度归一失败且兜底复制失败: {type(copy_err).__name__}: {copy_err}",
+                    "peakDb": 0.0, "skipped": skipped, "command": " ".join(cmd),
+                }
+        out_file = Path(str(out_wav))
+        if not out_file.is_file() or out_file.stat().st_size == 0:
+            return {
+                "ok": False, "seconds": 0.0,
+                "error": "混流输出文件缺失或为空",
+                "peakDb": 0.0, "skipped": skipped, "command": " ".join(cmd),
+            }
         try:
             Path(str(_render_path)).unlink(missing_ok=True)
-        except Exception:                                    # noqa: BLE001
-            pass
+        except OSError as rm_err:
+            import sys as _sys_mx
+
+            _sys_mx.stderr.write(f"[mixdown] cleanup preloud failed: {rm_err}\n")
         _loud_info = {"twoPass": True, "measure": _meas, "applyOk": bool(_ap.get("ok"))}
     else:
         _loud_info = {"twoPass": False}

@@ -41,7 +41,7 @@ type GraphNode = Node<{
 type CanvasProps = {
   getFitPadding: () => FitViewOptions["padding"];
   board: Board;
-  display: ReturnType<typeof groupWorkflow>;
+  display?: ReturnType<typeof groupWorkflow>;
   selected: string | null;
   onSelect: (id: string | null) => void;
   onOpenArtifact?: (id: string) => void;
@@ -263,9 +263,13 @@ function isCanvasBackground(target: EventTarget | null) {
     !target.closest(".react-flow__node, .react-flow__edge, .react-flow__panel");
 }
 
-function Canvas({ board, display, selected, onSelect, onOpenArtifact, onRenameArtifact, selectedDetail, runningNodeId, runningNodeIds, engineActions, highlights, getFitPadding,
+function Canvas({ board, display: providedDisplay, selected, onSelect, onOpenArtifact, onRenameArtifact, selectedDetail, runningNodeId, runningNodeIds, engineActions, highlights, getFitPadding,
   composer, history: boardHistory, historyDisabled, connectionError, onConnectCards, onRemoveLinks,
   readOnly, allowConnections, allowLinkRemoval, onTogglePlan, onCreateAt, onMoveNode, createdNodeId, fitRevision, focusRequest, pickingReference, onAddDownstream, emptyHint }: CanvasProps) {
+  const display = useMemo<ReturnType<typeof groupWorkflow>>(() => providedDisplay ?? {
+    cards: new Map(), nodeId: (id: string) => id, sections: board.sections, edges: board.edges,
+    replacedBy: new Map(), inferredLinks: new Map(), items: board.items,
+  }, [providedDisplay, board]);
   const layoutHistory = useCanvasHistory(board.id);
   const history = boardHistory ?? layoutHistory;
   const canConnect = !readOnly || !!allowConnections;

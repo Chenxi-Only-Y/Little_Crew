@@ -1,6 +1,7 @@
 """道具设计师在画布交付可复用的单件道具参考图。"""
 
 from little_crew.agent.crew_spec import AgentSpec, Department, ExecutionKind, Stage
+from little_crew.agent.protocol import CallResult
 
 
 SPEC = AgentSpec(
@@ -10,6 +11,22 @@ SPEC = AgentSpec(
     prompt_template="crew.prop_designer.v2",
     real_world_duty="为剧情中的独立道具确定造型、材质和使用状态，交付可复用的参考图。",
 )
+
+
+class PropDesigner:
+    def __init__(self, render=None):
+        self.render = render
+
+    def __call__(self, *, envelope, runtime=None) -> CallResult:
+        if self.render is None:
+            return CallResult.fail("F-CONFIG", "道具设计师需要图像渲染通道")
+        brief = envelope.payload.get("script.final") or envelope.payload.get("prop.brief")
+        if brief is None:
+            return CallResult.fail("F-INPUT", "道具设计师需要剧本或道具说明")
+        return CallResult.success({"prop.image": self.render(brief)})
+
+
+IMPLEMENTATIONS = {"render": PropDesigner}
 
 
 REFERENCE_TEMPLATE = """你是美术组的道具设计师，交付一张可供美术、道具和建模团队使用的单件道具资产设定板。

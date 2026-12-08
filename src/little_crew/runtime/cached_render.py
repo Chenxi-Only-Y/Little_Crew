@@ -190,7 +190,14 @@ def artifact_fetcher_for(channel: Any, timeout_s: int = 120) -> Callable[[Any], 
     """
     import urllib.request
 
-    endpoint = str(getattr(channel, "endpoint", "") or "").rstrip("/")
+    endpoint = str(
+        getattr(channel, "endpoint", "")
+        or getattr(getattr(channel, "backend", None), "endpoint", "")
+        or ""
+    ).rstrip("/")
+    backend = getattr(channel, "backend", None)
+    insecure = bool(getattr(backend, "insecure_tls", False)) if backend else False
+    ua = str(getattr(backend, "user_agent", "") or "").strip() if backend else ""
 
     def fetch(ref: Any) -> bytes:
         uri = str(getattr(ref, "uri", "") or "")
@@ -202,7 +209,9 @@ def artifact_fetcher_for(channel: Any, timeout_s: int = 120) -> Callable[[Any], 
         if not uri.startswith(("http://", "https://", "/")) and _P(uri).is_file():
             return _P(uri).read_bytes()
         url = uri if uri.startswith(("http://", "https://")) else endpoint + uri
-        with _net.urlopen(url, timeout=timeout_s) as resp:
+        headers = {"User-Agent": ua} if ua else {}
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with _net.urlopen(req, timeout=timeout_s, insecure=insecure) as resp:
             return resp.read()
 
     return fetch
@@ -234,6 +243,7 @@ class CachingRenderer:
         self.cache = cache
         self.enabled = bool(enabled)
         self.tier2_enabled = bool(tier2_enabled)
+        self._custom_fetcher = fetcher
         self.fetcher = fetcher or artifact_fetcher_for(session.channel)
         #: 可选的持久检查点（:class:`RenderCheckpoint`）。
         #:
@@ -292,13 +302,18 @@ class CachingRenderer:
 
         # ---- 3) 磁盘缓存 ----
         #
-        # T1 键需要 catalogHash 与 ruleVersion，而它们只有**编译后**才知道。
-        # 因此这里先用 T2 键（只含 irHash）探测 —— 若命中，
-        # 就完全跳过编译与提交。
-        probe = self.cache.lookup(ir_hash=ir_hash, allow_t2=False
-                                  if not self.tier2_enabled else True)
-        # 注意：allow_t2=False 时 lookup 只会查 T1，而这里没有 T1 键 ——
-        # 所以关闭 T2 等于"只信进程内索引"，这是刻意的语义。
+        # 从 compiler 取当前环境的 catalogHash 与 ruleVersion，
+        # 使关闭 tier2_enabled 时 T1 磁盘精确缓存仍可跨进程命中。
+        comp = getattr(self.session, "compiler", None)
+        cat_fn = getattr(getattr(comp, "matrix", None), "catalog_hash", None)
+        cat_hash = cat_fn() if callable(cat_fn) else None
+        rule_ver = getattr(getattr(comp, "rules", None), "version", None)
+        probe = self.cache.lookup(
+            ir_hash=ir_hash,
+            catalog_hash=cat_hash,
+            rule_version=rule_ver,
+            allow_t2=bool(self.tier2_enabled),
+        )
         if probe.hit and probe.entry is not None:
             try:
                 arts = self.cache.read_artifacts(probe)
@@ -331,7 +346,9 @@ class CachingRenderer:
                        fingerprint=ir_hash or gid,
                        engine=str(getattr(self.session.channel, "endpoint", "")))
 
-        out = self.session.render(ir, **kw)
+        out = self.session.render(
+            ir, on_submitted=lambda h: self._ck_submitted(gid, h), **kw
+        )
         dt = time.perf_counter() - t0
         self._ck_settle(gid, out)
         # 记**实耗**与 ComfyUI 自身的命中（审计 M-12 / M-13）——
@@ -438,6 +455,19 @@ class CachingRenderer:
             # 会表现为"续跑信息莫名缺失"，而日志里一个字都没有。
             self.checkpoint_errors.append(f"begin: {type(exc).__name__}: {exc}")
 
+    def _ck_submitted(self, job_id: str, handle: Any) -> None:
+        """拿到 channel_id 立刻落 SUBMITTED（在轮询之前，防止崩后重提）。"""
+        ck = self.checkpoint
+        if ck is None or not job_id:
+            return
+        cid = str(getattr(handle, "channel_id", "") or "")
+        if not cid:
+            return
+        try:
+            ck.mark_submitted(job_id, cid)
+        except Exception as exc:                              # noqa: BLE001
+            self.checkpoint_errors.append(f"submitted: {type(exc).__name__}: {exc}")
+
     def _ck_settle(self, job_id: str, out: RenderOutcome) -> None:
         """按结果把检查点落到**最保守**的状态。
 
@@ -453,13 +483,16 @@ class CachingRenderer:
             return
         try:
             h = out.handle
+            rec = ck.get(job_id) if hasattr(ck, "get") else None
             if out.ok:
                 if h is not None and h.channel_id:
-                    ck.mark_submitted(job_id, h.channel_id)
+                    if rec is None or rec.channel_id != str(h.channel_id) or str(getattr(rec.state, "value", "")) == "pending":
+                        ck.mark_submitted(job_id, h.channel_id)
                 return
             if h is not None and h.channel_id:
                 # 先记 id：`reconcile` 只能按服务端任务 id 查
-                ck.mark_submitted(job_id, h.channel_id)
+                if rec is None or rec.channel_id != str(h.channel_id) or str(getattr(rec.state, "value", "")) == "pending":
+                    ck.mark_submitted(job_id, h.channel_id)
             if out.maybe_running:
                 # ⚠️ **绝不能记 FAILED**：那在 `plan()` 里等于"可安全重提"，
                 # 而任务很可能还在服务端跑（超时只是我们等够了）。
@@ -552,7 +585,9 @@ class CachingRenderer:
                                 artifacts=arts, reason="进程内索引命中",
                                 seconds=time.perf_counter() - t0)
 
-        probe = self.cache.lookup(ir_hash=key, allow_t2=self.tier2_enabled)
+        probe = self.cache.lookup(
+            ir_hash=key, catalog_hash="", rule_version="", allow_t2=self.tier2_enabled
+        )
         if probe.hit and probe.entry is not None:
             try:
                 arts = self.cache.read_artifacts(probe)
@@ -581,8 +616,12 @@ class CachingRenderer:
         # `HttpChannel` 构造时锁死了 `backend`，不换会话就会出现
         # "用图像通道请求视频接口" —— 报 `response_path='data.0.url'`。
         # 用 `with_backend` 整份换，避免"提交换对了、轮询没换"的半对状态。
-        out = self.session.with_backend(backend).render_http(
-            values, backend=backend, job_id=job_id, provenance=provenance)
+        sess_b = self.session.with_backend(backend)
+        out = sess_b.render_http(
+            values, backend=backend, job_id=job_id, provenance=provenance,
+            on_submitted=lambda h: self._ck_submitted(job_id, h),
+        )
+        fetcher = self._custom_fetcher or artifact_fetcher_for(sess_b.channel)
         dt = time.perf_counter() - t0
 
         # ---- 落账：**先判"是否可能还在跑"，再决定记什么**（审计 H-11）----
@@ -601,7 +640,7 @@ class CachingRenderer:
         for ref in out.artifacts:
             try:
                 nm = _name_of(ref)
-                blob = self.fetcher(ref)
+                blob = fetcher(ref)
             except Exception as exc:                          # noqa: BLE001
                 return CacheOutcome(
                     graph_id=job_id, ok=False,

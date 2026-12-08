@@ -197,11 +197,13 @@ class ComfyChannel:
         if not job.graph:
             raise ChannelError("F-SUBMIT-VALID", "ComfyUI 任务缺少 graph 字段")
 
-        # R1：同一幂等键已提交过则返回既有句柄（避免浪费 GPU 时间）
+        # R1：同一幂等键已提交且未被拒绝/取消过则返回既有句柄（避免浪费 GPU 时间）
         if job.idempotency_key in self._by_key:
             pid = self._by_key[job.idempotency_key]
             existing = self._by_prompt.get(pid)
-            if existing is not None:
+            if existing is not None and existing.status not in (
+                JobStatus.FAILED, JobStatus.CANCELLED
+            ):
                 return existing
 
         ok, why = self.available()
@@ -364,6 +366,9 @@ class ComfyChannel:
 
                 ev = _parse_event(raw)
                 if ev is not None:
+                    ev_pid = ev.data.get("prompt_id") if isinstance(ev.data, Mapping) else None
+                    if ev_pid and handle.channel_id and str(ev_pid) != str(handle.channel_id):
+                        continue
                     idle = 0
                     if ev.type == CACHE_HIT_MESSAGE:
                         nodes = ev.data.get("nodes") or []
@@ -435,16 +440,35 @@ class ComfyChannel:
     # ---- R2 中断 -------------------------------------------------------
 
     def cancel(self, handle: JobHandle) -> None:
-        """先尝试从队列删除；若已在执行则发中断。"""
-        try:
-            self._post_json("/queue", {"delete": [handle.channel_id]}, timeout=15)
-        except ChannelError:
-            pass
-        try:
-            self._post_json("/interrupt", {}, timeout=15)
-        except ChannelError as e:
-            raise ChannelError("F-EXEC-COMFY",
-                               f"中断失败: {e.message}", retryable=True) from e
+        """先尝试从队列删除；仅当任务确认在执行队列中时才发 /interrupt。"""
+        cid = str(getattr(handle, "channel_id", "") or "")
+        in_running = None
+        if cid:
+            try:
+                q = self._get_json("/queue", timeout=15)
+                if isinstance(q, Mapping):
+                    running_rows = q.get("queue_running") or ()
+                    in_running = any(
+                        isinstance(row, (list, tuple)) and len(row) > 1 and str(row[1]) == cid
+                        for row in running_rows
+                    )
+            except ChannelError:
+                in_running = None
+        if cid:
+            try:
+                self._post_json("/queue", {"delete": [cid]}, timeout=15)
+            except ChannelError:
+                pass
+        should_interrupt = (
+            in_running is True
+            or (in_running is None and getattr(handle, "status", None) is JobStatus.RUNNING)
+        )
+        if should_interrupt:
+            try:
+                self._post_json("/interrupt", {}, timeout=15)
+            except ChannelError as e:
+                raise ChannelError("F-EXEC-COMFY",
+                                   f"中断失败: {e.message}", retryable=True) from e
         handle.status = JobStatus.CANCELLED
 
     # ---- R3 对账 -------------------------------------------------------
@@ -477,7 +501,7 @@ class ComfyChannel:
             return {}
 
         out: dict[str, JobHandle] = {}
-        hist = self._get_json("/history")          # 查询失败 -> 抛出，交给调用方
+        hist = self._get_json("/history", timeout=self.poll_timeout_s)          # 查询失败 -> 抛出，交给调用方
         if not isinstance(hist, dict):
             raise ChannelError(
                 "F-EXEC-COMFY",
@@ -615,12 +639,17 @@ class _WebSocket:
         host = u.hostname or "127.0.0.1"
         port = u.port or (443 if u.scheme == "https" else 80)
         self.timeout = timeout
+        self._buf = bytearray()
         try:
             self.sock = socket.create_connection((host, port), timeout=timeout)
         except OSError as e:
             raise ChannelError("F-SUBMIT-COMFY",
                                f"无法连接 WS {host}:{port}: {e}", retryable=True) from e
-        self._handshake(host, port, path)
+        try:
+            self._handshake(host, port, path)
+        except Exception:
+            self.close()
+            raise
 
     def _handshake(self, host: str, port: int, path: str) -> None:
         key = base64.b64encode(os.urandom(16)).decode("ascii")
@@ -640,7 +669,10 @@ class _WebSocket:
             if not chunk:
                 raise ChannelError("F-SUBMIT-COMFY", "WS 握手期间连接被关闭")
             buf += chunk
-        head = buf.split(b"\r\n\r\n", 1)[0].decode("latin-1")
+        head_bytes, rest = buf.split(b"\r\n\r\n", 1)
+        if rest:
+            self._buf.extend(rest)
+        head = head_bytes.decode("latin-1")
         if "101" not in head.split("\r\n")[0]:
             raise ChannelError("F-SUBMIT-COMFY",
                                f"WS 握手被拒: {head.splitlines()[0] if head else '空响应'}")
@@ -658,10 +690,14 @@ class _WebSocket:
                 if remain <= 0:
                     return
                 self.sock.settimeout(min(remain, 5.0))
+            in_frame_before = bool(self._buf)
             try:
                 frame = self._read_frame()
             except (socket.timeout, TimeoutError):
-                continue          # 无消息不是错误，继续等
+                # 仅当尚未开始读当前帧时允许继续等；半帧超时会错位，安全退出交回轮询
+                if in_frame_before or getattr(self, "_partial_frame", False):
+                    return
+                continue
             except OSError:
                 return
             if frame is None:
@@ -678,9 +714,11 @@ class _WebSocket:
             # 0x0 续帧：本实现不支持分片，忽略（ComfyUI 的事件都很短）
 
     def _read_frame(self) -> tuple[int, bytes] | None:
+        self._partial_frame = False
         hdr = self._recv_exact(2)
         if hdr is None:
             return None
+        self._partial_frame = True
         b1, b2 = hdr[0], hdr[1]
         opcode = b1 & 0x0F
         masked = bool(b2 & 0x80)
@@ -703,6 +741,7 @@ class _WebSocket:
             return None
         if mask:
             data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        self._partial_frame = False
         return opcode, data
 
     def _send_pong(self, payload: bytes) -> None:
@@ -714,13 +753,14 @@ class _WebSocket:
             pass
 
     def _recv_exact(self, n: int) -> bytes | None:
-        buf = b""
-        while len(buf) < n:
-            chunk = self.sock.recv(n - len(buf))
+        while len(self._buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self._buf)))
             if not chunk:
                 return None
-            buf += chunk
-        return buf
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
 
     def close(self) -> None:
         try:

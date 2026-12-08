@@ -218,18 +218,44 @@ class DashScopeClient:
 
     def poll(self, task_id: str, *, timeout_s: float = 1200,
              interval_s: float = 15.0, on_progress: Any = None) -> dict:
+        from little_crew.agent import cancellation as _canc
+
         t0 = time.time()
         last: dict = {}
+        consec_err = 0
         while time.time() - t0 < timeout_s:
-            time.sleep(max(2.0, float(interval_s)))
-            st, obj = _req(f"{self.base}/tasks/{task_id}", key=self.key, timeout=60)
+            if _canc.cancelled():
+                return {**last, "output": {"task_status": "CANCELED"},
+                        "error": "任务已取消"}
+            time.sleep(min(1.0, max(0.2, float(interval_s))) if interval_s > 1.0 else float(interval_s))
+            # 分段睡眠以便更快响应取消，累计睡满 interval_s
+            waited = 1.0 if interval_s > 1.0 else float(interval_s)
+            while waited < float(interval_s) and time.time() - t0 < timeout_s:
+                if _canc.cancelled():
+                    return {**last, "output": {"task_status": "CANCELED"},
+                            "error": "任务已取消"}
+                step = min(1.0, float(interval_s) - waited)
+                time.sleep(step)
+                waited += step
+            if _canc.cancelled():
+                return {**last, "output": {"task_status": "CANCELED"},
+                        "error": "任务已取消"}
+            try:
+                st, obj = _req(f"{self.base}/tasks/{task_id}", key=self.key, timeout=60)
+                consec_err = 0
+            except Exception as exc:                              # noqa: BLE001
+                consec_err += 1
+                if consec_err >= 3:
+                    raise
+                last = {"output": {"task_status": "UNKNOWN"}, "pollError": str(exc)}
+                continue
             last = obj
             status = str((obj.get("output") or {}).get("task_status") or "").upper()
             if on_progress:
                 try:
                     on_progress(st, status)
-                except Exception:                             # noqa: BLE001
-                    pass
+                except Exception as cb_err:                   # noqa: BLE001
+                    sys.stderr.write(f"[lipsync] progress callback error: {cb_err}\n")
             if status in ("SUCCEEDED", "FAILED", "CANCELED", "UNKNOWN"):
                 return obj
         return last
@@ -298,19 +324,44 @@ def synth(image: str | pathlib.Path, audio: str | pathlib.Path, *,
         img_url = cli.upload_file(GEN_MODEL, img)
         aud_url = cli.upload_file(GEN_MODEL, aud)
         rep["imageUrl"], rep["audioUrl"] = img_url, aud_url
-        # 3) 建任务
-        task = cli.create_task(img_url, aud_url, resolution=res, style=style)
-        rep["createTaskHttp"] = task.get("_http")
-        tid = str(((task.get("output") or {}).get("task_id")) or "")
-        rep["taskId"] = tid
+        # 3) 建任务（先查挂起 sidecar 续跑，避免重试重复建任务双扣费）
+        task_sidecar = dst.with_suffix(".task.json")
+        tid = ""
+        if task_sidecar.is_file():
+            try:
+                saved_task = json.loads(task_sidecar.read_text(encoding="utf-8"))
+                if (
+                    isinstance(saved_task, dict)
+                    and saved_task.get("taskId")
+                    and saved_task.get("image") == str(img)
+                    and saved_task.get("audio") == str(aud)
+                ):
+                    tid = str(saved_task["taskId"])
+            except Exception:                                 # noqa: BLE001
+                tid = ""
         if not tid:
-            return {**rep, "ok": False, "error": "建任务失败（无 task_id）",
-                    "detail": task}
+            task = cli.create_task(img_url, aud_url, resolution=res, style=style)
+            rep["createTaskHttp"] = task.get("_http")
+            tid = str(((task.get("output") or {}).get("task_id")) or "")
+            if not tid:
+                return {**rep, "ok": False, "error": "建任务失败（无 task_id）",
+                        "detail": task}
+            try:
+                task_sidecar.parent.mkdir(parents=True, exist_ok=True)
+                task_sidecar.write_text(
+                    json.dumps({"taskId": tid, "image": str(img), "audio": str(aud)}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            except OSError as io_err:
+                sys.stderr.write(f"[lipsync] failed to write task sidecar: {io_err}\n")
+        rep["taskId"] = tid
         # 4) 轮询
         done = cli.poll(tid, timeout_s=timeout_s, interval_s=poll_s,
                         on_progress=on_progress)
         status = str((done.get("output") or {}).get("task_status") or "").upper()
         rep["taskStatus"] = status
+        if status in ("SUCCEEDED", "FAILED", "CANCELED"):
+            task_sidecar.unlink(missing_ok=True)
         if status != "SUCCEEDED":
             return {**rep, "ok": False,
                     "error": f"任务未成功：{status or '未知'}",
@@ -356,7 +407,7 @@ def _ffmpeg_path() -> str:
     try:
         from little_crew.config import env_value
 
-        return str(env_value("FFMPEG", "") or "") or "ffmpeg"
+        return str(env_value("FFMPEG_BIN", "") or env_value("FFMPEG", "") or "") or "ffmpeg"
     except Exception:                                         # noqa: BLE001
         return "ffmpeg"
 
@@ -391,7 +442,15 @@ def fit_duration(video, seconds: float, *, out: str = "") -> dict:
     if not src.is_file():
         return {"ok": False, "before": 0.0, "after": 0.0,
                 "error": "文件不存在"}
+    if before <= 0:
+        return {"ok": False, "before": before, "after": 0.0,
+                "error": "无法读取原视频时长（ffprobe 失败）"}
     if abs(before - target) < FIT_EPSILON:
+        if dst.resolve() != src.resolve():
+            import shutil
+
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, dst)
         return {"ok": True, "before": before, "after": before,
                 "method": "noop"}
     ff = _ffmpeg_path()

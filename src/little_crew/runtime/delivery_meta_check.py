@@ -113,6 +113,7 @@ def main() -> int:
         d = Path(td)
         mp4 = d / "master.mp4"
         made = _tiny_mp4(mp4, ff) if has_ff else False
+        from little_crew.agent.compliance_audit import audit as _audit
         if made:
             ok_inj = dm.inject_mp4_metadata(mp4, comment="AI-generated; test")
             check("C1 ★★★ 注入成功", ok_inj, "")
@@ -133,8 +134,6 @@ def main() -> int:
                   and (d / "delivery" / "sources.json").is_file(), "")
             check("C5 ★★★ 署名写进 credits（授权要求文本）",
                   "MiniMax H3" in str(meta.get("credits")), str(meta.get("credits")))
-            from little_crew.agent.compliance_audit import audit as _audit
-
             rep = _audit(models_used=["minimax-h3"],
                          delivery=dict(meta), commercial=True)
             check("C6 ★★★ 喂给合规官后交付腿通过（标识/署名/登记齐）",

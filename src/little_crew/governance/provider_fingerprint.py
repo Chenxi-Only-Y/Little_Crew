@@ -28,13 +28,15 @@
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import threading
 import time
 
-#: 全局记录器（进程内累积，episode 结束时落盘）
+#: 全局记录器（进程内累积，带上限以防长驻服务无界增长）
 _LOCK = threading.Lock()
 _RECORDS: list[dict] = []
+MAX_RECORDS = 2000
 
 
 def _hash(text: str) -> str:
@@ -59,9 +61,12 @@ def make(*, kind: str, provider: str = "", model: str = "",
 
 def note(record: dict) -> dict:
     """记一条（线程安全）。返回该条。"""
+    stored = copy.deepcopy(record)
     with _LOCK:
-        _RECORDS.append(dict(record))
-    return record
+        _RECORDS.append(stored)
+        if len(_RECORDS) > MAX_RECORDS:
+            del _RECORDS[: len(_RECORDS) - MAX_RECORDS]
+    return copy.deepcopy(stored)
 
 
 def note_reply(*, kind: str, provider: str = "", model: str = "",
@@ -74,7 +79,7 @@ def note_reply(*, kind: str, provider: str = "", model: str = "",
 
 def taken() -> list[dict]:
     with _LOCK:
-        return [dict(x) for x in _RECORDS]
+        return [copy.deepcopy(x) for x in _RECORDS]
 
 
 def reset() -> None:

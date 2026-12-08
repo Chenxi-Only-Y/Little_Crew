@@ -31,10 +31,10 @@ TIMEOUT_S = 10.0
 _PS = r"""
 Add-Type -AssemblyName System.Speech
 $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
-$v = '{voice}'
+$v = $env:LC_SAPI_VOICE
 if ($v) { try { $s.SelectVoice($v) } catch { Write-Error "voice-missing:$v"; exit 3 } }
-$s.Rate = {rate}
-$s.SetOutputToWaveFile('{out}')
+$s.Rate = [int]$env:LC_SAPI_RATE
+$s.SetOutputToWaveFile($env:LC_SAPI_OUT)
 $s.Speak([Console]::In.ReadToEnd())
 $s.Dispose()
 """
@@ -46,6 +46,8 @@ def synth(text: str, out_wav, *, voice: str = "", rate: int = 0,
 
     `seconds` 用 `wave` 读帧数算出来 —— **不信任任何"应该有多长"的猜测**。
     """
+    import os
+
     text = str(text or "").strip()
     if not text:
         return {"ok": False, "seconds": 0.0, "voice": voice,
@@ -53,14 +55,17 @@ def synth(text: str, out_wav, *, voice: str = "", rate: int = 0,
     out = Path(str(out_wav))
     out.parent.mkdir(parents=True, exist_ok=True)
     r = max(-10, min(10, int(rate or 0)))
-    script = _PS.replace("{voice}", str(voice or "").replace("'", "''")) \
-                .replace("{rate}", str(r)) \
-                .replace("{out}", str(out).replace("'", "''"))
+    env = {
+        **os.environ,
+        "LC_SAPI_VOICE": str(voice or ""),
+        "LC_SAPI_RATE": str(r),
+        "LC_SAPI_OUT": str(out),
+    }
     try:
         p = process_runner.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            input=text, capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=timeout)
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", _PS],
+            input=text, env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         return {"ok": False, "seconds": 0.0, "voice": voice,
                 "error": f"timeout({timeout}s)", "bytes": 0}

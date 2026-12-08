@@ -44,6 +44,56 @@ __all__ = ["RunState", "RunRegistry", "ApiServer", "serve"]
 #: 放行任意字符串等于把那三处都交给调用方决定。
 _EPISODE_ID = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
+_SCRIPT_ARTIFACT_EXTS = frozenset({".html", ".htm", ".svg", ".xml", ".js", ".mjs", ".xhtml"})
+_SENSITIVE_DIR_NAMES = frozenset({".git", ".ssh", ".gnupg", ".aws", ".kube", ".docker"})
+
+
+def _apply_episode_params(body: Mapping[str, Any], *, prevalidated: bool = False) -> tuple[dict[str, Any], list[str]]:
+    out = dict(body)
+    if out.get("params") is None:
+        return out, []
+    from little_crew.runtime.role_params import (
+        crew_defaults as _params_crew,
+        to_episode_body as _params_body,
+        validate as _params_validate,
+    )
+
+    if prevalidated and isinstance(out.get("params"), Mapping):
+        clean = dict(out["params"])
+    else:
+        clean, errors = _params_validate(out.get("params"))
+        if errors:
+            return out, list(errors)
+    crew_patch = _params_crew(clean)
+    existing_crew = {
+        str(k): dict(v)
+        for k, v in (out.get("crewLlm") or {}).items()
+        if isinstance(v, Mapping)
+    }
+    if crew_patch:
+        merged_crew = {**existing_crew}
+        for role, values in crew_patch.items():
+            merged_crew[role] = {**values, **(existing_crew.get(role) or {})}
+        out["crewLlm"] = merged_crew
+    elif existing_crew:
+        out["crewLlm"] = existing_crew
+    return {**_params_body(clean), **out, "params": clean}, []
+
+
+def _is_sensitive_script_path(raw_path: Path, resolved: Path) -> bool:
+    if raw_path.is_symlink() or resolved.name.startswith("."):
+        return True
+    if any(part.lower() in _SENSITIVE_DIR_NAMES or part.lower().startswith(".env") for part in resolved.parts):
+        return True
+    from little_crew.config import env_path, repo_root, secrets_path
+
+    protected = [env_path().resolve(), secrets_path().resolve(), (repo_root() / "config").resolve()]
+    custom_cfg = str(os.environ.get("LITTLE_CREW_CONFIG_DIR") or "").strip()
+    if custom_cfg:
+        protected.append(Path(custom_cfg).expanduser().resolve())
+    return any(resolved == target or resolved.is_relative_to(target) for target in protected)
+
+
 def run_state_dir() -> Path:
     return Path(os.environ.get("LITTLE_CREW_RUNS_DIR") or "outputs/.api-runs")
 
@@ -161,7 +211,7 @@ class _Handlers:
         # "在链路" = 默认单集流水线会真正调用的职位。
         # 2026-11-24 第一批职业合并后：白模预演/封面/场记的实现归合并职位
         # （storyboard_artist / post_production / review_board），不再单算职位；
-        # 现默认 14 个职位全部在链路（各自都有绑定实现）。
+        # 现默认 15 个职位全部在链路（各自都有绑定实现）。
         from little_crew.agent.roles.core_crew import PLUGIN as _CORE_PLUGIN
 
         in_chain = {a.agent_id for a in DEFAULT_ROSTER
@@ -297,8 +347,8 @@ class _Handlers:
                 files.append({"name": name, "bytes": f.stat().st_size})
         return {"dir": str(d), "count": len(files), "files": files}
 
-    def artifact_file(self, root: str, name: str):
-        """读一个交付文件。**路径穿越必须挡住**（只允许单层文件名）。"""
+    def artifact_path(self, root: str, name: str):
+        """校验并解析交付文件路径。**路径穿越必须挡住**（只允许单层文件名或概念图相对路径）。"""
         from pathlib import Path
         from little_crew.runtime.scene_concepts import concept_assets, is_concept_asset
 
@@ -311,8 +361,15 @@ class _Handlers:
             return 404, {"error": f"没有这个产物 {name!r}"}
         if nested and name not in concept_assets(d):
             return 404, {"error": f"概念图未列入本次交付 {name!r}"}
+        return 200, f
+
+    def artifact_file(self, root: str, name: str):
+        """读一个交付文件（字节返回，用于直接路由调用与兼容接口）。"""
+        status, target = self.artifact_path(root, name)
+        if status != 200:
+            return status, target
         try:
-            return 200, f.read_bytes()
+            return 200, target.read_bytes()
         except Exception as e:                                # noqa: BLE001
             return 500, {"error": f"{type(e).__name__}: {e}"}
     """把 HTTP 请求映射到各层的调用。
@@ -502,7 +559,7 @@ class _Handlers:
             # 不动全局 seed；否则按阶段整体换种子重渲。
             if _rw_shots:
                 runner.rework_shots = set(_rw_shots)
-                runner.rework_attempt = 1
+                runner.rework_attempt = max(1, _nonce)
             elif _from_stage in ("", "script", "storyboard", "render"):
                 runner.engine_seed = int(seed) + _nonce * 7919
             # 音频打回（2026-11-24）：TTS 对同一文本可能确定性输出，换一个种子
@@ -852,12 +909,14 @@ class ApiServer:
         if method == "POST" and parts == ["v1", "script-file", "read"]:
             try:
                 raw = body.get("path")
-                if not isinstance(raw, str) or not raw.strip():
+                if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
                     raise ValueError("请填写剧本文件路径")
-                path = Path(raw).expanduser()
-                if not path.is_absolute():
+                raw_path = Path(raw).expanduser()
+                if not raw_path.is_absolute():
                     raise ValueError("剧本文件必须是绝对路径")
-                path = path.resolve()
+                path = raw_path.resolve()
+                if _is_sensitive_script_path(raw_path, path):
+                    return 403, {"error": "拒绝读取敏感路径或配置文件"}
                 if path.suffix.lower() not in {".txt", ".md", ".text"} or not path.is_file():
                     raise ValueError("请选择 TXT 或 Markdown 剧本文件")
                 if path.stat().st_size > 2 * 1024 * 1024:
@@ -968,7 +1027,6 @@ class ApiServer:
 
         if method == "GET" and parts == ["v1", "crew"]:
             from little_crew.agent.roster import positions
-            from little_crew.agent.roles.prop_designer import SPEC as PROP_DESIGNER
             from little_crew.models.http_image import image_service_choices
             from little_crew.runtime.canvas_models import canvas_media_choices, canvas_vision_choices, image_model_choices
             from little_crew.runtime.role_overrides import configurable_roles, model_choices
@@ -983,7 +1041,7 @@ class ApiServer:
                  "summary": spec.real_world_duty or spec.notes or spec.crew_title,
                  "requires": spec.requires, "produces": spec.produces,
                  "llmConfigurable": spec.agent_id in configurable}
-                for spec in (*positions(), PROP_DESIGNER)], "textModels": model_choices(), "imageServices": image_service_choices(),
+                for spec in positions()], "textModels": model_choices(), "imageServices": image_service_choices(),
                 "canvasImageModels": image_model_choices(), "canvasMediaModels": canvas_media_choices(),
                 "canvasVisionModels": canvas_vision_choices()}
         if method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "canvas-images"]:
@@ -1037,7 +1095,7 @@ class ApiServer:
 
         if method == "POST" and parts == ["v1", "engine-text-artifact"]:
             from little_crew.runtime import workflow_text_artifacts as text_artifacts
-            from little_crew.runtime.engine_canvas import build_engine_plan, reconcile_storyboard
+            from little_crew.runtime.engine_canvas import build_engine_plan, reconcile_preproduction, reconcile_storyboard
             from little_crew.runtime.node_workflow import _validate_node
             from little_crew.runtime.node_workflow_roles import script_source
 
@@ -1064,6 +1122,26 @@ class ApiServer:
                     scope = text_artifacts.workflow_scope(body.get("boardId"), series_key, body.get("episode"), node)
                 product = scope["type"]
                 root = resolve_out(out_root() / "_engine_cache" / "text_revisions")
+                if "directText" in body:
+                    if product not in text_artifacts.SCRIPT_TYPES:
+                        raise ValueError("该节点不支持直接上传剧本产物")
+                    raw_text = body.get("directText")
+                    if not isinstance(raw_text, str) or not 0 < len(raw_text.strip()) <= 12000:
+                        raise ValueError("直接上传的剧本须为 1–12000 字文本")
+                    updated = text_artifacts.script_for_edit(raw_text.strip(), scope["episode"])
+                    replan = None
+                    if plan and product == "script.final":
+                        if "source" in node:
+                            revised = {**request, "script": script_source(text_artifacts.restore(product, updated))}
+                            revised.pop("shotLayoutBasis", None)
+                            next_plan = build_engine_plan(revised)
+                            if revised.get("shotLayout"):
+                                revised["shotLayoutBasis"] = next_plan["storyboardBasis"]
+                            replan = {"request": revised, "plan": next_plan}
+                        else:
+                            replan = reconcile_preproduction(request, plan, final_script=updated)
+                    revision = text_artifacts.write_revision(root, scope, updated, "")
+                    return 200, {"revisionId": revision, "value": updated, "replan": replan}
                 origin = body.get("revisionId")
                 if origin is not None:
                     record = text_artifacts.read_revision(root, scope, origin)
@@ -1084,9 +1162,11 @@ class ApiServer:
                             raise ValueError("找不到这份文字的生成记录，请先运行节点生成产物")
                         value = text_artifacts.script_for_edit(body.get("base"), scope["episode"])
                         run_id = ""
-                if "changes" not in body:
-                    return 200, {"fields": text_artifacts.editable_fields(product, value), "runId": run_id}
-                updated = text_artifacts.apply_text_edit(product, value, body["changes"])
+                if "changes" not in body and "removeIndices" not in body:
+                    return 200, {"fields": text_artifacts.editable_fields_meta(product, value), "runId": run_id}
+                updated = text_artifacts.apply_text_edit(
+                    product, value, body.get("changes"), remove_indices=body.get("removeIndices")
+                )
                 replan = None
                 if plan and product == "shot.list" and plan.get("shotMode") == "storyboard":
                     replan = reconcile_storyboard(request, plan, {"value": updated})
@@ -1097,6 +1177,8 @@ class ApiServer:
                     if revised.get("shotLayout"):
                         revised["shotLayoutBasis"] = next_plan["storyboardBasis"]
                     replan = {"request": revised, "plan": next_plan}
+                elif plan and product == "character.sheet":
+                    replan = reconcile_preproduction(request, plan, character_sheet=updated)
                 revision = text_artifacts.write_revision(root, scope, updated, run_id)
                 return 200, {"revisionId": revision, "value": updated, "replan": replan}
             except (OSError, ValueError, TypeError, KeyError) as exc:
@@ -1104,6 +1186,7 @@ class ApiServer:
 
         if parts[:2] == ["v1", "director"] and (parts[2:] == ["session"]
                 or len(parts) == 4 and re.fullmatch(r"[a-f0-9]{32}", parts[2])):
+            from little_crew.runtime.director_harness import DirectorBlocked
             from little_crew.runtime.director_session import SessionConflict, SessionMissing
 
             try:
@@ -1115,10 +1198,16 @@ class ApiServer:
                         return 200, self.director_sessions.state(session_id)
                     if method == "GET" and operation == "audit":
                         return 200, self.director_sessions.audit(session_id, max(0, int(body.get("after", 0))))
+                    if method == "GET" and operation == "notes":
+                        return 200, self.director_sessions.notes(session_id)
                     if method == "POST" and operation == "message":
                         return self.director_sessions.message(session_id, body)
                     if method == "POST" and operation == "confirm":
                         return self.director_sessions.confirm(session_id, body)
+                    if method == "POST" and operation == "notes":
+                        return 200, self.director_sessions.update_notes(session_id, body)
+            except DirectorBlocked as exc:
+                return 403, {"error": str(exc)}
             except SessionMissing as exc:
                 return 404, {"error": str(exc)}
             except SessionConflict as exc:
@@ -1290,26 +1379,9 @@ class ApiServer:
             # 项目级参数（P0，2026-11-24）：schema 在 contracts/role_params.json，
             # 校验后翻译成请求字段；显式请求体里的同名字段优先（不被默认值覆盖）。
             if body.get("params") is not None:
-                from little_crew.runtime.role_params import (
-                    crew_defaults as _params_crew,
-                    to_episode_body as _params_body,
-                    validate as _params_validate,
-                )
-
-                _clean, _param_errors = _params_validate(body.get("params"))
+                body, _param_errors = _apply_episode_params(body)
                 if _param_errors:
                     return 400, {"error": "参数不可用：" + "；".join(_param_errors)}
-                # 项目级文本温度 → 所有可配置文本岗位的 crewLlm 默认值；
-                # 单个岗位显式设置的 crewLlm 优先（不被默认值覆盖）。
-                _crew_patch = _params_crew(_clean)
-                _existing_crew = {str(k): dict(v) for k, v in (body.get("crewLlm") or {}).items()
-                                  if isinstance(v, dict)}
-                if _crew_patch:
-                    _merged_crew = {**_existing_crew}
-                    for _role, _values in _crew_patch.items():
-                        _merged_crew[_role] = {**_values, **(_existing_crew.get(_role) or {})}
-                    body["crewLlm"] = _merged_crew
-                body = {**_params_body(_clean), **body, "params": _clean}
             try:
                 from little_crew.runtime.role_overrides import parse_role_settings
 
@@ -1474,6 +1546,9 @@ class ApiServer:
                         if k not in ("paramsA", "paramsB", "planOnly", "plan")}
                 _req.update({"params": _params, "out": str(_out), "episodeId": _ep,
                              "allowReuse": True})
+                _req, _req_errs = _apply_episode_params(_req, prevalidated=True)
+                if _req_errs:
+                    return 400, {"error": "参数不可用：" + "；".join(_req_errs)}
                 _bodies[_side] = _req
             _runs: dict[str, Any] = {}
             try:
@@ -1482,14 +1557,23 @@ class ApiServer:
                         "episode", workdir=_dirs[_side], episode_id=_ep,
                         allow_reuse=True)
             except WorkdirBusy as exc:
+                for _created in _runs.values():
+                    self.runs.abort_pending(_created.run_id, "对比组另一侧创建失败，已取消")
                 return 409, {"error": str(exc)}
             except ValueError as exc:
+                for _created in _runs.values():
+                    self.runs.abort_pending(_created.run_id, "对比组另一侧创建失败，已取消")
                 return 400, {"error": str(exc)}
             handler = self.handlers.episode
-            for _side in ("a", "b"):
-                _req = _bodies[_side]
-                self.runs.start(_runs[_side],
-                                lambda r, _x=_req: handler(_x, r))
+            try:
+                for _side in ("a", "b"):
+                    _req = _bodies[_side]
+                    self.runs.start(_runs[_side],
+                                    lambda r, _x=_req: handler(_x, r))
+            except Exception as exc:                                # noqa: BLE001
+                for _created in _runs.values():
+                    self.runs.abort_pending(_created.run_id, f"对比组启动失败：{exc}")
+                return 500, {"error": f"{type(exc).__name__}: {exc}"}
             _group = {"groupId": _gid, "createdAt": time.time(),
                       "episodeId": _ep,
                       "params": {"a": _pa, "b": _pb},
@@ -1512,9 +1596,11 @@ class ApiServer:
                                           reverse=True)}
 
         if (method == "GET" and len(parts) == 3 and parts[:2] == ["v1", "compare"]):
-            _group = self.compares.get(str(parts[2]))
-            if _group is None:
-                return 404, {"error": f"未知对比组 {parts[2]!r}"}
+            with self._compare_lock:
+                _group = self.compares.get(str(parts[2]))
+                if _group is None:
+                    return 404, {"error": f"未知对比组 {parts[2]!r}"}
+                _group = dict(_group)
             _sides: dict[str, Any] = {}
             for _side, _rid in (_group.get("runs") or {}).items():
                 _run = self.runs.get(_rid)
@@ -1542,35 +1628,40 @@ class ApiServer:
 
         if (method == "POST" and len(parts) == 4 and parts[:2] == ["v1", "compare"]
                 and parts[3] == "promote"):
-            _group = self.compares.get(str(parts[2]))
-            if _group is None:
-                return 404, {"error": f"未知对比组 {parts[2]!r}"}
             _side = str(body.get("side") or "").lower()
             if _side not in ("a", "b"):
                 return 400, {"error": "side 必须是 a 或 b"}
-            _group["chosen"] = _side
+            with self._compare_lock:
+                _group = self.compares.get(str(parts[2]))
+                if _group is None:
+                    return 404, {"error": f"未知对比组 {parts[2]!r}"}
+                _group["chosen"] = _side
+                _group_id = _group["groupId"]
+                _base_dir = _group["baseDir"]
+                _run_id = (_group.get("runs") or {}).get(_side)
             try:
-                (Path(_group["baseDir"]) / "chosen.json").write_text(
-                    json.dumps({"kind": "compare.chosen", "groupId": _group["groupId"],
+                (Path(_base_dir) / "chosen.json").write_text(
+                    json.dumps({"kind": "compare.chosen", "groupId": _group_id,
                                 "chosen": _side,
-                                "runId": (_group.get("runs") or {}).get(_side)},
+                                "runId": _run_id},
                                ensure_ascii=False, indent=2), encoding="utf-8")
             except OSError:
                 pass
             return 200, {"ok": True, "chosen": _side,
-                         "runId": (_group.get("runs") or {}).get(_side)}
+                         "runId": _run_id}
 
         if (method == "POST" and len(parts) == 4 and parts[:2] == ["v1", "compare"]
                 and parts[3] == "cancel"):
             from little_crew.runtime.progress import request_cancel
 
-            _group = self.compares.get(str(parts[2]))
-            if _group is None:
-                return 404, {"error": f"未知对比组 {parts[2]!r}"}
             _side = str(body.get("side") or "").lower()
             if _side not in ("a", "b"):
                 return 400, {"error": "side 必须是 a 或 b"}
-            _rid = (_group.get("runs") or {}).get(_side) or ""
+            with self._compare_lock:
+                _group = self.compares.get(str(parts[2]))
+                if _group is None:
+                    return 404, {"error": f"未知对比组 {parts[2]!r}"}
+                _rid = (_group.get("runs") or {}).get(_side) or ""
             _run = self.runs.get(_rid)
             if _run is None:
                 return 404, {"error": f"未知 runId {_rid!r}"}
@@ -1910,7 +2001,14 @@ class _Handler(BaseHTTPRequestHandler):
                     content_range = f"bytes */{size}"
 
         self.send_response(status)
+        if re.fullmatch(r"/v1/runs/[^/]+/artifacts/.+", path):
+            suffix = Path(unquote(path)).suffix.lower()
+            if suffix in _SCRIPT_ARTIFACT_EXTS:
+                media_type = "application/octet-stream"
+            safe_name = re.sub(r"[^\w.\-]+", "_", Path(unquote(path)).name).strip("._") or "artifact"
+            self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
         self.send_header("Content-Type", media_type)
+        self.send_header("X-Content-Type-Options", "nosniff")
         if seekable:
             self.send_header("Accept-Ranges", "bytes")
         if content_range:
@@ -1922,6 +2020,24 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    def _send_file(self, file_path: Path, download_name: str) -> None:
+        suffix = file_path.suffix.lower()
+        media_type = ("application/octet-stream" if suffix in _SCRIPT_ARTIFACT_EXTS
+                      else content_type_for(file_path.name))
+        safe_name = re.sub(r"[^\w.\-]+", "_", Path(download_name).name).strip("._") or "artifact"
+        try:
+            size = file_path.stat().st_size
+            with file_path.open("rb") as source:
+                self.send_response(200)
+                self.send_header("Content-Type", media_type)
+                self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(size))
+                self.end_headers()
+                shutil.copyfileobj(source, self.wfile, length=65_536)
+        except OSError as exc:
+            return self._send(500, {"error": f"{type(exc).__name__}: {exc}"})
 
     # ---- 方法 ----
 
@@ -1956,10 +2072,13 @@ class _Handler(BaseHTTPRequestHandler):
         namespace = path.split("/")[2] if path != "/v1" else ""
         header = {"settings": "X-Little-Crew-Settings", "providers": "X-Little-Crew-Settings",
                   "previs": RENDER_HEADER, "director": "X-Little-Crew-Director",
-                  **({"series-assets": "X-Little-Crew-Assets"} if write else {})}.get(namespace)
+                  **({"series-assets": "X-Little-Crew-Assets",
+                      "script-file": "X-Little-Crew-Workspace",
+                      "workspaces": "X-Little-Crew-Workspace"} if write else {})}.get(namespace)
         server, client = self.server.server_address[0], self.client_address[0]
         allowed = len(self.headers.get_all("Host") or []) == 1 and len(self.headers.get_all("Origin") or []) <= 1 and (
-            allow_settings_request(server, client, self.headers, write=write, write_header=header)
+            allow_settings_request(server, client, self.headers, write=write, write_header=header,
+                                   local_only=namespace in ("settings", "providers"))
             if header else allow_api_origin(server, client, self.headers)
         )
         if not allowed:
@@ -2024,6 +2143,15 @@ class _Handler(BaseHTTPRequestHandler):
             if _hdr.isdigit():
                 _from = max(_from, int(_hdr))
             return self._sse(parts[2], _from)
+        if len(parts) >= 5 and parts[:2] == ["v1", "runs"] and parts[3] == "artifacts":
+            r = self.api.runs.get(parts[2])
+            if r is None:
+                return self._send(404, {"error": f"未知 runId {parts[2]!r}"})
+            root = str((r.result or {}).get("deliveryDir") or "")
+            status, target = self.api.handlers.artifact_path(root, unquote("/".join(parts[4:])))
+            if status != 200:
+                return self._send(status, target)
+            return self._send_file(target, parts[-1])
         request = {}
         if len(parts) == 4 and parts[:2] == ["v1", "director"] and parts[3] in ("audit", "events"):
             cursor = (parse_qs(urlparse(self.path).query).get("after") or ["0"])[0]
@@ -2068,7 +2196,7 @@ class _Handler(BaseHTTPRequestHandler):
                 limit = LAYOUT_LIMIT
             elif self._is_settings_route(path):
                 limit = 1024 * 1024 if path == "/v1/settings" else 32_768
-            elif re.fullmatch(r"/v1/director/[a-f0-9]{32}/(?:message|confirm)", path):
+            elif re.fullmatch(r"/v1/director/[a-f0-9]{32}/(?:message|confirm|notes)", path):
                 limit = 512 * 1024
             else:
                 limit = limits.get(path, 2 * 1024 * 1024)
@@ -2170,15 +2298,22 @@ class _Handler(BaseHTTPRequestHandler):
         deadline = time.time() + 3600
         try:
             while time.time() < deadline:
-                while sent < len(r.events):
-                    msg = json.dumps(r.events[sent], ensure_ascii=False)
+                events, state = r.events_since(sent)
+                for ev in events:
+                    msg = json.dumps(ev, ensure_ascii=False)
                     # SSE 的 `id:` 让浏览器能在重连时自动带 Last-Event-ID
                     self.wfile.write(f"id: {sent + 1}\ndata: {msg}\n\n".encode("utf-8"))
                     self.wfile.flush()
                     sent += 1
-                if r.state in RunState.TERMINAL:
+                if state in RunState.TERMINAL:
+                    tail, _ = r.events_since(sent)
+                    for ev in tail:
+                        msg = json.dumps(ev, ensure_ascii=False)
+                        self.wfile.write(f"id: {sent + 1}\ndata: {msg}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                        sent += 1
                     self.wfile.write(
-                        f"data: {json.dumps({'state': r.state}, ensure_ascii=False)}\n\n"
+                        f"data: {json.dumps({'state': state}, ensure_ascii=False)}\n\n"
                         .encode("utf-8"))
                     self.wfile.flush()
                     return

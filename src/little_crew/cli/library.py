@@ -26,7 +26,8 @@ from typing import Any
 
 def _read_json(p: Path) -> dict:
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except Exception:                                         # noqa: BLE001
         return {}
 
@@ -40,7 +41,8 @@ def collect(outputs: Path) -> list[dict[str, Any]]:
         if not rep.is_file():
             continue
         j = _read_json(rep)
-        video = j.get("video") or {}
+        raw_video = j.get("video")
+        video = raw_video if isinstance(raw_video, dict) else {}
         state = _read_json(d / "state.json")
         rows.append({
             "episode": str(j.get("episodeId") or d.name.lstrip("_")),
@@ -85,7 +87,10 @@ def main(argv=None) -> int:
     only_failed = "--failed" in args
     root = Path("outputs")
     for i, a in enumerate(args):
-        if a == "--outputs" and i + 1 < len(args):
+        if a == "--outputs":
+            if i + 1 >= len(args):
+                print("  缺少 --outputs <目录> 参数", file=sys.stderr)
+                return 2
             root = Path(args[i + 1])
     if not root.is_dir():
         print(f"  目录不存在：{root}")

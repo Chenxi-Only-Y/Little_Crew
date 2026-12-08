@@ -145,11 +145,27 @@ def _plan_aspect(a: ConstraintAssertion,
     """宽高比不符 -> 按目标比例与当前高度重算宽度。"""
     ratio = a.expected.get("ratio")
     h = a.observed.get("height")
-    if not (isinstance(ratio, (int, float)) and isinstance(h, int)):
+    if not (
+        isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and float(ratio) > 0
+        and isinstance(h, int) and not isinstance(h, bool) and h > 0
+    ):
         return None
+    target_w = max(1, round(float(ratio) * h))
+    if ir is not None:
+        cur = _node_params(ir, "n_latent")
+        if cur.get("width") == target_w and cur.get("height") == h:
+            return RepairAction(
+                kind="ir.set_params", target_node="n_latent",
+                params={"width": target_w, "height": h},
+                constraint_ref=a.constraint_ref,
+                reason=f"宽高比应为 {ratio}（IR 已经是 {target_w}x{h}）",
+                applicable=False,
+                blocked_by=("IR 声明的尺寸已经对应目标宽高比 —— 改 IR 是恒等写入，"
+                            "请检查编译链与引擎出图尺寸"),
+            )
     return RepairAction(
         kind="ir.set_params", target_node="n_latent",
-        params={"width": max(1, round(float(ratio) * h)), "height": h},
+        params={"width": target_w, "height": h},
         constraint_ref=a.constraint_ref,
         reason=f"宽高比应为 {ratio}（保持高度 {h} 重算宽度）",
     )
@@ -157,21 +173,35 @@ def _plan_aspect(a: ConstraintAssertion,
 
 def _plan_duration(a: ConstraintAssertion,
                    ir: Mapping[str, Any] | None = None) -> RepairAction | None:
-    """时长不符 -> 改镜头的 `duration_sec`。
-
-    ⚠️ 时长**不在 IR 节点里**（它是镜头属性，写进了 `provenance`），
-    所以这个动作的目标是"镜头"而不是 IR —— 用 `shot.set_field` 区分。
-    """
+    """时长不符 -> 计算钳位目标时长，但若已有 IR 仅改 provenance 无法改变渲染时长则如实标不可用。"""
     exp = a.expected
     obs = a.observed.get("durationSec")
+    mn = exp.get("min")
     mx = exp.get("max")
-    target = None
-    if isinstance(mx, (int, float)):
-        target = float(mx)
-    elif isinstance(exp.get("min"), (int, float)):
-        target = float(exp["min"])
+    mn_f = float(mn) if isinstance(mn, (int, float)) and not isinstance(mn, bool) else None
+    mx_f = float(mx) if isinstance(mx, (int, float)) and not isinstance(mx, bool) else None
+    obs_f = float(obs) if isinstance(obs, (int, float)) and not isinstance(obs, bool) else None
+    target: float | None = None
+    if obs_f is not None:
+        if mn_f is not None and obs_f < mn_f:
+            target = mn_f
+        elif mx_f is not None and obs_f > mx_f:
+            target = mx_f
+    if target is None:
+        if mx_f is not None:
+            target = mx_f
+        elif mn_f is not None:
+            target = mn_f
     if target is None:
         return None
+    if ir is not None:
+        return RepairAction(
+            kind="shot.set_duration", params={"durationSec": target},
+            constraint_ref=a.constraint_ref,
+            reason=f"时长应为 {target:g} 秒（实际 {obs}）",
+            applicable=False,
+            blocked_by="时长属于镜头/剪辑属性，重渲图像 IR 无法改变 durationSec",
+        )
     return RepairAction(
         kind="shot.set_duration", params={"durationSec": target},
         constraint_ref=a.constraint_ref,

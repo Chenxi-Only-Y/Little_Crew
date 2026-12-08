@@ -36,6 +36,7 @@ R1-R4 层边界规则
 from __future__ import annotations
 
 import hashlib
+import threading
 import uuid
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
@@ -148,6 +149,13 @@ class Budget:
     cny: float = 0.0
     wall_ms: int = 0
     steps: int = 0
+
+    def __post_init__(self) -> None:
+        if self.tokens < 0 or self.cny < 0 or self.wall_ms < 0 or self.steps < 0:
+            raise ValueError(
+                f"Budget 字段不能为负数: tokens={self.tokens}, cny={self.cny}, "
+                f"wall_ms={self.wall_ms}, steps={self.steps}"
+            )
 
     def can_afford(self, other: "Budget") -> bool:
         return (
@@ -424,11 +432,9 @@ class CallEnvelope:
         external 工具被重复调用 —— 即真实的重复计费。
         """
         material = canonical_json({
-            "trace": self.trace_id,
-            "span": self.span_id,
-            "parent": self.parent_span_id,
             "caller": self.caller,
             "callee": self.callee,
+            "calleeKind": self.callee_kind,
             "capability": self.capability,
             "payload": _deep_normalize(self.payload),
             "depth": self.depth,
@@ -511,8 +517,10 @@ class Blackboard:
     """
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._entries: dict[str, BlackboardEntry] = {}
         self._by_key: dict[str, str] = {}
+        self._aliases: dict[str, str] = {}
         self._seq = 0
 
     # ---- 写 ------------------------------------------------------------
@@ -532,73 +540,65 @@ class Blackboard:
 
         ``aliases``：同一份内容的**其他名字**（典型：能力名 ↔ 产物名）。
 
-        ## 为什么需要
-        同一件东西在项目里有两种名字：职位**声明的能力名**（`review.board`）
-        和它**产出的键**（`review.verdict`）。`run_stage` 按产物名写，
-        而调用方经常按能力名取 —— 取到 `None` 时的表现是"它没产出"，
-        而它其实产出了。2026-10-23 审计 H-1/C-3 就是这个形态。
-
         关键点：**两条名字必须共用一个 `entry_id`**。
-        否则 `_dependents_of`（按 `entry_id` 比对）会再次对不上，
-        失效传播等于没接。登记别名是为了让"名字"和"身份"分开。
+        **别名只进 ``_aliases``，主键只进 ``_by_key``**：不同主键绝不被别名合并。
         """
-        self._seq += 1
-        # ⚠️ **只按主键找既有条目，绝不用别名反查**（自查发现，2026-10-23）。
-        #
-        # 第一版为了"同一份内容重复写不新建条目"，允许顺着别名找回旧条目。
-        # 后果是两个**不同的主键**被并成一条：
-        #   put("shot.list", [...], aliases=("shot.list",))
-        #   put("shot.breakdown", {...}, aliases=("shot.list",))
-        # -> 第二次顺着别名找到 `shot.list` 那条并覆盖它的值，
-        #    于是 `value("shot.list")` 变成了 breakdown 的字典。
-        # **别名是"给读的人多一个名字"，不是"写的人可以合并条目"。**
-        existing = self._by_key.get(key)
-        if existing is not None and existing not in self._entries:
-            existing = None
+        with self._lock:
+            self._seq += 1
+            existing = self._by_key.get(key)
+            if existing is not None and existing not in self._entries:
+                existing = None
 
-        if existing is None:
-            if expect_version is not None:
-                raise BlackboardConflict(f"键 {key!r} 不存在，无法匹配版本 {expect_version}")
-            entry = BlackboardEntry(
-                entry_id=f"bb_{self._seq:06d}", key=key, value=value, version=1,
-                owner=owner, deps=tuple(deps), watching=tuple(watching),
-            )
-            self._entries[entry.entry_id] = entry
-            self._bind(key, entry.entry_id)
+            if existing is None:
+                if expect_version is not None:
+                    raise BlackboardConflict(f"键 {key!r} 不存在，无法匹配版本 {expect_version}")
+                entry = BlackboardEntry(
+                    entry_id=f"bb_{self._seq:06d}", key=key, value=value, version=1,
+                    owner=owner, deps=tuple(deps), watching=tuple(watching),
+                )
+                self._entries[entry.entry_id] = entry
+                self._by_key[key] = entry.entry_id
+                for a in aliases:
+                    self._bind_alias(a, entry.entry_id)
+                return entry
+
+            entry = self._entries[existing]
+            if expect_version is not None and entry.version != expect_version:
+                raise BlackboardConflict(
+                    f"键 {key!r} 版本冲突：期望 {expect_version}，实际 {entry.version}"
+                )
+            entry.value = value
+            entry.version += 1
+            entry.owner = owner
+            entry.deps = tuple(deps)
+            entry.watching = tuple(watching)
+            entry.stale = False
+            self._by_key[key] = entry.entry_id
             for a in aliases:
-                self._bind(a, entry.entry_id)
+                self._bind_alias(a, entry.entry_id)
+
+            # 失效传播：本次写入变更了语义，所有传递依赖者标记 stale
+            self._propagate_stale(entry.entry_id)
             return entry
 
-        entry = self._entries[existing]
-        if expect_version is not None and entry.version != expect_version:
-            raise BlackboardConflict(
-                f"键 {key!r} 版本冲突：期望 {expect_version}，实际 {entry.version}"
-            )
-        entry.value = value
-        entry.version += 1
-        entry.owner = owner
-        entry.deps = tuple(deps)
-        entry.watching = tuple(watching)
-        entry.stale = False
-        self._bind(key, entry.entry_id)
-        for a in aliases:
-            self._bind(a, entry.entry_id)
-
-        # 失效传播：本次写入变更了语义，所有传递依赖者标记 stale
-        self._propagate_stale(entry.entry_id)
-        return entry
-
-    def _bind(self, name: str, entry_id: str) -> None:
-        """把某个名字绑到条目上。**只填空位，不抢占**另一个活着的条目。"""
-        cur = self._by_key.get(name)
-        if cur is None or cur not in self._entries:
-            self._by_key[name] = entry_id
+    def _bind_alias(self, name: str, entry_id: str) -> None:
+        """登记别名。**只填空位，不覆盖任何主键或活着的已有别名**。"""
+        if not name:
+            return
+        cur_pk = self._by_key.get(name)
+        if cur_pk is not None and cur_pk in self._entries:
+            return
+        cur_al = self._aliases.get(name)
+        if cur_al is not None and cur_al in self._entries:
+            return
+        self._aliases[name] = entry_id
 
     # ---- 读 ------------------------------------------------------------
 
     def get(self, key: str) -> BlackboardEntry | None:
-        eid = self._by_key.get(key)
-        return self._entries.get(eid) if eid else None
+        with self._lock:
+            eid = self._by_key.get(key) or self._aliases.get(key)
+            return self._entries.get(eid) if eid else None
 
     def value(self, key: str, default: Any = None) -> Any:
         e = self.get(key)
@@ -632,21 +632,24 @@ class Blackboard:
         源刚刚被更新过，它是新鲜的；是那些"基于旧源算出来的产物"过期了。
         把源也标成 stale 会让"当前有效状态"的统计失真，进而让重渲队列多算。
         """
-        e = self.get(key)
-        if not e:
-            return []
-        e.version += 1
-        return self._propagate_stale(e.entry_id)
+        with self._lock:
+            e = self.get(key)
+            if not e:
+                return []
+            e.version += 1
+            return self._propagate_stale(e.entry_id)
 
     def stale_entries(self) -> list[BlackboardEntry]:
-        return [e for e in self._entries.values() if e.stale]
+        with self._lock:
+            return [e for e in self._entries.values() if e.stale]
 
     def snapshot(self) -> dict[str, Any]:
-        return {
-            e.key: {"version": e.version, "owner": e.owner,
-                    "stale": e.stale, "value": e.value}
-            for e in sorted(self._entries.values(), key=lambda x: x.key)
-        }
+        with self._lock:
+            return {
+                e.key: {"version": e.version, "owner": e.owner,
+                        "stale": e.stale, "value": e.value}
+                for e in sorted(self._entries.values(), key=lambda x: x.key)
+            }
 
 
 # ==========================================================================
@@ -719,6 +722,17 @@ class LayerRuntime:
                 f"层跃迁非法：{caller_layer.name} -> {callee_layer.name} ({caller} -> {callee})"
             )
 
+    def _check_caller_transition(self, envelope: CallEnvelope,
+                                 callee_layer: Layer) -> None:
+        """若 caller 是已注册的 Agent 或 Tool，强制执行 R1/R2 层跃迁校验。"""
+        if envelope.caller in self.registry._agents:          # noqa: SLF001
+            caller_layer = self.registry._agents[envelope.caller].layer  # noqa: SLF001
+            self._check_transition(caller_layer, callee_layer,
+                                   envelope.caller, envelope.callee)
+        elif envelope.caller in self.registry._tools:         # noqa: SLF001
+            self._check_transition(Layer.EXEC, callee_layer,
+                                   envelope.caller, envelope.callee)
+
     def _check_depth(self, envelope: CallEnvelope) -> None:
         if envelope.depth > self.max_depth:
             raise DepthExceeded(
@@ -731,6 +745,7 @@ class LayerRuntime:
     def call_tool(self, envelope: CallEnvelope) -> CallResult:
         """L3 调用。唯一的执行入口，保证无 LLM 参与。"""
         spec = self.registry.tool(envelope.callee)
+        self._check_caller_transition(envelope, Layer.EXEC)
         self._check_depth(envelope)
 
         if not envelope.budget.can_afford(
@@ -770,6 +785,7 @@ class LayerRuntime:
     def call_agent(self, envelope: CallEnvelope) -> CallResult:
         """Agent 调用。轴 B 的有界推理循环由被调 Agent 实现，本方法只做边界强制。"""
         manifest = self.registry.agent(envelope.callee)
+        self._check_caller_transition(envelope, manifest.layer)
         self._check_depth(envelope)
 
         # R3：子预算不得超过该 Agent 声明的上限
@@ -888,11 +904,20 @@ class BoundedReasoningLoop:
     ) -> tuple[CallResult, list[ReasoningStep]]:
         spent = Budget()
         steps: list[ReasoningStep] = []
+        remaining = Budget(
+            tokens=min(envelope.budget.tokens, self.budget.tokens),
+            cny=min(envelope.budget.cny, self.budget.cny),
+            wall_ms=min(envelope.budget.wall_ms, self.budget.wall_ms),
+            steps=min(envelope.budget.steps, self.budget.steps),
+        )
+        caller_manifest = runtime.registry.agent(envelope.callee)
 
         for idx in range(self.max_steps):
-            decision = decide(envelope, steps)
+            step_env = replace(envelope, budget=remaining)
+            decision = decide(step_env, steps)
 
             if decision.action == "finish":
+                self.steps = steps
                 return (
                     CallResult(ok=True, output=decision.final_output,
                                spent=spent, children=[s.action for s in steps]),
@@ -900,30 +925,51 @@ class BoundedReasoningLoop:
                 )
 
             # 该 action 必须是 manifest.consumes 声明的能力之一（越权检查）
+            if decision.action not in caller_manifest.consumes:
+                self.steps = steps
+                raise LayerViolation(
+                    f"越权调用：Agent {envelope.callee!r} 未在 consumes 中声明 {decision.action!r}"
+                )
             spec = runtime.registry.tool(decision.action)
-            child_env = envelope.child(
+            # 层校验：Agent(L2) -> Tool(L3) 合法；L1 Agent 调工具会被 R2 拒绝
+            runtime._check_transition(          # noqa: SLF001 - 边界集中校验
+                caller_manifest.layer, Layer.EXEC, envelope.callee, spec.name
+            )
+            step_budget = Budget(cny=spec.est_cost_cny, wall_ms=spec.est_ms, steps=1)
+            if not remaining.can_afford(step_budget):
+                self.steps = steps
+                return (
+                    CallResult.fail(
+                        "F-REASONING-BUDGET",
+                        f"推理剩余预算不足（剩余 {remaining.as_dict()}，需要 {step_budget.as_dict()}）",
+                        escalate=True, spent=spent,
+                    ),
+                    steps,
+                )
+            child_env = step_env.child(
                 callee=spec.name,
                 capability=decision.action,
                 payload=dict(decision.action_input),
-                budget=Budget(cny=spec.est_cost_cny, wall_ms=spec.est_ms),
+                budget=step_budget,
                 callee_kind="tool",
                 idempotency_key=(
                     f"{envelope.span_id}:{idx}"
                     if spec.side_effect == SideEffect.EXTERNAL else None
                 ),
             )
-            # 层校验：Agent(L2) -> Tool(L3) 合法；L1 Agent 调工具会被 R2 拒绝
-            caller_manifest = runtime.registry.agent(envelope.callee)
-            runtime._check_transition(          # noqa: SLF001 - 边界集中校验
-                caller_manifest.layer, Layer.EXEC, envelope.callee, spec.name
-            )
 
             result = runtime.call_tool(child_env)
             spent = Budget(
-                tokens=spent.tokens,
+                tokens=spent.tokens + result.spent.tokens,
                 cny=round(spent.cny + result.spent.cny, 6),
                 wall_ms=spent.wall_ms + result.spent.wall_ms,
                 steps=spent.steps + 1,
+            )
+            remaining = Budget(
+                tokens=max(0, remaining.tokens - result.spent.tokens),
+                cny=max(0.0, round(remaining.cny - result.spent.cny, 6)),
+                wall_ms=max(0, remaining.wall_ms - result.spent.wall_ms),
+                steps=max(0, remaining.steps - 1),
             )
             steps.append(ReasoningStep(
                 index=idx, thought=decision.thought, action=decision.action,
@@ -932,6 +978,7 @@ class BoundedReasoningLoop:
                 spent=result.spent,
             ))
             if not result.ok:
+                self.steps = steps
                 return (
                     CallResult.fail(result.error_code or "F-CHILD",
                                     result.error_message or "子调用失败",
@@ -939,6 +986,7 @@ class BoundedReasoningLoop:
                     steps,
                 )
 
+        self.steps = steps
         return (
             CallResult.fail(
                 "F-REASONING-BUDGET",

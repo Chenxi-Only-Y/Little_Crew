@@ -59,11 +59,20 @@ class Run:
     workflow_board: str = ""
     workdir: Path | None = None
     recovery: dict | None = None
+    _event_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
     def emit(self, stage: str, **extra: Any) -> None:
         """记一条进度。**同时更新 `stage`** —— 轮询与 SSE 看到的是同一份数据。"""
-        self.stage = stage
-        self.events.append({"at": time.time(), "stage": stage, **extra})
+        event = {"at": time.time(), "stage": stage, **extra}
+        with self._event_lock:
+            self.stage = stage
+            self.events.append(event)
+
+    def events_since(self, index: int) -> tuple[list[dict[str, Any]], str]:
+        """Snapshot events from ``index`` together with the current state safely."""
+        with self._event_lock:
+            start = max(0, int(index))
+            return list(self.events[start:]), self.state
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -239,11 +248,26 @@ class RunRegistry:
             return None
         return Path(delivery).parent
 
+    def abort_pending(self, rid: str, error: str = "任务启动取消") -> None:
+        """Release active directory locks and mark an unstarted pending run failed."""
+        with self._lock:
+            run = self._runs.get(rid)
+            self._active_workdirs.pop(rid, None)
+            self._read_workdirs.pop(rid, None)
+            if run is not None and run.state == RunState.PENDING:
+                with run._event_lock:
+                    run.error = error
+                    run.finished_at = time.time()
+                    run.state = RunState.FAILED
+                run.emit("失败", state=RunState.FAILED, error=error)
+                self._save(run)
+
     def start(self, run: Run, fn: Callable[[Run], Any]) -> None:
         """执行后台任务，保存业务结果并释放输出目录。"""
         def _wrap() -> None:
             with self._lock:
-                run.state = RunState.RUNNING
+                with run._event_lock:
+                    run.state = RunState.RUNNING
                 run.emit("开始")
                 self._save(run)
             out = None
@@ -267,7 +291,8 @@ class RunRegistry:
                         RunState.FAILED if error else RunState.SUCCEEDED)
                     run.emit("已中断" if interrupted else ("失败" if error else "完成"),
                              state=state, error=error)
-                    run.state = state
+                    with run._event_lock:
+                        run.state = state
                     self._active_workdirs.pop(run.run_id, None)
                     self._read_workdirs.pop(run.run_id, None)
                     self._save(run)
@@ -276,9 +301,10 @@ class RunRegistry:
             threading.Thread(target=_wrap, daemon=True, name=f"run-{run.run_id}").start()
         except RuntimeError as exc:
             with self._lock:
-                run.error = str(exc)
-                run.finished_at = time.time()
-                run.state = RunState.FAILED
+                with run._event_lock:
+                    run.error = str(exc)
+                    run.finished_at = time.time()
+                    run.state = RunState.FAILED
                 self._active_workdirs.pop(run.run_id, None)
                 self._read_workdirs.pop(run.run_id, None)
                 self._save(run)

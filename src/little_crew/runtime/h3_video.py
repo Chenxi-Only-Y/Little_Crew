@@ -217,7 +217,7 @@ def render_videos(renderer: Any, backend: Any, shots: Sequence[VideoShot], *,
 
 
 def concat_clips(ffmpeg: Any, clips: Sequence[Path], out: Path, *,
-                 workdir: Path | None = None) -> Path:
+                 workdir: Path | None = None, timeout: float = 600.0) -> Path:
     """ffmpeg concat 拼接片段。**`-c copy` 保留音轨。**
 
     ⚠️ `-c copy` 要求各段编码参数一致。本次是同一模型、同一分辨率、
@@ -228,12 +228,15 @@ def concat_clips(ffmpeg: Any, clips: Sequence[Path], out: Path, *,
         raise ValueError("没有可拼接的片段")
     wd = Path(workdir or clips[0].parent)
     lst = wd / "concat.txt"
-    lst.write_text("".join(f"file '{Path(c).as_posix()}'\n" for c in clips),
-                   encoding="utf-8")
+    lines = []
+    for c in clips:
+        esc = Path(c).resolve().as_posix().replace("'", r"'\''")
+        lines.append(f"file '{esc}'\n")
+    lst.write_text("".join(lines), encoding="utf-8")
     cmd = [str(ffmpeg), "-y", "-f", "concat", "-safe", "0",
            "-i", str(lst), "-c", "copy", str(out)]
     r = process_runner.run(cmd, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace")
+                       encoding="utf-8", errors="replace", timeout=timeout)
     if r.returncode != 0:
         raise RuntimeError(f"ffmpeg concat 失败：{(r.stderr or '')[-600:]}")
     return out

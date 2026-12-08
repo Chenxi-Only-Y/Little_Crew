@@ -50,8 +50,8 @@ def main() -> int:
         g = PG.build_graph(roster=DEFAULT_ROSTER, crew=full, workdir=wd,
                            episode_id="E1")
         nodes = {n["id"]: n for n in g["nodes"]}
-        check("A1 ★★★ 包含全部 14 个职位节点",
-              sum(1 for n in g["nodes"] if n["type"] == "position") == 14, "")
+        check("A1 ★★★ 包含全部 15 个职位节点",
+              sum(1 for n in g["nodes"] if n["type"] == "position") == 15, "")
         check("A2 ★★★ 首帧设计师负责出图，后期统筹负责合成，通道只留证据链",
               {"first_frame_designer", "code:delivery.evidence"} <= set(nodes)
               and "code:shot.image" not in nodes
@@ -65,8 +65,8 @@ def main() -> int:
 
         gr = PG.build_graph()
         pos_nodes = [n for n in gr["nodes"] if n["type"] == "position"]
-        check("A4 ★★★ 不传 roster -> 读注册表（14 职位，节点带插件来源）",
-              gr["summary"]["positions"] == 14
+        check("A4 ★★★ 不传 roster -> 读注册表（15 职位，节点带插件来源）",
+              gr["summary"]["positions"] == 15
               and all(n.get("plugin") == "core_crew"
                       and n.get("inDefaultRoster") is True for n in pos_nodes)
               and gr["summary"]["fromRegistry"] is True
@@ -74,15 +74,15 @@ def main() -> int:
               json.dumps(gr["summary"], ensure_ascii=False))
         load_plugin("little_crew.plugins.series_showrunner")
         try:
-            g15 = PG.build_graph()
-            sr = next((n for n in g15["nodes"] if n["id"] == "showrunner"), {})
-            fifteen = (g15["summary"]["positions"] == 15
+            g16 = PG.build_graph()
+            sr = next((n for n in g16["nodes"] if n["id"] == "showrunner"), {})
+            sixteen = (g16["summary"]["positions"] == 16
                        and sr.get("plugin") == "series_showrunner"
                        and sr.get("inDefaultRoster") is False)
         finally:
             get_registry().unload("series_showrunner")
-        check("A5 ★★★ 加载 showrunner -> 默认图 15 节点（插件职位自动出现）",
-              fifteen and PG.build_graph()["summary"]["positions"] == 14, "")
+        check("A5 ★★★ 加载 showrunner -> 默认图 16 节点（插件职位自动出现）",
+              sixteen and PG.build_graph()["summary"]["positions"] == 15, "")
         check("A6 ★★★ 显式传 roster=DEFAULT_ROSTER -> fromRegistry=False（稳定口径）",
               g["summary"]["fromRegistry"] is False
               and g["summary"]["plugins"] == ["core_crew"], "")
@@ -117,7 +117,7 @@ def main() -> int:
         check("D2 ★★★ 未启用的边不画（图与真实执行一致）",
               not any(e["to"] == "gaffer" for e in g2["edges"]), "")
         check("D3 ★★ 图摘要带 active/done/skipped 计数",
-              g["summary"]["active"] == 14 and g["summary"]["edges"] > 0,
+              g["summary"]["active"] == 15 and g["summary"]["edges"] > 0,
               json.dumps(g["summary"], ensure_ascii=False))
 
         # ---- 回归：run.report.json 不能证明"某个阶段跑过" ----

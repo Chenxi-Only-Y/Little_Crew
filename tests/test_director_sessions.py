@@ -202,7 +202,7 @@ def test_fast_cloud_dialogue_and_confirmed_analysis_have_distinct_tool_permissio
     code, started = message(api, session, "你好", key="hello", **settings)
     assert code == 200 and started["kind"] == "model-running" and started["model"] == "fast"
     assert any(event["kind"] == "confirmation" and event["manual"] is False for event in events_for(started["actionId"]))
-    assert calls[0][:3] == ("fast", "chat", 350)
+    assert calls[0][:3] == ("fast", "chat", 2048)
 
     code, offer = message(api, session, "分析一下镜头组合", key="advanced", directorMode="analysis", **settings)
     assert code == 200 and offer["modelId"] == "strong" and offer["risk"] == "confirm" and offer["maxCostCny"] is None
@@ -214,6 +214,11 @@ def test_fast_cloud_dialogue_and_confirmed_analysis_have_distinct_tool_permissio
 
 
 def test_short_message_compacts_large_attachments_in_each_chat_round(board, monkeypatch):
+    from dataclasses import replace
+    from little_crew.runtime import director_policy
+
+    monkeypatch.setitem(director_policy.PROFILES, "chat",
+                        replace(director_policy.PROFILES["chat"], input_tokens=15000))
     api, canvas = board
     session = create(api, canvas)
     _, pending = message(api, session, "添加场景参考图", key="pending")
@@ -251,7 +256,8 @@ def test_short_message_compacts_large_attachments_in_each_chat_round(board, monk
     contexts = [event for event in events if event["kind"] == "context" and "exchange" in event]
     assert len(contexts) == len(calls)
     for sent, audited in zip(calls, contexts):
-        payload = json.loads(sent[1]["content"])
+        snapshot_msg = next(msg for msg in reversed(sent) if msg.get("role") == "user" and "项目快照" in str(msg.get("content")))
+        payload = json.loads(snapshot_msg["content"])
         snapshot = payload["项目快照"]
         assert payload["用户需求"] == question
         assert snapshot == director_context.model_context(audited["snapshot"])
@@ -495,7 +501,8 @@ def test_sse_model_context_budgets_and_audit(board, monkeypatch):
         before_request()
         assert client.model_parameters["reasoningEffort"] == "max"
         collected.append(messages)
-        rounds.append(json.loads(messages[1]["content"])["项目快照"])
+        snapshot_msg = next(msg for msg in reversed(messages) if msg.get("role") == "user" and "项目快照" in str(msg.get("content")))
+        rounds.append(json.loads(snapshot_msg["content"])["项目快照"])
         if len(rounds) == 1:
             name, arguments = "read_artifact", {"nodeId": canvas["selected"]}
         else:
@@ -745,6 +752,148 @@ def test_journal_redacts_pasted_credentials_and_replays_rich_messages(board):
     assert inspection["value"]["target"] == canvas["selected"]
     assert sources["sources"][0]["title"] == "样例剧本"
     assert artifact["runId"] == "recorded-run"
+
+
+def test_director_selected_nodes_filter_plan_and_ack_succeeds(board):
+    api, canvas = board
+    session = create(api, canvas)
+    script_text = "[场1] 走廊\n洛野：别走。\n苏白粥：回头看了一眼。"
+    status, card = message(
+        api, session, "请根据我上传的剧本编排完整工作流",
+        attachments=[{"kind": "text", "name": "ep1.txt", "text": script_text}],
+        useModel=False,
+    )
+    assert status == 200 and card["kind"] == "proposal" and card["op"] == "plan", card
+    assert all(item.get("defaultSelected") is True for item in card["affected"]), card["affected"]
+    # Deselect scene.image and shot.list; keep script.final and character.sheet
+    kept = [item["id"] for item in card["affected"]
+            if item["id"].startswith(("script.final:", "character.sheet:"))]
+    assert len(kept) == 2
+    status, applied = approval(api, session, card, selectedNodeIds=kept)
+    assert status == 200 and applied["op"] == "plan", applied
+    from little_crew.runtime.engine_canvas import build_engine_plan
+    filtered_plan = build_engine_plan(applied["request"])
+    assert filtered_plan["hash"] == applied["nextPlanHash"]
+    filtered_artifacts = {n["artifact"] for n in filtered_plan["nodes"]}
+    assert "shot.list" not in filtered_artifacts and "scene.image" not in filtered_artifacts
+    assert {"script.final", "character.sheet"} <= filtered_artifacts
+    ack_status, ack_body = api.route("POST", path(session, "confirm"), {
+        "actionId": card["id"], "decision": "applied", "idempotencyKey": "ack-filtered",
+        "context": {**canvas, "request": applied["request"], "edits": applied["edits"]},
+    })
+    assert ack_status == 200 and ack_body["state"] == "applied", ack_body
+
+
+def test_director_uploaded_script_blocks_new_episode_tool_and_redirects(board, monkeypatch):
+    api, canvas = board
+    session = create(api, canvas)
+    # Turn 1 uploads a script; Turn 2 asks a follow-up without re-uploading
+    status, _ = message(api, session, "先看看这份剧本设定", key="t1",
+                        attachments=[{"kind": "text", "name": "script.txt", "text": "[场1] 天台\n洛野：风好大。"}],
+                        useModel=False)
+    assert status == 200
+
+    harness = api.director
+    from little_crew.runtime import director_dialogue
+    seen_tools = {}
+
+    def fake_run_dialogue(client, msg, observe, history, handlers, emit, *, mode, check=None,
+                          recent_turns=None, blocked_type=ValueError, disabled_tools=None):
+        seen_tools["disabled"] = disabled_tools
+        res = handlers["propose_episode_brief"](format="短剧", theme="误开新集测试", preproduction=True)
+        emit({"kind": "result", "value": res})
+
+    monkeypatch.setattr(director_dialogue, "run_dialogue", fake_run_dialogue)
+    monkeypatch.setattr(director_dialogue, "select_client", lambda _=None: SimpleNamespace(
+        model_id="deepseek-flash", spec=SimpleNamespace(display_name="DeepSeek", backends=[SimpleNamespace(endpoint="https://x", path="/chat/completions")]),
+    ))
+    monkeypatch.setattr(director_dialogue, "provider_hash", lambda _c: "h")
+    monkeypatch.setattr(director_dialogue, "reasoning_effort", lambda _m, _v, **_k: "low")
+
+    offer = harness.model_offer(
+        {"context": canvas, "message": "帮我把这个剧本铺开完整工作流", "directorMode": "orchestration"},
+        attachments=[{"kind": "text", "name": "script.txt", "text": "[场1] 天台\n洛野：风好大。"}],
+    )
+    events = []
+    harness.model_reply({"id": offer["id"], "context": canvas, "confirmed": True}, events.append)
+    assert "propose_episode_brief" in (seen_tools.get("disabled") or set())
+    result_event = next(e for e in events if e["kind"] == "result")["value"]
+    assert result_event["op"] == "plan", result_event
+    assert "天台" in result_event["reply"] or "不会新建分集" in result_event["reply"]
+
+
+def test_blank_episode_routes_brief_to_current_episode_plan(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITTLE_CREW_RUNS_DIR", str(tmp_path / "runs"))
+    monkeypatch.setenv("LITTLE_CREW_OUT_ROOT", str(tmp_path / "outputs"))
+    api = ApiServer()
+    blank_canvas = {
+        "request": {"episodeId": "E01", "script": "", "manual": True},
+        "seriesKey": "53ab651d-6dec-47e2-8a0b-aa03dff85e17",
+        "nextEpisodeId": "E02",
+        "edits": {},
+    }
+    session = create(api, blank_canvas)
+    code, card = message(api, session, "做一个 60 秒公益广告", useModel=False)
+    assert code == 200 and card["kind"] == "proposal", card
+    assert card["op"] == "plan", card
+    status, applied = approval(api, session, card)
+    assert status == 200 and applied["op"] == "plan", applied
+    assert applied["request"]["episodeId"] == "E01"
+
+    from little_crew.runtime import director_dialogue
+
+    def fake_brief_tool(client, msg, observe, history, handlers, emit, *, mode, check=None,
+                        recent_turns=None, blocked_type=ValueError, disabled_tools=None):
+        res = handlers["propose_episode_brief"](format="短剧", theme="空白画布测试", preproduction=True)
+        emit({"kind": "result", "value": res})
+
+    monkeypatch.setattr(director_dialogue, "run_dialogue", fake_brief_tool)
+    monkeypatch.setattr(director_dialogue, "select_client", lambda _=None: SimpleNamespace(
+        model_id="deepseek-flash", spec=SimpleNamespace(display_name="DeepSeek", backends=[SimpleNamespace(endpoint="https://x", path="/chat/completions")]),
+    ))
+    monkeypatch.setattr(director_dialogue, "provider_hash", lambda _c: "h")
+    monkeypatch.setattr(director_dialogue, "reasoning_effort", lambda _m, _v, **_k: "low")
+
+    offer = api.director.model_offer(
+        {"context": blank_canvas, "message": "帮我从零建立一个短剧工作流", "directorMode": "orchestration"},
+    )
+    events = []
+    api.director.model_reply({"id": offer["id"], "context": blank_canvas, "confirmed": True}, events.append)
+    result_event = next(e for e in events if e["kind"] == "result")["value"]
+    assert result_event["op"] == "plan", result_event
+    status2, applied2 = api.director.apply({"id": result_event["id"], "confirmed": True, "context": blank_canvas})
+    assert status2 == 200 and applied2["op"] == "plan", applied2
+    assert applied2["request"]["episodeId"] == "E01"
+
+
+def test_deselecting_scene_image_drops_it_but_keeps_deferred_products(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITTLE_CREW_RUNS_DIR", str(tmp_path / "runs"))
+    monkeypatch.setenv("LITTLE_CREW_OUT_ROOT", str(tmp_path / "outputs"))
+    api = ApiServer()
+    canvas = {
+        "request": {"episodeId": "E01", "script": "", "manual": True},
+        "seriesKey": "53ab651d-6dec-47e2-8a0b-aa03dff85e17",
+        "nextEpisodeId": "E02",
+        "edits": {},
+    }
+    session = create(api, canvas)
+    script_text = "[场1] 走廊\n洛野：走吧。\n苏白粥：好。"
+    code, card = message(
+        api, session, "按剧本建工作流",
+        attachments=[{"kind": "text", "name": "ep1.txt", "text": script_text}],
+        useModel=False,
+    )
+    assert code == 200 and card["kind"] == "proposal" and card["op"] == "plan", card
+    # Ensure scene.image is currently in card affected and deselect it
+    assert any(item["id"].startswith("scene.image:") for item in card["affected"]), card["affected"]
+    kept = [item["id"] for item in card["affected"] if not item["id"].startswith("scene.image:")]
+    status, applied = approval(api, session, card, selectedNodeIds=kept)
+    assert status == 200 and applied["op"] == "plan", applied
+    products = applied["request"]["products"]
+    assert "scene.image" not in products
+    # Deferred post-storyboard products not yet materialized on the initial canvas must remain preserved
+    assert {"shot.image", "shot.video", "episode.master"} <= set(products)
+
 
 
 

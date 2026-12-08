@@ -76,8 +76,10 @@ def build(images, shots, out_mp4, *, audio: str = "", srt: str = "",
 
     # ② 拼接
     lst = wd / "concat.txt"
-    lst.write_text("".join(f"file '{Path(s).as_posix()}'\n" for s in segs),
-                   encoding="utf-8")
+    lst.write_text(
+        "".join(f"file '{Path(s).resolve().as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'\n" for s in segs),
+        encoding="utf-8",
+    )
     silent = wd / "video_silent.mp4"
     r = _run([ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
               "-f", "concat", "-safe", "0", "-i", str(lst),
@@ -94,7 +96,7 @@ def build(images, shots, out_mp4, *, audio: str = "", srt: str = "",
     vf = ""
     if srt and Path(str(srt)).is_file():
         # 先尝试烧进画面；失败再降级外挂（并如实标记）
-        esc = str(Path(str(srt)).as_posix()).replace(":", r"\:")
+        esc = str(Path(str(srt)).resolve().as_posix()).replace(":", r"\:").replace("'", r"'\''")
         vf = f"subtitles='{esc}'"
         sub_mode = "burned"
     if vf:

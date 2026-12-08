@@ -122,21 +122,38 @@ def _normalize_port_expression(node: Mapping[str, Any]) -> str:
     return f"{node.get('id')}[{','.join(parts)}]"
 
 
+def _canonicalize_any(value: Any) -> Any:
+    """递归规范化任意合法 IR 值（标量/有序列表/映射），返回新对象不共享引用。"""
+    if isinstance(value, Mapping):
+        return {str(k): _canonicalize_any(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_canonicalize_any(v) for v in value]
+    return _canonicalize_scalar(value)
+
+
+_UNORDERED_ASSERTION_KEYS = frozenset({
+    "tokens", "tags", "allow", "allowed", "exclude", "excluded", "required", "forbidden",
+})
+
+
 def _normalize_assertion(assertion: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(assertion, Mapping):
+        raise CanonicalizationError("断言 assertion 必须是对象")
     out: dict[str, Any] = {}
     for key in sorted(assertion):
         val = assertion[key]
-        if isinstance(val, float):
-            out[key] = _quantize(val)
-        elif isinstance(val, list):
-            out[key] = sorted(_canonicalize_scalar(v) for v in val)
+        if isinstance(val, (list, tuple)):
+            items = [_canonicalize_any(v) for v in val]
+            if key in _UNORDERED_ASSERTION_KEYS:
+                items = sorted(items, key=lambda item: (type(item).__name__, canonical_json(item)))
+            out[key] = items
         else:
-            out[key] = _canonicalize_scalar(val) if not isinstance(val, (dict, list)) else val
+            out[key] = _canonicalize_any(val)
     return out
 
 
 def _normalize_node(node: Mapping[str, Any]) -> dict[str, Any]:
-    if "id" not in node or "kind" not in node:
+    if not isinstance(node, Mapping) or "id" not in node or "kind" not in node:
         raise CanonicalizationError("节点必须包含 id 与 kind")
 
     out: dict[str, Any] = {"id": node["id"], "kind": node["kind"]}
@@ -146,28 +163,21 @@ def _normalize_node(node: Mapping[str, Any]) -> dict[str, Any]:
         raw = node.get(section)
         if not raw:
             continue
-        norm: dict[str, Any] = {}
-        for key in sorted(raw):
-            val = raw[key]
-            if isinstance(val, Mapping):
-                # 端口引用 / 资产引用：原样保留（不补默认键，避免哈希噪声）
-                norm[key] = {k: _canonicalize_scalar(v) for k, v in sorted(val.items())}
-            elif isinstance(val, list):
-                norm[key] = [_canonicalize_scalar(v) for v in val]
-            else:
-                norm[key] = _canonicalize_scalar(val)
-        out[section] = norm
+        if not isinstance(raw, Mapping):
+            raise CanonicalizationError(f"节点 {node['id']!r} 的 {section} 必须是对象")
+        out[section] = _canonicalize_any(raw)
 
     # outputs
     raw_outputs = node.get("outputs")
     if raw_outputs:
-        out["outputs"] = {
-            key: dict(sorted(raw_outputs[key].items()))
-            for key in sorted(raw_outputs)
-        }
+        if not isinstance(raw_outputs, Mapping):
+            raise CanonicalizationError(f"节点 {node['id']!r} 的 outputs 必须是对象")
+        out["outputs"] = _canonicalize_any(raw_outputs)
 
     # execution：补默认值后规范化（external 副作用必须可识别，故保留全部字段）
     raw_exec = node.get("execution") or {}
+    if not isinstance(raw_exec, Mapping):
+        raise CanonicalizationError(f"节点 {node['id']!r} 的 execution 必须是对象")
     exec_norm: dict[str, Any] = {}
     for key, default in _NODE_EXECUTION_DEFAULTS.items():
         exec_norm[key] = raw_exec.get(key, default)
@@ -179,50 +189,47 @@ def _normalize_node(node: Mapping[str, Any]) -> dict[str, Any]:
         # 这不是规范化错误，而是可被验收层捕获的语义缺口。此处仅提示，
         # 由 validate 层报出（见 ir_spec.validate）。
         pass
-    out["execution"] = {k: exec_norm[k] for k in sorted(exec_norm)}
+    out["execution"] = _canonicalize_any(exec_norm)
 
     # semantic
     raw_sem = node.get("semantic")
     if raw_sem:
+        if not isinstance(raw_sem, Mapping):
+            raise CanonicalizationError(f"节点 {node['id']!r} 的 semantic 必须是对象")
         sem = dict(_SEMANTIC_DEFAULTS)
         sem.update(raw_sem)
         if sem.get("opaque") is False:
             # opaque=false 是默认值，剔除以减少噪声；true 必须保留
             sem.pop("opaque", None)
-        out["semantic"] = {k: sem[k] for k in sorted(sem)}
+        if sem:
+            out["semantic"] = _canonicalize_any(sem)
 
     # meta.title 保留（参与哈希，因为它会写入执行图 _meta 并影响人工排查基线）
-    title = (node.get("meta") or {}).get("title")
-    if title is not None:
-        out["meta"] = {"title": title}
+    meta_raw = node.get("meta")
+    if isinstance(meta_raw, Mapping) and meta_raw.get("title") is not None:
+        out["meta"] = {"title": _canonicalize_scalar(meta_raw["title"])}
 
     # 统一剔除 UI 与非语义字段
-    return _strip_non_semantic(out)
+    return _strip_non_semantic(out, scope="node")
 
 
-def _strip_non_semantic(obj: Any) -> Any:
-    """递归剔除设计文档 §3.4 步骤 2 列出的非语义字段。"""
+def _strip_non_semantic(obj: Any, *, scope: str = "graph", _path: tuple[str, ...] = ()) -> Any:
+    """按精确路径剔除设计文档 §3.4 步骤 2 列出的非语义字段，避免误删节点 params 同名语义键。"""
     if isinstance(obj, dict):
+        allowed_paths = {("meta", "ui")} if scope == "node" else {
+            ("provenance", "createdAt"),
+            ("provenance", "contentHash"),
+        }
         cleaned = {}
         for key, val in obj.items():
-            if any(_match_strip_path(obj, key, path) for path in _STRIP_PATHS):
+            sub_path = (*_path, key)
+            if sub_path in allowed_paths:
                 continue
-            cleaned[key] = _strip_non_semantic(val)
+            cleaned[key] = _strip_non_semantic(val, scope=scope, _path=sub_path)
         return cleaned
     if isinstance(obj, list):
-        return [_strip_non_semantic(v) for v in obj]
+        return [_strip_non_semantic(v, scope=scope, _path=_path) for v in obj]
     return obj
-
-
-def _match_strip_path(container: Mapping[str, Any], key: str, path: tuple[str, ...]) -> bool:
-    """判断 (container, key) 是否命中要从哈希中剔除的路径。
-
-    由于本函数在递归中不携带完整祖先路径，采用保守策略：
-    只要字段名等于任一 strip 路径的末段，且该字段的父级结构符合预期，
-    即剔除。当前 strip 集合为 {ui, createdAt, contentHash}，三者作为
-    顶层或常见二级字段均属非语义，保守剔除是安全的。
-    """
-    return key == path[-1] and key in {"ui", "createdAt", "contentHash"}
 
 
 def _normalize_edge(edge: Mapping[str, Any]) -> dict[str, Any]:
@@ -247,19 +254,10 @@ def _normalize_edge(edge: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _normalize_binding(binding: Mapping[str, Any]) -> dict[str, Any]:
-    """资产绑定规范化。仅保留影响生成结果或时效判定的字段。"""
-    out: dict[str, Any] = {}
-    for key in sorted(binding):
-        val = binding[key]
-        if isinstance(val, float):
-            out[key] = _quantize(val)
-        elif isinstance(val, Mapping):
-            out[key] = {k: val[k] for k in sorted(val)}
-        elif isinstance(val, list):
-            out[key] = list(val)
-        else:
-            out[key] = val
-    return out
+    """资产绑定规范化。仅保留影响生成结果或时效判定的字段（深拷贝并量化浮点）。"""
+    if not isinstance(binding, Mapping):
+        raise CanonicalizationError("资产绑定必须是对象")
+    return _canonicalize_any(binding)
 
 
 # --------------------------------------------------------------------------
@@ -345,9 +343,11 @@ def normalize(graph: Mapping[str, Any]) -> dict[str, Any]:
     # createdAt / contentHash 已在 _strip_non_semantic 中剔除）
     raw_prov = graph.get("provenance")
     if raw_prov:
-        prov = _strip_non_semantic(dict(raw_prov))
+        if not isinstance(raw_prov, Mapping):
+            raise CanonicalizationError("provenance 必须是对象")
+        prov = _strip_non_semantic({"provenance": dict(raw_prov)}, scope="graph").get("provenance") or {}
         if prov:
-            out["provenance"] = {k: prov[k] for k in sorted(prov)}
+            out["provenance"] = _canonicalize_any(prov)
 
     return out
 
@@ -441,7 +441,7 @@ def condition_fingerprint(
         "fps": int(fps),
     }
     if extra:
-        material["extra"] = {k: extra[k] for k in sorted(extra)}
+        material["extra"] = _canonicalize_any(extra)
     digest = hashlib.md5(
         canonical_json(material).encode("utf-8"), usedforsecurity=False
     ).hexdigest()

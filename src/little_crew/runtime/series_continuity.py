@@ -78,7 +78,9 @@ def resolve(series: Path, root: Path, product: str, key: dict, approved=()) -> d
             return {"value": {"image": asset["image"], "sheet": asset["sheet"]},
                     "exact": not key["change"], "episode": asset.get("episode"), "approved": True}
     rows = series_bible.load(series / "assets", strict=True).get("assets", {})
-    prefix = LABELS[product] + " · "
+    prefixes = [LABELS[product] + " · "]
+    if product == "character.anchor_set":
+        prefixes.append(LABELS[product] + "-")
     matches = []
     for row in rows.values():
         if row.get("removed") or row.get("type") != product or row.get("kind") != "image":
@@ -86,9 +88,10 @@ def resolve(series: Path, root: Path, product: str, key: dict, approved=()) -> d
         metadata = row.get("continuity")
         if not metadata:
             title = row.get("title", "")
-            if not title.startswith(prefix) or title.endswith((" · 原图 A", " · 俯视图 B")):
+            matched_prefix = next((p for p in prefixes if title.startswith(p)), None)
+            if not matched_prefix or title.endswith((" · 原图 A", " · 俯视图 B")):
                 continue
-            metadata = reference_key(product, title[len(prefix):])
+            metadata = reference_key(product, title[len(matched_prefix):])
         if metadata["identity"] != identity:
             continue
         value = row.get("continuityValue") or {"image": row["url"]}

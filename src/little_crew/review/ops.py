@@ -52,7 +52,44 @@ def _num(d: Mapping[str, Any], key: str, *, where: str) -> float:
 
 
 def _optional_num(d: Mapping[str, Any], key: str, default: float) -> float:
-    return float(d[key]) if key in d else default
+    raw = d.get(key)
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except (TypeError, ValueError) as exc:
+        raise AssertionError_(f"参数 {key!r} 必须为数值: {raw!r}") from exc
+
+
+def _obs_float(observed: Mapping[str, Any], key: str, where: str) -> float | AssertionOutcome:
+    raw = observed.get(key)
+    if raw is None or isinstance(raw, bool):
+        return _missing(f"{where} 需要 observed[{key!r}]")
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return _missing(f"{where} 的 observed[{key!r}] 不是有效数值 ({raw!r})")
+
+
+def _obs_int(observed: Mapping[str, Any], key: str, where: str) -> int | AssertionOutcome:
+    raw = observed.get(key)
+    if raw is None or isinstance(raw, bool):
+        return _missing(f"{where} 需要 observed[{key!r}]")
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return _missing(f"{where} 的 observed[{key!r}] 不是有效整数 ({raw!r})")
+
+
+def _exp_int(d: Mapping[str, Any], key: str, *, where: str) -> int:
+    if key not in d or d[key] is None:
+        raise AssertionError_(f"{where} 缺少必需整数参数 {key!r}")
+    if isinstance(d[key], bool):
+        raise AssertionError_(f"{where} 的参数 {key!r} 不能为布尔值")
+    try:
+        return int(d[key])
+    except (TypeError, ValueError) as exc:
+        raise AssertionError_(f"{where} 的参数 {key!r} 不是整数: {d[key]!r}") from exc
 
 
 def _missing(what: str) -> AssertionOutcome:
@@ -89,7 +126,9 @@ def identity_similarity(expected: Mapping[str, Any],
 
     lo = _num(expected, "min", where="identity_similarity")
     hi = _optional_num(expected, "max", 1.0)
-    sim = float(observed["similarity"])
+    sim = _obs_float(observed, "similarity", "identity_similarity")
+    if isinstance(sim, AssertionOutcome):
+        return sim
 
     if lo > hi:
         raise AssertionError_(
@@ -137,7 +176,9 @@ def pairwise_similarity(expected: Mapping[str, Any],
         return _missing("pairwise_similarity 需要 observed['similarity']")
 
     lo = _num(expected, "min", where="pairwise_similarity")
-    sim = float(observed["similarity"])
+    sim = _obs_float(observed, "similarity", "pairwise_similarity")
+    if isinstance(sim, AssertionOutcome):
+        return sim
     passed = sim >= lo
     return AssertionOutcome(
         passed=passed,
@@ -211,7 +252,9 @@ def count_at_least(expected: Mapping[str, Any],
         return _missing(f"count_at_least 需要 observed[{field!r}]")
 
     lo = _num(expected, "min", where="count_at_least")
-    n = float(observed[field])
+    n = _obs_float(observed, field, "count_at_least")
+    if isinstance(n, AssertionOutcome):
+        return n
     passed = n >= lo
     return AssertionOutcome(
         passed=passed,
@@ -229,7 +272,9 @@ def count_at_most(expected: Mapping[str, Any],
         return _missing(f"count_at_most 需要 observed[{field!r}]")
 
     hi = _num(expected, "max", where="count_at_most")
-    n = float(observed[field])
+    n = _obs_float(observed, field, "count_at_most")
+    if isinstance(n, AssertionOutcome):
+        return n
     passed = n <= hi
     return AssertionOutcome(
         passed=passed,
@@ -254,11 +299,13 @@ def duration_within(expected: Mapping[str, Any],
     if "durationSec" not in observed:
         return _missing("duration_within 需要 observed['durationSec']")
 
-    d = float(observed["durationSec"])
+    d = _obs_float(observed, "durationSec", "duration_within")
+    if isinstance(d, AssertionOutcome):
+        return d
     tol = 1e-6
     lo = _optional_num(expected, "min", 0.0)
     hi = _optional_num(expected, "max", float("inf"))
-    if "min" not in expected and "max" not in expected:
+    if expected.get("min") is None and expected.get("max") is None:
         raise AssertionError_("duration_within 至少要给 min 或 max 之一")
 
     passed = (d >= lo - tol) and (d <= hi + tol)
@@ -281,8 +328,14 @@ def resolution_matches(expected: Mapping[str, Any],
         if k not in expected:
             raise AssertionError_(f"resolution_matches 的 expected 缺少 {k!r}")
 
-    w, h = int(observed["width"]), int(observed["height"])
-    ew, eh = int(expected["width"]), int(expected["height"])
+    w = _obs_int(observed, "width", "resolution_matches")
+    if isinstance(w, AssertionOutcome):
+        return w
+    h = _obs_int(observed, "height", "resolution_matches")
+    if isinstance(h, AssertionOutcome):
+        return h
+    ew = _exp_int(expected, "width", where="resolution_matches")
+    eh = _exp_int(expected, "height", where="resolution_matches")
     passed = (w, h) == (ew, eh)
     return AssertionOutcome(
         passed=passed,
@@ -305,7 +358,12 @@ def aspect_ratio_within(expected: Mapping[str, Any],
 
     target = _num(expected, "ratio", where="aspect_ratio_within")
     tol = _optional_num(expected, "tolerance", 0.01)
-    w, h = int(observed["width"]), int(observed["height"])
+    w = _obs_int(observed, "width", "aspect_ratio_within")
+    if isinstance(w, AssertionOutcome):
+        return w
+    h = _obs_int(observed, "height", "aspect_ratio_within")
+    if isinstance(h, AssertionOutcome):
+        return h
     if h == 0:
         return AssertionOutcome(passed=False, observed={"height": 0},
                                 detail="高度为 0，宽高比无定义")
@@ -314,8 +372,9 @@ def aspect_ratio_within(expected: Mapping[str, Any],
     passed = rel <= tol
     return AssertionOutcome(
         passed=passed,
-        observed={"ratio": round(actual, 6), "target": target,
-                  "relativeError": round(rel, 6), "tolerance": tol},
+        observed={"width": w, "height": h, "ratio": round(actual, 6),
+                  "target": target, "relativeError": round(rel, 6),
+                  "tolerance": tol},
         detail=("" if passed else
                 f"宽高比 {actual:.4f} 偏离目标 {target:.4f} 达 {rel:.2%}"
                 f"（容差 {tol:.2%}）"),
@@ -338,13 +397,19 @@ def byte_size_within(expected: Mapping[str, Any],
     if "bytes" not in observed:
         return _missing("byte_size_within 需要 observed['bytes']")
 
-    n = int(observed["bytes"])
-    # ⚠️ 上限用 `None` 表示"无上限"，**不能用 `float('inf')` 再 int()** ——
-    # `int(float('inf'))` 抛 OverflowError。这个 bug 是自检抓出来的：
-    # 只给下限（`minBytes`）而调用 `int(inf)` 会直接崩，
-    # 而"只关心文件别太小"恰恰是最常见的用法。
+    n = _obs_int(observed, "bytes", "byte_size_within")
+    if isinstance(n, AssertionOutcome):
+        return n
     hi_raw = expected.get("maxBytes")
-    hi = int(hi_raw) if hi_raw is not None else None
+    if hi_raw is not None:
+        if isinstance(hi_raw, bool):
+            raise AssertionError_("byte_size_within 的参数 'maxBytes' 不能为布尔值")
+        try:
+            hi: int | None = int(hi_raw)
+        except (TypeError, ValueError) as exc:
+            raise AssertionError_(f"byte_size_within 的参数 'maxBytes' 不是整数: {hi_raw!r}") from exc
+    else:
+        hi = None
     lo = int(_optional_num(expected, "minBytes", 0))
     passed = n >= lo and (hi is None or n <= hi)
     return AssertionOutcome(
@@ -562,7 +627,9 @@ def audio_track_present(expected: Mapping[str, Any],
             detail=(f"产物（{obs['container'] or '未知容器'}）**没有音轨**。"
                     f"若用 H3 这类音画同出的模型，音轨是白送的，"
                     f"缺了说明请求/落盘环节把它丢了"))
-    if want_video and has_video is False:
+    if want_video and has_video is None:
+        return _missing("audio_track_present 需要 observed['hasVideo']（requireVideo=True）")
+    if want_video and not has_video:
         return AssertionOutcome(
             passed=False, observed=obs,
             detail="有音轨但没有视频轨 —— 只有声音不构成成片")

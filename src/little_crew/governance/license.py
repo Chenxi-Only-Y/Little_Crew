@@ -41,6 +41,7 @@ __all__ = [
     "DeploymentContext",
     "LicenseVerdict",
     "LICENSE_CATALOG",
+    "lookup_license",
     "ReviewedLicense",
     "UNVERIFIED",
     "NONCOMMERCIAL",
@@ -322,7 +323,44 @@ LICENSE_CATALOG: Mapping[str, LicenseInfo] = {
     "z-image-turbo": LicenseInfo(
         APACHE_2_0, commercial_use=True, verified=False,
         note="⚠️ 待核实：Z-Image 权重许可证与所用 4bit 量化版的再分发条款"),
+    "image-cloud": LicenseInfo(
+        "OpenAI-compatible Image API ToS", commercial_use=True, verified=False,
+        note="⚠️ 服务条款未逐条核实：云端出图 API 的商用归属权与留存条款需部署方核实"),
+    "breeze-tts-local": LicenseInfo(
+        "Breeze TTS GGUF / Local Runtime", commercial_use=True, verified=False,
+        note="⚠️ 待核实：本地 breeze-tts-2 模型与参考音色的商用再分发条款需部署方核实"),
 }
+
+
+_EU_COUNTRIES: frozenset[str] = frozenset({
+    "EU",
+    "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR",
+    "DE", "GR", "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL",
+    "PL", "PT", "RO", "SK", "SI", "ES", "SE",
+})
+
+_MODEL_ID_ALIASES: dict[str, str] = {
+    "mimo-v2.6-flash": "mimo",
+    "GLM-5.3-flash": "glm",
+    "glm-5.3-flash": "glm",
+    "vlm-judge-cloud": "qwen3-vl-max",
+    "sdxl-base": "sdxl-base-1.0",
+    "wan22-5b-ti2v": "wan2.2-5b",
+    "h3-native-audio": "minimax-h3",
+}
+
+
+def lookup_license(
+    model_id: str, catalog: Mapping[str, LicenseInfo] | None = None,
+) -> LicenseInfo | None:
+    """按 model_id 或已登记的 license_id 别名查找授权信息。"""
+    cat = LICENSE_CATALOG if catalog is None else catalog
+    if model_id in cat:
+        return cat[model_id]
+    alias = _MODEL_ID_ALIASES.get(model_id)
+    if alias and alias in cat:
+        return cat[alias]
+    return None
 
 
 # ==========================================================================
@@ -337,7 +375,9 @@ class LicenseGate:
         catalog: Mapping[str, LicenseInfo] | None = None,
         context: DeploymentContext | None = None,
     ) -> None:
-        self.catalog: dict[str, LicenseInfo] = dict(catalog or LICENSE_CATALOG)
+        self.catalog: dict[str, LicenseInfo] = dict(
+            LICENSE_CATALOG if catalog is None else catalog
+        )
         self.context = context or DeploymentContext()
 
     # ---- 目录管理 ------------------------------------------------------
@@ -347,14 +387,14 @@ class LicenseGate:
         self.catalog[model_id] = info
 
     def info(self, model_id: str) -> LicenseInfo | None:
-        return self.catalog.get(model_id)
+        return lookup_license(model_id, self.catalog)
 
     # ---- 判定 ----------------------------------------------------------
 
     def check(self, model_id: str, context: DeploymentContext | None = None) -> LicenseVerdict:
         """对单个模型判定。返回携带可读理由的结果。"""
         ctx = context or self.context
-        info = self.catalog.get(model_id)
+        info = self.info(model_id)
 
         # 0) 目录中无记录 -> 视为未核实
         if info is None:
@@ -386,28 +426,24 @@ class LicenseGate:
                 reason=f"授权信源冲突，必须人工核实：{info.note}",
                 triggered_rule="CONFLICTING_SOURCES",
             )
+        unverified_accepted = False
         if not info.verified:
             # **自定义供应商**：用户自备 key、自担授权责任（2026-11-13）。
-            # 默认仍拒绝；只有显式 `LITTLE_CREW_ALLOW_UNVERIFIED=1` 才放行，
-            # 且裁决里写明"用户显式接受风险"——不能假装它已核实。
+            # 默认仍拒绝；只有显式 `LITTLE_CREW_ALLOW_UNVERIFIED=1` 才允许继续进入规则检查，
+            # 绝不能跳过后续的商用/地区/营收/AUP 限制与归属署名要求。
             try:
                 from little_crew.config import allow_unverified_risk
 
                 _allow = allow_unverified_risk()
             except Exception:                                 # noqa: BLE001
                 _allow = False
-            if _allow:
+            if not _allow:
                 return LicenseVerdict(
-                    Verdict.ALLOW, model_id,
-                    reason=(f"授权**未核实**，但用户显式接受风险"
-                            f"（LITTLE_CREW_ALLOW_UNVERIFIED=1）：{info.note}"),
-                    triggered_rule="UNVERIFIED_ACCEPTED_RISK",
+                    Verdict.NEEDS_REVIEW, model_id,
+                    reason=f"授权未核实，拒绝自动启用：{info.note}",
+                    triggered_rule="UNVERIFIED",
                 )
-            return LicenseVerdict(
-                Verdict.NEEDS_REVIEW, model_id,
-                reason=f"授权未核实，拒绝自动启用：{info.note}",
-                triggered_rule="UNVERIFIED",
-            )
+            unverified_accepted = True
 
         # 1) 非商用 + 商用场景 -> 拒绝
         if ctx.commercial and not info.commercial_use:
@@ -417,21 +453,25 @@ class LicenseGate:
                 triggered_rule="NONCOMMERCIAL_IN_COMMERCIAL_CTX",
             )
 
-        # 2) 地区排除
-        if ctx.region and ctx.region.upper() in {r.upper() for r in info.excluded_regions}:
+        # 2) 地区排除（将 EU 展开到全部欧盟成员国 ISO 码，并去空白）
+        region = (ctx.region or "").strip().upper()
+        excluded = {r.strip().upper() for r in info.excluded_regions if r.strip()}
+        if "EU" in excluded:
+            excluded |= _EU_COUNTRIES
+        if region and region in excluded:
             return LicenseVerdict(
                 Verdict.DENY, model_id,
-                reason=f"授权排除部署地区 {ctx.region}（排除清单 "
+                reason=f"授权排除部署地区 {region}（排除清单 "
                        f"{', '.join(info.excluded_regions)}）",
                 triggered_rule="REGION_EXCLUDED",
             )
 
-        # 3) 营收门槛（仅商用场景下有意义）
+        # 3) 营收门槛（仅商用场景下有意义；规则要求 < threshold，故 >= threshold 拒绝）
         if (ctx.commercial and info.revenue_threshold_usd is not None
-                and ctx.annual_revenue_usd > info.revenue_threshold_usd):
+                and ctx.annual_revenue_usd >= info.revenue_threshold_usd):
             return LicenseVerdict(
                 Verdict.DENY, model_id,
-                reason=f"年营收 {ctx.annual_revenue_usd:,} 美元超过免费商用门槛 "
+                reason=f"年营收 {ctx.annual_revenue_usd:,} 美元达到或超过免费商用门槛 "
                        f"{info.revenue_threshold_usd:,} 美元，需另行申请商业授权",
                 triggered_rule="REVENUE_THRESHOLD_EXCEEDED",
             )
@@ -445,10 +485,19 @@ class LicenseGate:
             )
 
         # C) 通过。若要求归属标注，把文本一并返回，由上层注入产品界面
+        attr = info.attribution_text if info.attribution_required else ""
+        if unverified_accepted:
+            return LicenseVerdict(
+                Verdict.ALLOW, model_id,
+                reason=(f"授权**未核实**，但用户显式接受风险"
+                        f"（LITTLE_CREW_ALLOW_UNVERIFIED=1）：{info.note}"),
+                attribution_text=attr,
+                triggered_rule="UNVERIFIED_ACCEPTED_RISK",
+            )
         return LicenseVerdict(
             Verdict.ALLOW, model_id,
             reason=f"{info.license_id} 在当前部署情形下允许使用",
-            attribution_text=info.attribution_text if info.attribution_required else "",
+            attribution_text=attr,
             triggered_rule="OK",
         )
 
@@ -484,7 +533,7 @@ class LicenseGate:
         """C) 汇总需要展示的归属标注，供成片尾帧/关于页自动注入。"""
         out: list[str] = []
         for mid in model_ids:
-            info = self.catalog.get(mid)
+            info = self.info(mid)
             if info and info.attribution_required and info.attribution_text:
                 if info.attribution_text not in out:
                     out.append(info.attribution_text)

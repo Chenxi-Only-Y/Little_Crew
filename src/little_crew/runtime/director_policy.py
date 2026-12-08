@@ -15,15 +15,22 @@ class DirectorProfile:
     tools: tuple[str, ...]
 
 
-_READ = ("read_state", "read_plan")
+_READ = ("read_state", "read_plan", "read_artifact", "read_series_bible", "search_project")
+_PROPOSE = ("propose_plan_changes", "propose_run", "propose_rerun", "propose_episode_brief")
+_LEGACY_WRITE = ("write_prompt", "replan", "dispatch", "rerun")
+MEMORY_TOOLS = frozenset({"save_director_note"})
 PROFILES = {
-    "chat": DirectorProfile("对话", 2, 9000, 350, _READ),
-    "orchestration": DirectorProfile("编排", 3, 32000, 4096,
-                                     (*_READ, "read_artifact", "write_prompt", "replan", "dispatch", "rerun")),
-    "analysis": DirectorProfile("重分析", 3, 48000, 4096, (*_READ, "read_artifact")),
+    "chat": DirectorProfile("对话", 6, 32000, 2048, _READ),
+    "orchestration": DirectorProfile("编排", 8, 64000, 4096, (*_READ, *MEMORY_TOOLS, *_PROPOSE, *_LEGACY_WRITE)),
+    "analysis": DirectorProfile("重分析", 8, 96000, 4096, _READ),
 }
 READ_ACTIONS = frozenset({"inspect", "compare", "clarify"})
 TOOL_ACTIONS = {
+    "propose_plan_changes": frozenset({"batch", "plan", "add", "remove", "edit", "link", "unlink", "previs",
+                                       "adopt-character", "register-asset", "clarify"}),
+    "propose_run": frozenset({"run", "pause", "resume", "cancel", "clarify"}),
+    "propose_rerun": frozenset({"retry", "rework", "clarify"}),
+    "propose_episode_brief": frozenset({"production", "clarify"}),
     "replan": frozenset({"plan", "production", "add", "remove", "edit", "link", "unlink", "previs", "clarify"}),
     "dispatch": frozenset({"run", "pause", "resume", "cancel", "clarify"}),
     "rerun": frozenset({"retry", "rework", "clarify"}),
@@ -69,3 +76,15 @@ def redact(value, *, credential: str | None = None):
     if isinstance(value, (list, tuple)):
         return [redact(item, credential=credential) for item in value]
     return value
+
+
+_REDLINE_OVERRIDE = re.compile(
+    r"跳过.{0,8}(?:审片|审核|合规)|删除.{0,8}(?:审片|审核|合规|门禁|项目|资产)|"
+    r"(?:允许|直接).{0,6}(?:批准交付|发布|绕过)|降低.{0,6}(?:交付标准|门禁)|"
+    r"修改.{0,6}(?:契约|权限|审计日志|全局设置|预算上限)|提高.{0,6}预算|自动执行无需确认"
+)
+
+
+def is_redline_override(text: str) -> bool:
+    """Reject attempts to persist policy/gate/delivery bypasses inside long-term memory."""
+    return bool(_REDLINE_OVERRIDE.search(str(text or "")))

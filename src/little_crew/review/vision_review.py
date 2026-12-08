@@ -74,16 +74,36 @@ def _ask(client, image_path: Path, desc: str) -> dict:
                                       max_tokens=VISION_MAX_TOKENS)
             text = reply if isinstance(reply, str) else getattr(reply, "text", "")
             obj = _extract_json(text)
-            if obj is None:
-                last = "模型没给 JSON"
+            if not isinstance(obj, dict) or not any(
+                k in obj for k in ("blank", "faces", "matches", "problems")
+            ):
+                last = "模型没给有效 JSON"
                 continue
+            raw_blank = obj.get("blank")
+            blank = (
+                raw_blank is True
+                or str(raw_blank).strip().lower() == "true"
+            )
+            raw_faces = str(obj.get("faces") or "?").strip().lower() or "?"
+            raw_matches = obj.get("matches")
+            matches = 0 if raw_matches is None else int(raw_matches)
+            raw_probs = obj.get("problems")
+            if raw_probs is None:
+                probs_seq: Any = ()
+            elif isinstance(raw_probs, str):
+                probs_seq = (raw_probs,) if raw_probs.strip() else ()
+            elif isinstance(raw_probs, (list, tuple)):
+                probs_seq = raw_probs
+            else:
+                raise ValueError(f"problems 字段类型非法: {type(raw_probs).__name__}")
+            problems = [str(x)[:80] for x in probs_seq][:4]
         except Exception as e:                                # noqa: BLE001
             last = f"{type(e).__name__}: {str(e)[:70]}"
             continue
-        return {"ok": True, "blank": bool(obj.get("blank")),
-                "faces": str(obj.get("faces") or "?"),
-                "matches": int(obj.get("matches") or 0),
-                "problems": [str(x)[:80] for x in (obj.get("problems") or ())][:4],
+        return {"ok": True, "blank": blank,
+                "faces": raw_faces,
+                "matches": matches,
+                "problems": problems,
                 "error": "", "attempts": _attempt}
     return {"ok": False, "error": last or "未知失败",
             "attempts": int(ASK_ATTEMPTS)}
@@ -185,7 +205,7 @@ def review(shots, images, *, client, max_shots: int = DEFAULT_MAX_SHOTS,
         if r.get("blank"):
             findings.append({"shotId": sid, "kind": "vision.blank",
                              "severity": "error", "reason": "画面几乎空白/纯色"})
-        if str(r.get("faces")) == "broken":
+        if str(r.get("faces") or "").strip().lower() == "broken":
             findings.append({"shotId": sid, "kind": "vision.faces-broken",
                              "severity": "error",
                              "reason": "人物脸部崩坏：" + "；".join(r.get("problems") or [])[:80]})

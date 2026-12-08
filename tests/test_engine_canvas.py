@@ -2861,3 +2861,376 @@ def test_workspace_folders_prepare_and_collect(tmp_path):
     assert moved.is_dir() and (moved / "角色" / target.name).is_file()
     assert not (tmp_path / "workspace" / "第一季").exists()
     assert renamed["episode"] == str(moved)
+
+
+def test_llm_script_scenes_include_index_and_scene_image_handles_legacy_draft(tmp_path, monkeypatch):
+    from little_crew.agent.messages import ScriptDraft
+    from little_crew.agent.orchestrator import CrewOrchestrator
+    from little_crew.agent.protocol import Budget, CallEnvelope, CapabilityRegistry, LayerRuntime
+    from little_crew.agent.roles.script_llm import ScreenwriterLlm
+    from little_crew.runtime.node_workflow import _role
+
+    class FakeClient:
+        call_log = []
+
+        def chat_json(self, *_args, **_kwargs):
+            return {
+                "title": "夜雨",
+                "scenes": [{"scene_id": "S01", "heading": "站台", "characters": ["苏白粥"], "text": "@苏白粥 站在站台。"}],
+            }
+
+    writer = ScreenwriterLlm(client=FakeClient())
+    res = writer(envelope=CallEnvelope(
+        trace_id="t1", span_id="s1", parent_span_id=None, caller="test",
+        callee="screenwriter", callee_kind="agent", capability="script.draft",
+        payload={"source.novel": "站台故事", "episodeId": "E01"}, budget=Budget(), depth=0,
+    ), runtime=LayerRuntime(CapabilityRegistry()))
+    assert res.ok
+    draft = res.output["script.draft"]
+    assert draft.scenes[0]["index"] == 1
+    assert draft.scenes[0]["id"] == "S01" and draft.scenes[0]["scene_id"] == "S01"
+
+    # Legacy cached draft (missing "index" and "id") must also resolve scene=1 cleanly
+    legacy_draft = ScriptDraft(
+        frm="screenwriter", to="scene_designer", stage="script", episode_id="E01", title="夜雨",
+        scenes=({"scene_id": "S01", "heading": "站台", "characters": ["苏白粥"], "text": "@苏白粥 等车"},),
+    )
+    media = tmp_path / "media"
+    media.mkdir()
+    sample = tmp_path / "scene.png"
+    Image.new("RGB", (64, 64), "navy").save(sample)
+    from little_crew.runtime.node_workflow_roles import RoleRun
+
+    run = RoleRun(
+        CrewOrchestrator(),
+        {"id": "scene.image:scene-1", "output": "scene.image", "role": "scene_designer", "engine": "image",
+         "episodeId": "E01", "scene": 1, "params": {}},
+        {"script.final": legacy_draft,
+         "scene.library": {"scenes": [{"sceneId": "S01", "space": "站台"}]}},
+        media, None, lambda _req: sample,
+    )
+    value = _role(run, {"capability": "scene.design"})
+    assert value["scene"]["sceneId"] == "S01"
+
+
+def test_character_extraction_naming_and_preproduction_replan():
+    from little_crew.agent.episode_showrunner import plan_episode_outline
+    from little_crew.runtime.engine_canvas import build_engine_plan, reconcile_preproduction
+
+    script = (
+        "[场1] 夜景街道\n"
+        "人物：苏白粥（女主）、顾沉\n"
+        "旁白：「夜深了。」\n"
+        "画面：霓虹闪烁\n"
+        "主题：都市甜宠\n"
+        "成片目标：60秒\n"
+        "苏白粥（笑）：今晚去吃夜宵吧\n"
+        "林夏：「好呀。」\n"
+        "@陆离 站在路灯下。"
+    )
+    outline = plan_episode_outline(script, "E01", None)
+    assert set(outline["characters"]) == {"苏白粥", "顾沉", "林夏", "陆离"}
+
+    plan = build_engine_plan({
+        "episodeId": "E01", "shotMode": "storyboard", "style": "", "pace": "steady",
+        "products": ["script.final", "character.sheet", "character.anchor_set", "shot.list"],
+        "script": "[场1] 站台\n她独自站在夜色中等待。",
+    })
+    assert plan["characters"] == []
+
+    replan = reconcile_preproduction(
+        {"episodeId": "E01", "shotMode": "storyboard", "style": "", "pace": "steady",
+         "products": ["script.final", "character.sheet", "character.anchor_set", "shot.list"],
+         "script": "[场1] 站台\n她独自站在夜色中等待。"},
+        plan,
+        character_sheet={"sheets": [{"name": "苏白粥", "promptFragment": "黑长直发、黑色大衣"}]},
+    )
+    assert replan is not None and replan["reason"] == "assets"
+    anchor = next(n for n in replan["plan"]["nodes"] if n["artifact"] == "character.anchor_set")
+    assert anchor["title"] == "角色参考图-苏白粥"
+    assert anchor["params"]["title"] == "苏白粥"
+
+
+def test_extract_json_repair_truncation_and_storyboard_single_scene_split():
+    from little_crew.agent.llm import LLMError, extract_json
+    from little_crew.agent.messages import ScriptDraft
+    from little_crew.agent.orchestrator import CrewOrchestrator
+    from little_crew.agent.protocol import Budget, CallEnvelope, CapabilityRegistry, LayerRuntime
+    from little_crew.agent.roles.storyboard_artist import StoryboardArtistLlm
+    from little_crew.models.registry import build_default_registry
+
+    assert extract_json('{"shots": [{"a": 1},]}') == {"shots": [{"a": 1}]}
+    with pytest.raises(LLMError) as exc_info:
+        extract_json('{"shots": [{"sceneId": "S01"')
+    assert exc_info.value.kind == "output-limit"
+
+    reg = build_default_registry()
+    assert "{max_tokens}" in reg.get("deepseek-flash").backends[0].body_template_json
+    assert "{max_tokens}" in reg.get("mimo-v2.6-flash").backends[0].body_template_json
+
+    class SplitClient:
+        def __init__(self):
+            self.call_log = []
+            self.calls = 0
+
+        def chat_json(self, prompt, **_kwargs):
+            self.calls += 1
+            if "分段切镜" not in prompt:
+                raise LLMError("bad-json", "截断")
+            return {"shots": [{
+                "sceneId": "S01", "shotSize": "medium", "cameraMovement": "static",
+                "action": "stand", "durationSec": 4.0, "characters": ["苏白粥"], "description": "站立望向街角",
+            }]}
+
+    artist = StoryboardArtistLlm(client=SplitClient(), max_shots=12, strict_schema=False)
+    long_text = "夜风吹过长街，苏白粥握紧围巾快步走过路灯下。" * 25
+    draft = ScriptDraft(
+        frm="screenwriter", to="storyboard_artist", stage="script", episode_id="E01", title="夜行",
+        scenes=({"id": "S01", "scene_id": "S01", "index": 1, "heading": "长街", "characters": ["苏白粥"], "text": long_text},),
+    )
+    res = artist(envelope=CallEnvelope(
+        trace_id="t2", span_id="s2", parent_span_id=None, caller="test",
+        callee="storyboard_artist", callee_kind="agent", capability="shot.list",
+        payload={"script.final": draft}, budget=Budget(), depth=0,
+    ), runtime=LayerRuntime(CapabilityRegistry()))
+    assert res.ok and len(res.output["shot.list"].shots) == 2
+
+
+def test_split_episode_scripts_chapters_and_unmarked_long_prose():
+    from little_crew.agent.episode_showrunner import split_episode_scripts
+
+    chaptered = (
+        "第一章 相遇\n@苏白粥 在咖啡店避雨，遇见了陌生人。\n"
+        "第二章 重逢\n@顾沉 把伞递给她。\n"
+        "第三章 告别\n列车鸣笛驶离站台。"
+    )
+    by_chapters = split_episode_scripts(chaptered)
+    assert len(by_chapters) == 3 and by_chapters[0]["title"] == "相遇"
+
+    prose = ("夜色安静，街灯拉长了两人的影子。苏白粥低头翻开旧笔记本，决定把当年没说出口的话写完。\n\n" * 400).strip()
+    assert len(prose) > 12000
+    auto_split = split_episode_scripts(prose)
+    assert 2 <= len(auto_split) <= 30
+    assert all(len(ep["script"]) <= 12000 for ep in auto_split)
+
+
+def test_character_extraction_filters_action_clauses_and_allows_row_deletion():
+    from little_crew.agent.roles.script_rules import extract_characters
+    from little_crew.runtime.engine_canvas import build_engine_plan, reconcile_preproduction
+    from little_crew.runtime.workflow_text_artifacts import apply_text_edit, editable_fields_meta
+
+    script = (
+        "[场1] 校门口\n"
+        "洛野：来了。\n"
+        "苏白粥：等很久了吧。\n"
+        "司机：请上车。\n"
+        "门卫：登记一下。\n"
+        "洛野低头看手机：我先回个消息。\n"
+    )
+    chars = extract_characters(script)
+    assert "洛野" in chars and "苏白粥" in chars
+    assert "洛野低头看手机" not in chars
+
+    sheet = {
+        "count": 2,
+        "sheets": [
+            {"kind": "character.sheet", "name": "洛野", "promptFragment": "短发少年"},
+            {"kind": "character.sheet", "name": "误提角色", "promptFragment": "待删"},
+        ],
+    }
+    meta = editable_fields_meta("character.sheet", sheet)
+    assert any(f.get("removable") and f.get("groupIndex") == 1 for f in meta)
+    updated = apply_text_edit("character.sheet", sheet, remove_indices=[1])
+    assert updated["count"] == 1 and [row["name"] for row in updated["sheets"]] == ["洛野"]
+    plan = build_engine_plan({
+        "episodeId": "E01", "script": script, "shotMode": "storyboard",
+        "products": ["script.final", "character.sheet", "character.anchor_set"],
+        "characterRoster": ["洛野", "误提角色"],
+    })
+    reconciled = reconcile_preproduction(
+        {"episodeId": "E01", "script": script, "shotMode": "storyboard",
+         "products": ["script.final", "character.sheet", "character.anchor_set"]},
+        plan, character_sheet=updated,
+    )
+    assert reconciled is not None
+    assert reconciled["plan"]["characters"] == ["洛野"]
+    assert not any("误提角色" in n["title"] for n in reconciled["plan"]["nodes"])
+
+
+def test_character_anchor_runs_from_upstream_sheet_or_series_library_and_direct_adopt(tmp_path):
+    from little_crew.runtime import series_assets, series_characters, series_continuity
+
+    media = tmp_path / "media"
+    media.mkdir()
+    img = tmp_path / "anchor.png"
+    Image.new("RGB", (64, 64), "navy").save(img)
+    frame_name = "a" * 32 + ".png"
+    (media / frame_name).write_bytes(img.read_bytes())
+
+    series_dir = tmp_path / "series"
+    saved = series_characters.save_asset(
+        series_dir, media,
+        {"episode": "E01", "label": "日常", "image": f"/v1/workflow-media/{frame_name}",
+         "sheet": {"kind": "character.sheet", "name": "洛野", "aliases": [], "promptFragment": "黑发校服"}},
+    )
+    key = series_continuity.reference_key("character.anchor_set", "洛野")
+    series_assets.archive(series_dir, media, "E01", [{
+        "value": {"image": f"/v1/workflow-media/{frame_name}"},
+        "title": "角色参考图-洛野",
+    }], continuity=key, auto=True)
+    matched = series_continuity.resolve(series_dir, media, "character.anchor_set", key, [saved])
+    assert matched is not None
+
+    # 1. character.anchor_set runs directly from upstream character.sheet without script.final or prompt
+    workflow = {
+        "nodes": [
+            {"id": "src", "output": "script.final", "engine": "text", "episodeId": "E02",
+             "text": "[场1] 走廊\n洛野：走吧。", "params": {}},
+            {"id": "cs", "role": "character_designer", "output": "character.sheet", "engine": "text",
+             "episodeId": "E02", "params": {}},
+            {"id": "ca", "role": "character_designer", "output": "character.anchor_set", "engine": "image",
+             "episodeId": "E02", "params": {"title": "洛野"}},
+        ],
+        "edges": [
+            {"from": "src", "to": "cs", "label": "script.final"},
+            {"from": "cs", "to": "ca", "label": "character.sheet"},
+        ],
+        "target": "ca",
+    }
+    res = execute_node_workflow(workflow, media_root=media, render_image=lambda _: img)
+    assert res["nodes"]["ca"]["status"] == "ready", res["nodes"]["ca"]
+
+    # 2. seriesAssetId + optional prompt works together without conflict
+    rendered_prompts = []
+    request = {"episodeId": "E02", "script": "[场1] 走廊\n洛野：走吧。", "shotMode": "storyboard",
+               "products": ["script.final", "character.sheet", "character.anchor_set"]}
+    plan = build_engine_plan(request)
+    ca_id = next(n["id"] for n in plan["nodes"] if n["artifact"] == "character.anchor_set")
+    _, wf_combo = engine_workflow({
+        "plan": request, "confirmedHash": plan["hash"], "target": ca_id,
+        "edits": {ca_id: {"seriesAssetId": saved["id"], "sourceText": "换上白色风衣"}},
+    })
+    res_combo = execute_node_workflow(
+        wf_combo, media_root=media, series_assets={saved["id"]: saved},
+        render_image=lambda body: rendered_prompts.append(body["prompt"]) or img,
+    )
+    assert res_combo["nodes"][ca_id]["status"] == "ready", res_combo["nodes"][ca_id]
+    assert rendered_prompts and "换上白色风衣" in rendered_prompts[0]
+
+    # 3. Direct deliverable upload (adoptReference: True) bypasses upstream & model even with sourceText & upstream links
+    _, workflow = engine_workflow({
+        "plan": request, "confirmedHash": plan["hash"], "target": ca_id,
+        "edits": {ca_id: {"referenceImages": [frame_name], "adoptReference": True, "sourceText": "附带说明"}},
+    })
+    assert not any(edge["to"] == ca_id for edge in workflow["edges"])
+    res_adopt = execute_node_workflow(workflow, media_root=media)
+    assert res_adopt["nodes"][ca_id]["status"] == "ready", res_adopt["nodes"][ca_id]
+    assert res_adopt["nodes"][ca_id]["value"]["image"].startswith("/v1/workflow-media/")
+
+
+def test_direct_script_text_artifact_reconciles_and_runs_character_sheet(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITTLE_CREW_RUNS_DIR", str(tmp_path / "runs"))
+    monkeypatch.setenv("LITTLE_CREW_OUT_ROOT", str(tmp_path / "outputs"))
+    api = ApiServer()
+    request = {
+        "episodeId": "E01", "script": "[场1] 空室\n待生成。",
+        "preserveScript": False, "shotMode": "storyboard",
+        "products": ["script.final", "character.sheet", "character.anchor_set"],
+    }
+    plan = build_engine_plan(request)
+    sf_id = next(n["id"] for n in plan["nodes"] if n["artifact"] == "script.final")
+    cs_id = next(n["id"] for n in plan["nodes"] if n["artifact"] == "character.sheet")
+    direct_script = "[场1] 夜雨巷口\n@苏白粥 打着黑伞停下。\n@洛野 走近一步。"
+
+    status, edited = api.route("POST", "/v1/engine-text-artifact", {
+        "plan": request, "confirmedHash": plan["hash"], "nodeId": sf_id, "directText": direct_script,
+    })
+    assert status == 200, edited
+    assert edited["revisionId"]
+    assert edited["replan"] is not None
+    assert "苏白粥" in edited["replan"]["plan"]["characters"]
+
+    reconciled_plan = edited["replan"]["plan"]
+    _, wf = engine_workflow({
+        "plan": edited["replan"]["request"], "confirmedHash": reconciled_plan["hash"],
+        "target": cs_id, "reuseInputs": True,
+        "edits": {sf_id: {"textRevision": edited["revisionId"]}},
+    })
+    out = execute_node_workflow(wf, media_root=tmp_path)
+    assert out["nodes"][cs_id]["status"] == "ready", out["nodes"][cs_id]
+    names = {c["name"] for c in out["nodes"][cs_id]["value"]["sheets"]}
+    assert {"苏白粥", "洛野"} <= names
+
+
+def test_character_sheet_llm_tolerant_name_matching_and_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture")
+    monkeypatch.setenv("LITTLE_CREW_RUNS_DIR", str(tmp_path / "runs"))
+    monkeypatch.setenv("LITTLE_CREW_OUT_ROOT", str(tmp_path / "outputs"))
+    request = {
+        "episodeId": "E01",
+        "script": "[场1] 走廊\n@洛野 等候。\n@苏白粥 走过来。\n@司机 停好车。",
+        "shotMode": "storyboard",
+        "products": ["script.final", "character.sheet"],
+    }
+    plan = build_engine_plan(request)
+    cs_id = next(n["id"] for n in plan["nodes"] if n["artifact"] == "character.sheet")
+
+    def fake_reply(_http_request, **_):
+        # LLM annotates one character name with parenthetical and omits "司机" completely
+        payload = {"designs": [
+            {"name": "洛野（男主）", "appearance": "短发，黑色风衣"},
+            {"name": "苏白粥", "appearance": "长直发，米色针织衫"},
+        ]}
+        return BytesIO(json.dumps({"choices": [{"message": {"content": json.dumps(payload)},
+                                                "finish_reason": "stop"}]}).encode())
+
+    monkeypatch.setattr("little_crew.agent.llm._net.urlopen", fake_reply)
+    _, wf = engine_workflow({
+        "plan": request, "confirmedHash": plan["hash"], "target": cs_id, "confirmModelUse": True,
+        "edits": {cs_id: {"model": "deepseek-flash"}},
+    })
+    out = execute_node_workflow(wf, media_root=tmp_path)
+    assert out["nodes"][cs_id]["status"] == "ready", out["nodes"][cs_id]
+    by_name = {c["name"]: c for c in out["nodes"][cs_id]["value"]["sheets"]}
+    assert set(by_name) == {"洛野", "苏白粥", "司机"}
+    assert "黑色风衣" in by_name["洛野"]["promptFragment"]
+    assert by_name["司机"]["promptFragment"]
+
+
+def test_concurrent_character_and_scene_runs_with_uncached_source_script(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITTLE_CREW_RUNS_DIR", str(tmp_path / "runs"))
+    monkeypatch.setenv("LITTLE_CREW_OUT_ROOT", str(tmp_path / "outputs"))
+    api = ApiServer()
+    request = {
+        "episodeId": "E01",
+        "script": "[场1] 雨夜站台\n@洛野 与 @苏白粥 并肩等车。",
+        "shotMode": "storyboard",
+        "products": ["script.final", "character.sheet", "scene.library"],
+    }
+    plan = build_engine_plan(request)
+    cs_id = next(n["id"] for n in plan["nodes"] if n["artifact"] == "character.sheet")
+    sl_id = next(n["id"] for n in plan["nodes"] if n["artifact"] == "scene.library")
+
+    # Submitting individual runs with reuseInputs=True when upstream is uncached source script.final
+    st1, r1 = api.route("POST", "/v1/engine-workflow", {
+        "plan": request, "confirmedHash": plan["hash"], "target": cs_id, "reuseInputs": True,
+    })
+    st2, r2 = api.route("POST", "/v1/engine-workflow", {
+        "plan": request, "confirmedHash": plan["hash"], "target": sl_id, "reuseInputs": True,
+    })
+    assert st1 == 202 and st2 == 202
+
+    deadline = monotonic() + 10
+    d1 = d2 = None
+    while monotonic() < deadline:
+        _, d1 = api.route("GET", f"/v1/runs/{r1['runId']}", {})
+        _, d2 = api.route("GET", f"/v1/runs/{r2['runId']}", {})
+        if d1["state"] not in {"pending", "running"} and d2["state"] not in {"pending", "running"}:
+            break
+        sleep(0.05)
+
+    assert d1["state"] == "succeeded", d1
+    assert d2["state"] == "succeeded", d2
+    assert d1["result"]["nodes"][cs_id]["status"] == "ready"
+    assert d2["result"]["nodes"][sl_id]["status"] == "ready"
+

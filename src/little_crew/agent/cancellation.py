@@ -6,21 +6,23 @@ agent 层的模型调用和子进程执行只读取这个上下文，不反向�
 
 from __future__ import annotations
 
-import threading
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Callable, Iterator
 
-_LOCAL = threading.local()
+_CANCEL_CHECK: ContextVar[Callable[[], bool] | None] = ContextVar(
+    "little_crew_cancel_check", default=None
+)
 
 
 def bind(check: Callable[[], bool] | None) -> Any:
-    previous = getattr(_LOCAL, "check", None)
-    _LOCAL.check = check
+    previous = _CANCEL_CHECK.get()
+    _CANCEL_CHECK.set(check)
     return previous
 
 
 def restore(previous: Any) -> None:
-    _LOCAL.check = previous
+    _CANCEL_CHECK.set(previous)
 
 
 @contextmanager
@@ -33,7 +35,7 @@ def scope(check: Callable[[], bool] | None) -> Iterator[None]:
 
 
 def current() -> Callable[[], bool] | None:
-    return getattr(_LOCAL, "check", None)
+    return _CANCEL_CHECK.get()
 
 
 def cancelled() -> bool:

@@ -45,6 +45,7 @@ import os
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -276,12 +277,50 @@ def extract_json(text: str, *, what: str = "输出") -> dict[str, Any]:
     # ③ 第一个 { 到最后一个 } —— 处理"前言 + JSON + 后记"
     i, j = s.find("{"), s.rfind("}")
     if 0 <= i < j:
+        candidate = s[i:j + 1]
         try:
-            obj = json.loads(s[i:j + 1])
+            obj = json.loads(candidate)
             if isinstance(obj, dict):
                 return obj
         except json.JSONDecodeError:
             pass
+        # ④ 轻量修复：去掉闭合括号前多余的尾部逗号后再解析一次
+        repaired = re.sub(r",\s*([}\]])", r"\1", candidate)
+        if repaired != candidate:
+            try:
+                obj = json.loads(repaired)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                pass
+
+    # ⑤ 检查是否为输出截断导致的未闭合 JSON（从首个 { 起括号或字符串未闭合）
+    if i >= 0:
+        depth = 0
+        in_str = False
+        escaped = False
+        for ch in s[i:]:
+            if in_str:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_str = False
+            elif ch == '"':
+                in_str = True
+            elif ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+                if depth == 0:
+                    break
+        if in_str or depth > 0:
+            raise LLMError(
+                "output-limit",
+                f"模型{what}达到输出上限或输出被截断，JSON 未闭合（前 200 字：{s[:200]!r}）",
+                detail={"head": s[:400]},
+            )
 
     raise LLMError(
         "bad-json",
@@ -349,6 +388,7 @@ class LlmClient:
         #: 显式传入优先（测试注入用）；否则按 `api_key_env` 解析
         self.api_key = (api_key if api_key is not None
                         else resolve_api_key(self.spec))
+        self._lock = threading.Lock()
         self.call_log: list[dict[str, Any]] = []
         self.calls = 0
         #: 累计重试次数（进证据链用：能看出"这次跑得不顺"）
@@ -421,7 +461,10 @@ class LlmClient:
         values = {
             "messages": messages,
             "prompt": prompt,
-            "temperature": self.model_parameters.get("temperature", self.temperature if temperature is None else temperature),
+            "temperature": (
+                temperature if temperature is not None
+                else self.model_parameters.get("temperature", self.temperature)
+            ),
             "top_p": (1.0 if resolved_top_p is None else resolved_top_p),
             # 输出上限：不设就吃服务商默认值，而默认值会截断长输出
             # （实测：分镜一次写 6~8 场时 JSON 不闭合 / 后几场 0 镜）
@@ -464,7 +507,8 @@ class LlmClient:
                     raise
         else:
             reply = self._post_with_retry(url, body, timeout_s or self.timeout_s)
-        self.calls += 1
+        with self._lock:
+            self.calls += 1
         note_usage(self.model_id, getattr(reply, "usage", {}) or {},
                    "llm.json" if json_mode else "llm")
 
@@ -529,6 +573,70 @@ class LlmClient:
         elif uses_enable_thinking:
             body["enable_thinking"] = effort != "none"
 
+    def _auth_headers(self, backend: Any, *, accept: str) -> dict[str, str]:
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "Accept": accept,
+        }
+        auth_header = str(
+            getattr(backend, "auth_header", "Authorization") or "Authorization"
+        ).strip()
+        auth_prefix = getattr(backend, "auth_prefix", None)
+        if auth_prefix is None:
+            auth_prefix = "Bearer " if auth_header.lower() == "authorization" else ""
+        else:
+            auth_prefix = str(auth_prefix)
+        if self.api_key:
+            if auth_prefix:
+                sep = "" if auth_prefix.endswith(" ") else " "
+                headers[auth_header] = f"{auth_prefix}{sep}{self.api_key}"
+            else:
+                headers[auth_header] = self.api_key
+        ua = str(getattr(backend, "user_agent", "") or "").strip()
+        if ua:
+            headers["User-Agent"] = ua
+        return headers
+
+    @staticmethod
+    def _parse_retry_after(headers: Any) -> float | None:
+        if not headers:
+            return None
+        raw = None
+        try:
+            raw = headers.get("Retry-After")
+        except Exception:                                     # noqa: BLE001
+            return None
+        if raw is None:
+            return None
+        try:
+            val = float(str(raw).strip())
+            if val > 0:
+                return min(val, 60.0)
+        except (TypeError, ValueError):
+            return None
+        return None
+
+    def _retry_delay(self, exc: LLMError, attempt: int) -> float:
+        ra = (exc.detail or {}).get("retryAfterS") if isinstance(exc.detail, Mapping) else None
+        if isinstance(ra, (int, float)) and ra > 0:
+            return float(ra)
+        return self.backoff_s * (2 ** (attempt - 1))
+
+    @staticmethod
+    def _sleep_cancel_aware(delay: float) -> None:
+        if cancellation.cancelled():
+            raise LLMError("cancelled", "模型调用已被用户取消", retryable=False)
+        if delay <= 0:
+            return
+        deadline = time.monotonic() + delay
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            time.sleep(min(0.1, rem))
+            if cancellation.cancelled():
+                raise LLMError("cancelled", "模型调用已被用户取消", retryable=False)
+
     def _post_with_retry(self, url: str, body: Mapping[str, Any],
                          timeout_s: int) -> "LLMReply":
         """**只重试 `retryable=True` 的失败**（429 / 5xx / 网络异常）。
@@ -543,6 +651,8 @@ class LlmClient:
         backend = self.spec.backends[0]
         model = str(body.get("model") or self.model_id)
         while True:
+            if cancellation.cancelled():
+                raise LLMError("cancelled", "模型调用已被用户取消", retryable=False)
             try:
                 with backend_slot(backend, model):
                     return self._post(url, body, timeout_s)
@@ -550,17 +660,18 @@ class LlmClient:
                 if not e.retryable or attempt >= self.max_retries:
                     raise
                 attempt += 1
-                self.retries += 1
-                delay = self.backoff_s * (2 ** (attempt - 1))
+                delay = self._retry_delay(e, attempt)
                 #: 记进账本 —— 证据链能看出"这次跑得不顺"。
                 #: **不记成成功**：重试次数是**可靠性指标**，藏起来就等于
                 #: 宣称"我们的调用从不失败"。
-                self.call_log.append({
-                    "modelId": self.model_id, "servedModel": "",
-                    "elapsedS": 0.0, "chars": 0,
-                    "retry": attempt, "retryAfterS": round(delay, 2),
-                    "retryKind": e.kind, "retryReason": str(e)[:120]})
-                time.sleep(delay)
+                with self._lock:
+                    self.retries += 1
+                    self.call_log.append({
+                        "modelId": self.model_id, "servedModel": "",
+                        "elapsedS": 0.0, "chars": 0,
+                        "retry": attempt, "retryAfterS": round(delay, 2),
+                        "retryKind": e.kind, "retryReason": str(e)[:120]})
+                self._sleep_cancel_aware(delay)
 
     def chat_image(self, prompt: str, image_b64: str, *, mime: str = "image/png",
                    what: str = "看图", temperature: float | None = None,
@@ -574,6 +685,14 @@ class LlmClient:
         ⚠️ 不是所有模型都吃图：不支持时会返回 **[llm-error]** 之类的失败，
         **调用方必须把它当成"未审"，不能当成"通过"**。
         """
+        if not self.configured:
+            envn = (self.spec.backends[0].api_key_env
+                    if self.spec.backends else "?")
+            raise LLMError(
+                "no-api-key",
+                f"模型 {self.model_id!r} 需要密钥 {envn}，但三处都取不到"
+                f"（进程环境 / 项目外秘密文件 / config/.env）",
+            )
         backend = (getattr(self.spec, "backends", None) or [None])[0]
         if backend is None:
             raise LLMError("no-backend", f"模型 {self.model_id!r} 没有后端")
@@ -601,17 +720,29 @@ class LlmClient:
                 body["max_completion_tokens"] = body.pop("max_tokens")
             body["thinking"] = {"type": "disabled"}
             body["response_format"] = {"type": "json_object"}
-        # 温度：显式 > 实例默认（以前这里**完全没发温度**，视觉判定一直用服务端默认值）
-        body["temperature"] = float(self.model_parameters.get("temperature", self.temperature if temperature is None
-                                                              else temperature))
+        # 温度：显式 > 实例模型参数 > 实例默认
+        body["temperature"] = float(
+            temperature if temperature is not None
+            else self.model_parameters.get("temperature", self.temperature)
+        )
         # top_p：Qwen3 视觉模型按非思考 0.8；其它族不发
         resolved_top_p = self.top_p
         if resolved_top_p is None and "qwen" in self.model_id.lower():
             resolved_top_p = QWEN_TOP_P
         if resolved_top_p is not None:
             body["top_p"] = float(resolved_top_p)
-        self._apply_model_parameters(body, backend.path)
+        self._apply_model_parameters(
+            body, backend.path,
+            reasoning_effort=(
+                "none"
+                if (json_mode and self.model_id in {"mimo-v2.6-flash", "deepseek-flash"}
+                    and not self.model_parameters.get("reasoningEffort"))
+                else None
+            ),
+        )
         reply = self._post_with_retry(url, body, self.timeout_s)
+        with self._lock:
+            self.calls += 1
         note_usage(self.model_id, getattr(reply, "usage", {}) or {},
                    f"vision:{what}")
         try:
@@ -680,8 +811,11 @@ class LlmClient:
             try:
                 return once(prompt + hint + compact, effort="none",
                             temperature=0.2 if temperature is None else min(float(temperature), 0.2))
-            except LLMError:
-                raise exc if exc.kind == "output-limit" else exc
+            except LLMError as retry_exc:
+                if retry_exc.kind in {"cancelled", "no-api-key", "content-blocked",
+                                      "http", "timeout", "network"}:
+                    raise retry_exc
+                raise exc
 
     # ---- 内部 ----------------------------------------------------------
 
@@ -689,80 +823,146 @@ class LlmClient:
         """SSE 流式请求；每个 chunk 检查取消上下文。"""
         payload = json.dumps({**body, "stream": True}, ensure_ascii=False).encode("utf-8")
         backend = self.spec.backends[0]
-        headers = {"Content-Type": "application/json", "Accept": "text/event-stream",
-                   "Authorization": f"Bearer {self.api_key}"}
-        req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+        headers = self._auth_headers(backend, accept="text/event-stream")
         insecure = bool(getattr(backend, "insecure_tls", False))
-        started = time.perf_counter()
-        text = ""
-        finish = ""
-        usage: dict[str, Any] = {}
-        served = ""
-        try:
-            with backend_slot(backend, self.model_id):
-                with _net.urlopen(req, timeout=timeout_s, insecure=insecure) as resp:
-                    for raw in resp:
-                        if cancellation.cancelled():
-                            raise LLMError("cancelled", "模型调用已被用户取消", retryable=False)
-                        line = raw.decode("utf-8", errors="replace").strip()
-                        if not line.startswith("data:"):
-                            continue
-                        data = line[5:].strip()
-                        if data == "[DONE]":
-                            break
-                        try:
-                            packet = json.loads(data)
-                        except json.JSONDecodeError:
-                            continue
-                        if isinstance(packet.get("usage"), dict):
-                            usage = packet["usage"]
-                        if packet.get("model"):
-                            served = str(packet["model"])
-                        if "error" in packet:
-                            raise LLMError("http", f"流式响应错误：{str(packet['error'])[:200]}", retryable=False)
-                        for choice in packet.get("choices") or []:
-                            delta = choice.get("delta") or {}
-                            part = delta.get("content")
-                            if isinstance(part, str):
-                                text += part
-                            if choice.get("finish_reason"):
-                                finish = str(choice["finish_reason"])
-                            if text and len(text.encode("utf-8")) > MAX_OUTPUT_TOKENS * 8:
-                                raise LLMError("output-limit", "流式模型输出超过允许长度", retryable=False)
-        except LLMError:
-            raise
-        except urllib.error.HTTPError as e:
-            raw = ""
+        model = str(body.get("model") or self.model_id)
+        attempt = 0
+
+        while True:
+            if cancellation.cancelled():
+                raise LLMError("cancelled", "模型调用已被用户取消", retryable=False)
+            started = time.perf_counter()
+            text = ""
+            finish = ""
+            refusal = ""
+            resp_id = ""
+            usage: dict[str, Any] = {}
+            served = ""
             try:
-                raw = e.read().decode("utf-8", errors="replace")
-            except Exception:                                  # noqa: BLE001
-                pass
-            raise LLMError("http", f"HTTP {e.code} {e.reason} —— {_brief(raw)}",
-                           retryable=(e.code == 429 or 500 <= e.code < 600),
-                           detail={"status": e.code, "url": url, "body": raw[:600]}) from e
-        except Exception as e:                                  # noqa: BLE001
-            low = str(e).lower()
-            raise LLMError("timeout" if "timed out" in low else "network",
-                           f"{type(e).__name__}: {e}", retryable=True, detail={"url": url}) from e
-        obj = {"choices": [{"message": {"content": text}, "finish_reason": finish}],
-               "usage": usage, "model": served}
+                req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+                with backend_slot(backend, model):
+                    with _net.urlopen(req, timeout=timeout_s, insecure=insecure) as resp:
+                        for raw in resp:
+                            if cancellation.cancelled():
+                                raise LLMError("cancelled", "模型调用已被用户取消", retryable=False)
+                            line = raw.decode("utf-8", errors="replace").strip()
+                            if not line.startswith("data:"):
+                                continue
+                            data = line[5:].strip()
+                            if data == "[DONE]":
+                                break
+                            try:
+                                packet = json.loads(data)
+                            except json.JSONDecodeError:
+                                continue
+                            if packet.get("id"):
+                                resp_id = str(packet["id"])
+                            if isinstance(packet.get("usage"), dict):
+                                usage = packet["usage"]
+                            if packet.get("model"):
+                                served = str(packet["model"])
+                            if "error" in packet:
+                                raise LLMError("http", f"流式响应错误：{str(packet['error'])[:200]}", retryable=False)
+                            for choice in packet.get("choices") or []:
+                                delta = choice.get("delta") or {}
+                                part = delta.get("content")
+                                if isinstance(part, str):
+                                    text += part
+                                ref_part = delta.get("refusal")
+                                if isinstance(ref_part, str):
+                                    refusal += ref_part
+                                if choice.get("finish_reason"):
+                                    finish = str(choice["finish_reason"])
+                                if text and len(text.encode("utf-8")) > MAX_OUTPUT_TOKENS * 8:
+                                    raise LLMError("output-limit", "流式模型输出超过允许长度", retryable=False)
+                break
+            except LLMError as exc:
+                if not exc.retryable or text or attempt >= self.max_retries:
+                    raise
+                attempt += 1
+                delay = self._retry_delay(exc, attempt)
+                with self._lock:
+                    self.retries += 1
+                    self.call_log.append({
+                        "modelId": self.model_id, "servedModel": "",
+                        "elapsedS": 0.0, "chars": 0,
+                        "retry": attempt, "retryAfterS": round(delay, 2),
+                        "retryKind": exc.kind, "retryReason": str(exc)[:120]})
+                self._sleep_cancel_aware(delay)
+            except urllib.error.HTTPError as e:
+                raw = ""
+                try:
+                    raw = e.read().decode("utf-8", errors="replace")
+                except Exception:                                  # noqa: BLE001
+                    pass
+                detail: dict[str, Any] = {"status": e.code, "url": url, "body": raw[:600]}
+                ra = self._parse_retry_after(getattr(e, "headers", None))
+                if ra is not None:
+                    detail["retryAfterS"] = ra
+                exc = LLMError("http", f"HTTP {e.code} {e.reason} —— {_brief(raw)}",
+                               retryable=(e.code == 429 or 500 <= e.code < 600),
+                               detail=detail)
+                if not exc.retryable or text or attempt >= self.max_retries:
+                    raise exc from e
+                attempt += 1
+                delay = self._retry_delay(exc, attempt)
+                with self._lock:
+                    self.retries += 1
+                    self.call_log.append({
+                        "modelId": self.model_id, "servedModel": "",
+                        "elapsedS": 0.0, "chars": 0,
+                        "retry": attempt, "retryAfterS": round(delay, 2),
+                        "retryKind": exc.kind, "retryReason": str(exc)[:120]})
+                self._sleep_cancel_aware(delay)
+            except Exception as e:                                  # noqa: BLE001
+                low = str(e).lower()
+                exc = LLMError("timeout" if "timed out" in low else "network",
+                               f"{type(e).__name__}: {e}", retryable=True, detail={"url": url})
+                if text or attempt >= self.max_retries:
+                    raise exc from e
+                attempt += 1
+                delay = self._retry_delay(exc, attempt)
+                with self._lock:
+                    self.retries += 1
+                    self.call_log.append({
+                        "modelId": self.model_id, "servedModel": "",
+                        "elapsedS": 0.0, "chars": 0,
+                        "retry": attempt, "retryAfterS": round(delay, 2),
+                        "retryKind": exc.kind, "retryReason": str(exc)[:120]})
+                self._sleep_cancel_aware(delay)
+
+        elapsed = round(time.perf_counter() - started, 2)
+        msg: dict[str, Any] = {"content": text}
+        if refusal:
+            msg["refusal"] = refusal
+        obj: dict[str, Any] = {
+            "id": resp_id,
+            "choices": [{"message": msg, "finish_reason": finish}],
+            "usage": usage,
+            "model": served,
+        }
+        entry = {
+            "modelId": self.model_id,
+            "servedModel": served,
+            "elapsedS": elapsed,
+            "usage": usage,
+            "chars": len(text),
+        }
+        with self._lock:
+            self.call_log.append(entry)
         return LLMReply(text=text, model=self.model_id, served_model=served,
-                        usage=usage, elapsed_s=round(time.perf_counter() - started, 2), raw=obj)
+                        usage=usage, elapsed_s=elapsed, raw=obj)
 
     def _post(self, url: str, body: Mapping[str, Any],
               timeout_s: int) -> LLMReply:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "Authorization": f"Bearer {self.api_key}",
-        }
+        backend = self.spec.backends[0] if getattr(self.spec, "backends", None) else None
+        headers = self._auth_headers(backend, accept="application/json")
         req = urllib.request.Request(url, data=data, headers=headers,
                                      method="POST")
         # 证书：只对**显式声明 insecure_tls 的供应商**关闭校验
         # （2026-11-14：智谱 GLM 端点证书链缺中间证书，实测间歇 CERTIFICATE_VERIFY_FAILED）
-        _insecure = bool(getattr(self.spec.backends[0], "insecure_tls", False)) \
-            if getattr(self.spec, "backends", None) else False
+        _insecure = bool(getattr(backend, "insecure_tls", False)) if backend else False
         t0 = time.perf_counter()
         try:
             with _net.urlopen(req, timeout=timeout_s, insecure=_insecure) as resp:
@@ -773,12 +973,16 @@ class LlmClient:
                 raw = e.read().decode("utf-8", errors="replace")
             except Exception:                                   # noqa: BLE001
                 pass
+            detail: dict[str, Any] = {"status": e.code, "url": url, "body": raw[:600]}
+            ra = self._parse_retry_after(getattr(e, "headers", None))
+            if ra is not None:
+                detail["retryAfterS"] = ra
             # 429/5xx 是服务端侧，可重试；4xx（除 429）是请求本身的问题
             raise LLMError(
                 "http",
                 f"HTTP {e.code} {e.reason} —— {_brief(raw)}",
                 retryable=(e.code == 429 or 500 <= e.code < 600),
-                detail={"status": e.code, "url": url, "body": raw[:600]},
+                detail=detail,
             ) from e
         except Exception as e:                                  # noqa: BLE001
             low = str(e).lower()
@@ -820,7 +1024,8 @@ class LlmClient:
             "usage": obj.get("usage") or {},
             "chars": len(str(text)),
         }
-        self.call_log.append(entry)
+        with self._lock:
+            self.call_log.append(entry)
         return LLMReply(
             text=str(text),
             model=self.model_id,

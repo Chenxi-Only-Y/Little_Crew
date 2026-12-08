@@ -51,6 +51,7 @@ try {
             --collect-data webview --collect-data pythonnet --collect-data clr_loader `
             --hidden-import webview.platforms.winforms --hidden-import webview.platforms.edgechromium `
             --collect-submodules little_crew.agent.roles `
+            --collect-submodules little_crew.runtime.workflow_engines `
             --add-data "$web;workbench" --add-data "$icon;workbench" `
             --add-data "$(Join-Path $repo 'contracts');contracts" `
             --add-data "$(Join-Path $repo 'assets/demo');assets/demo" `

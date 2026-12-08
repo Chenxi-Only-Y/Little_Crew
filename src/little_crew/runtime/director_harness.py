@@ -14,17 +14,17 @@ from typing import Any, Mapping
 from uuid import uuid4
 
 from little_crew.agent.workbench_director import decide, mentioned_nodes, production_brief
-from little_crew.runtime import director_dialogue, director_policy, series_bible, series_budget
+from little_crew.runtime import director_batch, director_dialogue, director_policy, director_retrieval, series_bible, series_budget
 from little_crew.runtime.director_brief import production_plan
 from little_crew.runtime.director_conversation import clarification
 from little_crew.runtime.director_task import task_snapshot
 from little_crew.runtime.engine_canvas import (
-    DEFAULT_PRODUCTS, PRODUCTS, STORYBOARD_CAPACITY, build_engine_plan, digest, engine_workflow, workflow_board_identity,
+    CATALOG, DEFAULT_PRODUCTS, PRODUCTS, STORYBOARD_CAPACITY, STORYBOARD_DEFAULT_EXTRAS, _ports, build_engine_plan, digest, engine_workflow, workflow_board_identity,
     workflow_input_versions,
 )
 
 
-_GATES = {"review.precompose", "review.verdict", "compliance.report"}
+_GATES = frozenset(CATALOG["gateArtifacts"])
 _PLAN_FIELDS = {"script", "scriptMode", "style", "pace", "shotCount", "products"}
 _MANAGED_FIELDS = {"sourceText", "prompt", "model", "imageService", "videoModel", "voiceModel",
                    "musicModel", "vision", "visionModel", "promptModel", "temperature",
@@ -33,7 +33,45 @@ _MANAGED_FIELDS = {"sourceText", "prompt", "model", "imageService", "videoModel"
                    "seriesReferenceIds", "adoptReference", "timelineEdit"}
 _RUN_ACTIONS = {"run", "retry", "rework"}
 _CONTROL_ACTIONS = {"pause", "resume", "cancel"}
-_TOOL_LABELS = {"write_prompt": "写提示词", "replan": "编排", "dispatch": "派发", "rerun": "重跑"}
+_NEW_EPISODE_RE = re.compile(
+    r"新建一集|新建分集|新建单集|新开一集|另开一集|再建一集|开新集|另建一集|拆分成?多集|分成?多集|拆集"
+)
+
+
+def _wants_new_episode(message: str) -> bool:
+    return bool(_NEW_EPISODE_RE.search(message or ""))
+
+
+def _is_empty_canvas(request: Mapping[str, Any]) -> bool:
+    return not (request.get("script") or "").strip() and not (request.get("additions") or ())
+
+
+def _has_uploaded_script(offer: Mapping[str, Any]) -> bool:
+    return any(
+        isinstance(item, dict) and item.get("kind") == "text"
+        and isinstance(item.get("text"), str) and bool(item["text"].strip())
+        for item in (offer.get("attachments") or ())
+    )
+
+
+def _looks_like_inline_script(message: str, request: Mapping[str, Any]) -> bool:
+    if (request.get("script") or "").strip() and not request.get("manual"):
+        return False
+    text = (message or "").strip()
+    if len(text) < 120:
+        return False
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) < 3:
+        return False
+    return bool(
+        re.search(r"^\s*(?:#{1,3}\s*)?\[?(?:场|SC)[-\s]?\d+", text, re.M)
+        or len(re.findall(r"(?m)^[^\n：:]{1,12}[：:]\s*\S+", text)) >= 2
+    )
+_TOOL_LABELS = {
+    "propose_plan_changes": "画布编排", "propose_run": "派发运行", "propose_rerun": "重跑返工",
+    "propose_episode_brief": "新建分集",
+    "write_prompt": "写提示词", "replan": "编排", "dispatch": "派发", "rerun": "重跑",
+}
 
 
 def _tool_for_op(op: str, *, except_tool: str | None = None) -> str | None:
@@ -169,6 +207,11 @@ class DirectorHarness:
                                     {"kind": "theme"}), "brief": brief}
         episode = context.get("nextEpisodeId") or "E01"
         request, plan, edits, title, reply = production_plan(brief, episode)
+        upstream: dict[str, list[str]] = {}
+        for edge in plan.get("edges", []):
+            if not edge.get("optional"):
+                upstream.setdefault(edge["to"], []).append(edge["from"])
+        plan_ids = {node["id"] for node in plan["nodes"]}
         change = {"op": "production", "target": None, "request": request, "edits": edits, "productionTitle": title,
                   "planHash": current_plan_hash, "nextPlanHash": plan["hash"]}
         return {"kind": "proposal", "id": self._register(context, change), "op": "production",
@@ -181,8 +224,40 @@ class DirectorHarness:
                          *([{"label": "编剧与分镜文本模型", "after": next(iter(edits.values()))["model"]}] if edits else [])],
                 "cost": {"status": "plan-only", "estimatedCny": 0},
                 "risks": ["本次只创建单集与工作流。云端生成费用在运行前确认，交付由用户批准。"],
-                "affected": [{"id": node["id"], "title": node["title"], "agent": PRODUCTS[node["artifact"]]["provider"]}
-                             for node in plan["nodes"]]}
+                "affected": [{
+                    "id": node["id"], "title": node["title"], "agent": PRODUCTS[node["artifact"]]["provider"],
+                    "requires": [src for src in upstream.get(node["id"], []) if src in plan_ids],
+                    "defaultSelected": True,
+                } for node in plan["nodes"]]}
+
+    def _propose_current_episode_production(self, brief: dict, context: dict, current_plan_hash: str) -> dict:
+        if not brief["theme"] and not brief["format"].startswith("公益"):
+            return {**clarification(f"这支 {brief['seconds']} 秒{brief['format']}想讲什么主题？给我一个关键词或一句梗概，我就能直接在当前单集安排编排。",
+                                    {"kind": "theme"}), "brief": brief}
+        episode = (context.get("request") or {}).get("episodeId") or "E01"
+        request, plan, edits, title, reply = production_plan(brief, episode)
+        upstream: dict[str, list[str]] = {}
+        for edge in plan.get("edges", []):
+            if not edge.get("optional"):
+                upstream.setdefault(edge["to"], []).append(edge["from"])
+        plan_ids = {node["id"] for node in plan["nodes"]}
+        change = {"op": "plan", "target": None, "request": request, "edits": edits,
+                  "planHash": current_plan_hash, "nextPlanHash": plan["hash"]}
+        return {"kind": "proposal", "id": self._register(context, change), "op": "plan",
+                "brief": brief, "reply": f"将在当前单集（{episode}）直接编排工作流：{reply}", "manualRun": False,
+                "diff": [{"label": "当前单集编排", "after": f"{episode} · {title}"},
+                         {"label": "成片目标", "after": f"约 {brief['seconds']} 秒，由分镜师安排各镜时长"},
+                         *[{"label": label, "after": brief[key]} for key, label in
+                           (("sceneTarget", "剧本场次目标"), ("shotTarget", "分镜镜头目标")) if key in brief],
+                         {"label": "计划产物", "after": [PRODUCTS[key]["title"] for key in request["products"]]},
+                         *([{"label": "编剧与分镜文本模型", "after": next(iter(edits.values()))["model"]}] if edits else [])],
+                "cost": {"status": "plan-only", "estimatedCny": 0},
+                "risks": ["将应用到当前单集画布；云端生成费用在运行前确认，交付由用户批准。"],
+                "affected": [{
+                    "id": node["id"], "title": node["title"], "agent": PRODUCTS[node["artifact"]]["provider"],
+                    "requires": [src for src in upstream.get(node["id"], []) if src in plan_ids],
+                    "defaultSelected": True,
+                } for node in plan["nodes"]]}
 
     def _offer_model(self, context: dict, plan_hash: str, *, model: str, message: str, history: str,
                      provider_hash: str, brief: object, effort: str, references: list[dict], mode: str,
@@ -393,14 +468,18 @@ class DirectorHarness:
             if quick is not None:
                 action = quick
             elif brief := production_brief(message, body.get("brief"), shot_limit=STORYBOARD_CAPACITY):
-                if allowed_actions is not None and "production" not in allowed_actions:
-                    reroute = _tool_for_op("production", except_tool=tool)
+                use_current = _is_empty_canvas(request) and not _wants_new_episode(message)
+                target_op = "plan" if use_current else "production"
+                if allowed_actions is not None and target_op not in allowed_actions:
+                    reroute = _tool_for_op(target_op, except_tool=tool)
                     if reroute is None:
                         raise DirectorBlocked("当前模式只允许相应的导演操作。新建制作计划请切换到「编排」。")
                     previous_tool, tool = tool, reroute
                     allowed_actions = director_policy.TOOL_ACTIONS[reroute]
                     elevated = _elevation_hint(previous_tool, reroute)
-                result = {**self._propose_production(brief, context, before["hash"]), "observation": observation}
+                proposed = (self._propose_current_episode_production(brief, context, before["hash"])
+                            if use_current else self._propose_production(brief, context, before["hash"]))
+                result = {**proposed, "observation": observation}
                 if elevated:
                     result["reply"] = elevated
                 return result
@@ -769,6 +848,7 @@ class DirectorHarness:
                 workflow = None
             else:
                 if op in _RUN_ACTIONS and len(run_targets) > 1:
+                    workflow["onlyTargets"] = list(run_targets)
                     affected = []
                     for key in run_targets:
                         probe: dict = {}
@@ -856,11 +936,12 @@ class DirectorHarness:
                         affected_set.add(downstream)
                         queue.append(downstream)
             if op == "plan":
-                affected_set.update(after_ids)
+                affected_set = set(after_ids)
         ordered = dict.fromkeys([*affected, *node_info])
         upstream: dict[str, list[str]] = {}
         for edge in after.get("edges", []):
-            upstream.setdefault(edge["to"], []).append(edge["from"])
+            if not edge.get("optional"):
+                upstream.setdefault(edge["to"], []).append(edge["from"])
         changed_nodes = {row["nodeId"] for row in rows if row.get("nodeId")}
         selected_run_targets = set(run_targets) | ({target_id} if op in _RUN_ACTIONS and target_id else set())
         affected_items = []
@@ -871,8 +952,8 @@ class DirectorHarness:
                 "id": key, "title": node_info[key]["title"],
                 "agent": PRODUCTS[node_info[key]["artifact"]]["provider"],
                 "requires": [source for source in upstream.get(key, []) if source in affected_set],
-                # 默认只勾「直接改动的节点」/运行目标；前置节点由前端按 requires 自动带选。
-                "defaultSelected": key in changed_nodes or (op in _RUN_ACTIONS and key in selected_run_targets),
+                # 默认只勾「直接改动的节点」/运行目标/整图规划；前置节点由前端按 requires 自动带选。
+                "defaultSelected": op == "plan" or key in changed_nodes or (op in _RUN_ACTIONS and key in selected_run_targets),
             })
         result = {"kind": "proposal", "id": token, "op": op, "diff": rows, "cost": cost, "risks": risks,
                   "affected": affected_items,
@@ -883,7 +964,7 @@ class DirectorHarness:
         result["autoApply"] = bool(source and op in {"add", "edit", "link", "unlink", "plan"})
         # 2026-12-06：用户明确说“运行/继续运行/跑白模”时，这本身就是执行指令 ——
         # 确认卡自动提交，不再要求再点一次（避免“为什么还不运行”）。
-        result["autoRun"] = bool(op in _RUN_ACTIONS and (
+        result["autoRun"] = bool(not from_model and op in _RUN_ACTIONS and (
             action.get("autorun") or re.search(r"(?:运行|跑|重跑|执行)", message))
             and not re.search(r"吗|要不要|先别|不要|确认|怎么|什么|为什么", message))
         result["highRisk"] = bool(change_action is not None and (
@@ -981,8 +1062,11 @@ class DirectorHarness:
                 budget = {"status": "unavailable"}
         active = {key for run, _ in runs if run.state == "running" for key in run.active_node_ids if key in nodes}
         visible_runs = sorted(runs, key=lambda entry: entry[0].state not in {"running", "pending"})[:12]
+        by_artifact: dict[str, int] = {}
+        for artifact in nodes.values():
+            by_artifact[artifact] = by_artifact.get(artifact, 0) + 1
         return {"planHash": plan["hash"], "script": request.get("script", "")[:800], "sceneCount": plan["sceneCount"],
-                "shotCount": plan["shotCount"], "nodeCount": len(nodes), "style": request.get("style", ""),
+                "shotCount": plan["shotCount"], "nodeCount": len(nodes), "byArtifact": by_artifact, "style": request.get("style", ""),
                 "readyCount": sum(item.get("status") == "ready" and not item.get("previousPlan") and key not in active
                                   for key, item in latest.items()),
                 "retainedCount": sum(bool(item.get("previousPlan")) for item in latest.values()),
@@ -1028,7 +1112,7 @@ class DirectorHarness:
         if model_id is not None and not isinstance(model_id, str):
             raise ValueError("请选择已配置的小导模型。")
         client = director_dialogue.select_client(model_id)
-        effort = director_dialogue.reasoning_effort(client.model_id, "none" if mode == "chat" else body.get("reasoningEffort"))
+        effort = director_dialogue.reasoning_effort(client.model_id, body.get("reasoningEffort"), mode=mode)
         key = self._offer_model(context, plan["hash"], model=client.model_id, message=message.strip(),
                                 history=history, provider_hash=director_dialogue.provider_hash(client),
                                 brief=body.get("brief"), effort=effort, references=attachments or [], mode=mode,
@@ -1037,7 +1121,9 @@ class DirectorHarness:
                 "maxRounds": profile.rounds, "maxOutputTokens": profile.output_tokens, "directorMode": mode,
                 "maxCostCny": None, "planHash": plan["hash"]}
 
-    def model_reply(self, body: dict, emit, *, prepared: Proposal | None = None, assemble=None, manual_confirmation: bool = True, check=None) -> None:
+    def model_reply(self, body: dict, emit, *, prepared: Proposal | None = None, assemble=None, manual_confirmation: bool = True,
+                    check=None, recent_turns: list[dict[str, str]] | None = None,
+                    extra_handlers: Mapping[str, Any] | None = None) -> None:
         offer = self.confirm(body, for_model=True, prepared=prepared, manual_confirmation=manual_confirmation).change
         context = body["context"]
         plan = build_engine_plan(context["request"])
@@ -1046,7 +1132,7 @@ class DirectorHarness:
         if offer.get("maxRounds") != profile.rounds or offer.get("maxOutputTokens") != profile.output_tokens:
             raise ValueError("模型用量配置已变化，请重新发起确认。")
         client = director_dialogue.select_client(offer["model"])
-        effort = director_dialogue.reasoning_effort(client.model_id, offer.get("reasoningEffort"))
+        effort = director_dialogue.reasoning_effort(client.model_id, offer.get("reasoningEffort"), mode=mode)
         client.director_mode = mode
         client.model_parameters = {"reasoningEffort": effort, "maxTokens": profile.output_tokens}
         if director_dialogue.provider_hash(client) != offer["providerHash"] or offer.get("rate") is not None:
@@ -1054,13 +1140,31 @@ class DirectorHarness:
         node_index = {node["id"]: node for node in plan["nodes"]}
         selected = context.get("selected")
         ordered_nodes = sorted(plan["nodes"], key=lambda node: node["id"] != selected)
+        edits_map = context.get("edits") or {}
+
+        def _plan_nodes():
+            compact = len(ordered_nodes) > 60
+            rows = []
+            for node in ordered_nodes[:200]:
+                item = {key: node[key] for key in ("id", "title", "artifact")}
+                if not compact:
+                    edit = edits_map.get(node["id"]) or {}
+                    if model_val := edit.get("model") or edit.get("imageService") or edit.get("videoModel"):
+                        item["model"] = model_val
+                    if text_val := (edit.get("sourceText") or edit.get("prompt") or ""):
+                        item["promptPreview"] = str(text_val)[:120]
+                rows.append(item)
+            return rows
 
         def read_plan():
-            return [{key: node[key] for key in ("id", "title", "artifact")} for node in ordered_nodes[:60]]
+            by_artifact: dict[str, int] = {}
+            for node in plan["nodes"]:
+                by_artifact[node["artifact"]] = by_artifact.get(node["artifact"], 0) + 1
+            return {"nodes": _plan_nodes(), "edges": list(plan.get("edges", [])), "byArtifact": by_artifact}
 
         def snapshot(exchange, fit):
             observation = self.observe(context, plan)
-            observation["plan"] = read_plan()
+            observation["plan"] = _plan_nodes()
             observation["attachments"] = [
                 {**item, "text": item["text"][:800], "textTruncated": True}
                 if len(item.get("text", "")) > 800 else item for item in offer.get("attachments", [])
@@ -1071,7 +1175,7 @@ class DirectorHarness:
             observation["nodes"] = dict(list(observation["nodes"].items())[:24])
             return assemble(observation, exchange, getattr(client, "api_key", None), fit) if assemble else fit(observation)
 
-        def read_artifact(nodeId):
+        def read_artifact(nodeId: str, offset: int = 0, limit: int = 6000):
             if nodeId not in node_index:
                 raise ValueError("模型请求的节点不存在于当前画布。")
             for result_id, result, run, current in self._node_records(context, plan):
@@ -1080,6 +1184,32 @@ class DirectorHarness:
                     return {"nodeId": nodeId, "agent": PRODUCTS[node["artifact"]]["provider"], "node": node,
                             "runId": run.run_id, "record": result, "previousPlan": not current}
             return {"nodeId": nodeId, "status": "尚无可验证的生成记录"}
+
+        def read_series_bible_default():
+            series_key = context.get("seriesKey")
+            bundle = series_bible.load(self._series_dir({"seriesKey": series_key}), strict=True) if series_key else {}
+            return {
+                "seriesKey": series_key,
+                "style": context["request"].get("style", ""),
+                "pace": context["request"].get("pace", ""),
+                "characterAssets": [
+                    {key: asset[key] for key in ("id", "label", "preferred", "version") if key in asset}
+                    | ({"name": (asset.get("sheet") or {}).get("name")} if isinstance(asset.get("sheet"), dict) else {})
+                    for asset in bundle.get("characterAssets", []) if isinstance(asset, dict) and not asset.get("removed")
+                ],
+                "assets": (context.get("assets") or [])[:40],
+            }
+
+        def search_project_default(query: str, kinds: list[str] | None = None):
+            selected_kinds = set(kinds or ("script", "asset", "review", "doc"))
+            products = (director_retrieval.SCRIPT_TYPES if "script" in selected_kinds else set()) | (
+                director_retrieval.REVIEW_TYPES if "review" in selected_kinds else set()
+            )
+            records = self.retrieval_records(context, plan, products) if products else []
+            series_dir = self._series_dir({"seriesKey": context["seriesKey"]}) if context.get("seriesKey") else None
+            candidates = director_retrieval.collect(selected_kinds, context, records, series_dir, [])
+            sources = director_retrieval.search(query, candidates)
+            return {"query": query, "count": len(sources), "sources": sources}
 
         bindings = {str(item["mention"]): item["nodeId"] for item in offer.get("attachments", []) if "mention" in item}
         targets = mentioned_nodes(offer["message"], bindings) if bindings else set()
@@ -1196,6 +1326,101 @@ class DirectorHarness:
             return self.propose({"message": offer["message"], "context": context},
                                 prompt_edit=(nodeId, prompt), restricted_targets=targets, from_model=True)
 
+        def propose_plan_changes_handler(operations: list[dict[str, Any]], summary: str = ""):
+            return director_batch.propose_batch_changes(
+                self, context, operations, summary=summary, restricted_targets=targets,
+                from_model=True, brief=offer.get("brief"), attachments=offer.get("attachments"),
+            )
+
+        def propose_run_handler(action: str, scope: str = "node", nodeId: str = "",
+                                nodeIds: list[str] | None = None, runId: str = "", reason: str = ""):
+            if action == "run":
+                scope = scope or "node"
+                chosen = list(dict.fromkeys([*(nodeIds or ()), *([nodeId] if nodeId else ())]))
+                if scope == "all":
+                    if chosen:
+                        raise ValueError("scope=all 全部运行时不要指定 nodeId/nodeIds。")
+                    change: dict[str, Any] = {"op": "run", "target": None, "scope": "all"}
+                elif scope == "downstream":
+                    if not nodeId:
+                        raise ValueError("下游运行需要指定起始节点 nodeId。")
+                    change = {"op": "run", "target": nodeId, "scope": "downstream"}
+                else:
+                    if not chosen:
+                        raise ValueError("运行节点需要指定 nodeId 或 nodeIds。")
+                    change = {"op": "run", "target": chosen[0], "scope": "node",
+                              **({"targets": chosen} if len(chosen) > 1 else {})}
+                action_context = context
+            elif action in {"pause", "resume", "cancel"}:
+                change = {"op": action}
+                action_context = {**context, "runId": runId} if runId else context
+            else:
+                raise ValueError(f"未知的运行控制动作：{action}")
+            proposal = self.propose(
+                {"message": reason or f"结构化任务操作：{action}", "context": action_context, "brief": offer["brief"]},
+                node_references=bindings, restricted_targets=targets,
+                allowed_actions=director_policy.TOOL_ACTIONS["propose_run"],
+                from_model=True, tool="propose_run", change_action=change,
+            )
+            if reason and proposal.get("kind") == "proposal" and not proposal.get("reply"):
+                proposal["reply"] = reason
+            return proposal
+
+        def propose_rerun_handler(nodeId: str, mode: str, note: str = ""):
+            return model_rerun(nodeId, mode, note)
+
+        uploaded_script = _has_uploaded_script(offer)
+        inline_script = not uploaded_script and _looks_like_inline_script(offer["message"], context["request"])
+        block_new_episode = (uploaded_script or inline_script) and not _wants_new_episode(offer["message"])
+
+        def propose_episode_brief_handler(format: str, theme: str, style: str = "", audience: str = "",
+                                          seconds: int = 60, sceneTarget: int | None = None,
+                                          shotTarget: int | None = None, preproduction: bool = False):
+            if block_new_episode:
+                products = (["script.final", "character.sheet", "character.anchor_set",
+                             "scene.library", "scene.image", "prop.image", "shot.list",
+                             "previs.layouts", "shot.image"]
+                            if preproduction else list(dict.fromkeys([*sorted(DEFAULT_PRODUCTS), *STORYBOARD_DEFAULT_EXTRAS])))
+                step: dict[str, Any] = {"op": "plan", "useUploadedScript": True, "products": products}
+                if style.strip():
+                    step["style"] = style.strip()
+                script_attachments = (
+                    list(offer.get("attachments") or ()) if uploaded_script
+                    else [{"kind": "text", "name": "对话剧本", "text": offer["message"]}]
+                )
+                return director_batch.propose_batch_changes(
+                    self, context, [step],
+                    summary="将使用你上传的剧本在当前单集直接编排工作流（不会新建分集）。",
+                    restricted_targets=targets, from_model=True, brief=offer.get("brief"),
+                    attachments=script_attachments,
+                )
+            if _is_empty_canvas(context["request"]) and not _wants_new_episode(offer["message"]):
+                episode_proposal = director_batch.propose_episode_brief_structured(
+                    self, context, {
+                        "format": format, "theme": theme, "style": style, "audience": audience,
+                        "seconds": seconds, "sceneTarget": sceneTarget, "shotTarget": shotTarget,
+                        "preproduction": preproduction,
+                    }, current_plan_hash=plan["hash"],
+                )
+                return self._propose_current_episode_production(
+                    episode_proposal["brief"], dict(context), plan["hash"],
+                )
+            return director_batch.propose_episode_brief_structured(
+                self, context, {
+                    "format": format, "theme": theme, "style": style, "audience": audience,
+                    "seconds": seconds, "sceneTarget": sceneTarget, "shotTarget": shotTarget,
+                    "preproduction": preproduction,
+                }, current_plan_hash=plan["hash"],
+            )
+
+        def save_director_note_default(action: str, text: str = "", category: str = "general", noteId: str = ""):
+            candidate = text.strip()
+            if candidate:
+                _check_director_access(candidate)
+                if director_policy.is_redline_override(candidate):
+                    raise DirectorBlocked("系统红线（审片/合规门禁、交付权限与系统设置）不能写入长期备忘录或被覆盖。")
+            raise ValueError("当前不在会话模式，请在工作台会话中记录导演备忘录。")
+
         def publish(event):
             kind = event["kind"]
             if kind in {"round", "tool", "artifact", "answer", "result"}:
@@ -1206,10 +1431,27 @@ class DirectorHarness:
             emit(event)
 
         try:
-            handlers = {"read_plan": read_plan, "read_artifact": read_artifact, "write_prompt": preview_prompt,
-                        "replan": model_change, "dispatch": model_dispatch, "rerun": model_rerun}
+            handlers = {
+                "read_plan": read_plan,
+                "read_artifact": read_artifact,
+                "read_series_bible": read_series_bible_default,
+                "search_project": search_project_default,
+                "save_director_note": save_director_note_default,
+                "propose_plan_changes": propose_plan_changes_handler,
+                "propose_run": propose_run_handler,
+                "propose_rerun": propose_rerun_handler,
+                "propose_episode_brief": propose_episode_brief_handler,
+                "write_prompt": preview_prompt,
+                "replan": model_change,
+                "dispatch": model_dispatch,
+                "rerun": model_rerun,
+            }
+            if extra_handlers:
+                handlers.update(extra_handlers)
             director_dialogue.run_dialogue(client, offer["message"], snapshot, offer["history"],
-                                           handlers, publish, mode=mode, check=check)
+                                           handlers, publish, mode=mode, check=check,
+                                           recent_turns=recent_turns, blocked_type=DirectorBlocked,
+                                           disabled_tools={"propose_episode_brief"} if block_new_episode else None)
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             self._trace(body["id"], plan["hash"], event="interrupted", reason=type(exc).__name__)
             raise
@@ -1233,6 +1475,15 @@ class DirectorHarness:
                 workflow = {**proposal.workflow, "confirmModelUse": True, "onlyTargets": chosen}
                 status, result = self._dispatch("POST", "/v1/engine-workflow", workflow, director_task=task)
                 return (status, {**change, **result}) if status == 202 else (status, result)
+            only_targets = [str(item) for item in (proposal.workflow.get("onlyTargets") or ()) if item and str(item) in nodes]
+            if only_targets and change["op"] in _RUN_ACTIONS:
+                task = {"proposalId": body["id"], "planHash": plan["hash"],
+                        "followup": f"运行 {len(only_targets)} 个节点",
+                        "steps": [{"id": key, "title": nodes[key]["title"], "artifact": nodes[key]["artifact"]}
+                                  for key in only_targets]}
+                workflow = {**proposal.workflow, "confirmModelUse": True, "onlyTargets": only_targets}
+                status, result = self._dispatch("POST", "/v1/engine-workflow", workflow, director_task=task)
+                return (status, {**change, **result}) if status == 202 else (status, result)
             target = proposal.workflow["target"]
             followup = (f"运行 {target}" + (" 下游" if proposal.workflow["downstream"] else "")) if target else "运行全图"
             task = {"proposalId": body["id"], "planHash": plan["hash"], "followup": followup, "steps": [
@@ -1250,6 +1501,95 @@ class DirectorHarness:
                 raise ValueError("任务不属于当前画布，请在原画布继续操作。")
             status, result = self._dispatch("POST", f"/v1/engine-workflow/{change['runId']}/{change['op']}", {})
             return (status, {**change, **result}) if status == 200 else (status, result)
+        if ("selectedNodeIds" in body and body.get("selectedNodeIds") is not None
+                and change.get("op") in {"plan", "production", "batch"}
+                and isinstance(change.get("request"), dict)):
+            staged_plan = build_engine_plan(change["request"])
+            staged_nodes = {node["id"]: node for node in staged_plan["nodes"]}
+            chosen = [key for key in dict.fromkeys(str(item) for item in body["selectedNodeIds"] if item)
+                      if key in staged_nodes]
+            if not chosen:
+                raise ValueError("请至少保留一个节点。")
+            kept = set(chosen)
+            while True:
+                added = {
+                    edge["from"] for edge in staged_plan["edges"]
+                    if edge["to"] in kept and not edge.get("optional") and edge["from"] in staged_nodes
+                }
+                if any(staged_nodes[nid]["artifact"] == "episode.master" for nid in kept):
+                    added.update(node["id"] for node in staged_plan["nodes"] if node["artifact"] in _GATES)
+                if (staged_plan.get("shotMode") == "storyboard"
+                        and any(staged_nodes[nid]["artifact"] == "prop.image" for nid in kept)):
+                    added.update(node["id"] for node in staged_plan["nodes"] if node["artifact"] == "shot.list")
+                if added <= kept:
+                    break
+                kept |= added
+            if kept != set(staged_nodes):
+                filtered_request = deepcopy(change["request"])
+                kept_artifacts = {staged_nodes[nid]["artifact"] for nid in kept}
+                if not filtered_request.get("manual"):
+                    kept_artifacts.add("script.final")
+                    for node in staged_plan["nodes"]:
+                        if node["artifact"] == "script.final":
+                            kept.add(node["id"])
+                materialized_artifacts = {node["artifact"] for node in staged_plan["nodes"]}
+                dropped_artifacts = materialized_artifacts - kept_artifacts
+                if dropped_artifacts:
+                    while True:
+                        cascaded = {
+                            art for art in PRODUCTS
+                            if art not in dropped_artifacts
+                            and any(req in dropped_artifacts for req in _ports(art)["required"])
+                        }
+                        if not cascaded:
+                            break
+                        dropped_artifacts |= cascaded
+                base_products = filtered_request.get("products")
+                if isinstance(base_products, list):
+                    ordered = [art for art in base_products if art not in dropped_artifacts]
+                    for node in staged_plan["nodes"]:
+                        art = node["artifact"]
+                        if art in kept_artifacts and art not in ordered:
+                            ordered.append(art)
+                    filtered_request["products"] = ordered
+                elif not filtered_request.get("manual"):
+                    defaults = list(dict.fromkeys([
+                        *sorted(DEFAULT_PRODUCTS), *STORYBOARD_DEFAULT_EXTRAS,
+                        *(node["artifact"] for node in staged_plan["nodes"]),
+                    ]))
+                    filtered_request["products"] = [art for art in defaults if art not in dropped_artifacts]
+                if filtered_request.get("shotMode") == "storyboard" or "scriptMode" in filtered_request:
+                    if "script.draft" not in kept_artifacts and "script.planning" not in kept_artifacts:
+                        filtered_request["scriptMode"] = "direct"
+                    elif "script.planning" in kept_artifacts and "script.draft" not in kept_artifacts:
+                        filtered_request["scriptMode"] = "review"
+                    elif "script.draft" in kept_artifacts and "script.planning" in kept_artifacts:
+                        filtered_request["scriptMode"] = "revise"
+                excluded_nodes = list(dict.fromkeys(filtered_request.get("excludedNodes") or ()))
+                additions = filtered_request.get("additions")
+                for node_id, node in staged_nodes.items():
+                    if node["artifact"] in kept_artifacts and node_id not in kept:
+                        if ":manual-" in node_id and isinstance(additions, list):
+                            suffix = node_id.split(":manual-", 1)[1]
+                            additions = [entry for entry in additions if entry.get("id") != suffix]
+                        elif node_id not in excluded_nodes:
+                            excluded_nodes.append(node_id)
+                if excluded_nodes:
+                    filtered_request["excludedNodes"] = excluded_nodes
+                if isinstance(additions, list):
+                    filtered_request["additions"] = additions
+                filtered_plan = build_engine_plan(filtered_request)
+                filtered_ids = {node["id"] for node in filtered_plan["nodes"]}
+                filtered_edits = {key: value for key, value in (change.get("edits") or {}).items()
+                                  if key in filtered_ids}
+                change = {
+                    **change,
+                    "request": filtered_request,
+                    "edits": filtered_edits,
+                    "nextPlanHash": filtered_plan["hash"],
+                    **({"editedTargets": [key for key in change["editedTargets"] if key in filtered_ids]}
+                       if isinstance(change.get("editedTargets"), list) else {}),
+                }
         return 200, change
 
     def _run_sequence(self, jobs: list[tuple[dict[str, Any], dict[str, Any]]]) -> None:

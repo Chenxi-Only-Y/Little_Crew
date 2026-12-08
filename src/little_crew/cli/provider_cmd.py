@@ -127,21 +127,35 @@ def _cmd_test(model_id: str) -> int:
 
     # 端点可达性（只发 HEAD/GET，不调用生成接口）
     try:
+        import ipaddress
+        import urllib.error
         import urllib.request
+        from urllib.parse import urlsplit
 
-        req = urllib.request.Request(be.endpoint, method="GET",
-                                     headers={"User-Agent": "little-crew-doctor"})
-        try:
-            with urllib.request.urlopen(req, timeout=6) as resp:   # noqa: S310
-                _print(f"  ✅ 端点可达（HTTP {resp.status}）")
-        except Exception as exc:                              # noqa: BLE001
-            # 很多 API 根路径会 404/401，这仍说明"网络通了"；只把连接失败算失败
-            if "timed out" in str(exc).lower() or "refused" in str(exc).lower() \
-                    or "Name or service" in str(exc) or "getaddrinfo" in str(exc):
-                _print(f"  ❌ 端点不可达：{type(exc).__name__}: {exc}")
+        parsed = urlsplit(str(be.endpoint or ""))
+        host = str(parsed.hostname or "").strip().lower()
+        blocked_host = host in {"metadata.google.internal", "metadata", "instance-data", "169.254.169.254", "fd00:ec2::254"}
+        if not blocked_host and host:
+            try:
+                addr = ipaddress.ip_address(host)
+                blocked_host = addr.is_link_local or addr.is_unspecified or addr.is_multicast
+            except ValueError:
+                pass
+        if parsed.scheme not in ("http", "https") or not host or blocked_host:
+            _print(f"  ❌ 端点地址不合法：{be.endpoint!r}")
+            ok = False
+        else:
+            req = urllib.request.Request(be.endpoint, method="GET",
+                                         headers={"User-Agent": "little-crew-doctor"})
+            try:
+                with urllib.request.urlopen(req, timeout=6) as resp:   # noqa: S310
+                    _print(f"  ✅ 端点可达（HTTP {resp.status}）")
+            except urllib.error.HTTPError as exc:
+                _print(f"  ✅ 端点可达（根路径返回 HTTP {exc.code} 属正常）")
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                reason = getattr(exc, "reason", exc)
+                _print(f"  ❌ 端点不可达：{type(exc).__name__}: {reason}")
                 ok = False
-            else:
-                _print(f"  ✅ 端点可达（根路径返回 {type(exc).__name__} 属正常）")
     except Exception as exc:                                  # noqa: BLE001
         _print(f"  ⚠️ 可达性检查未执行：{type(exc).__name__}: {exc}")
 
@@ -180,9 +194,13 @@ def _cmd_add(payload: str, *, dry: bool) -> int:
         if not isinstance(data, dict) or not isinstance(data.get("providers"), list):
             _print("❌ 现有配置缺少 providers 数组，拒绝覆盖")
             return 2
-    existing = {str(p.get("id")) for p in data["providers"] if isinstance(p, dict)}
-    if str(entry.get("id")) in existing:
-        _print(f"❌ 供应商 id {entry.get('id')!r} 已存在（先删旧条目，或改 id）")
+    pid = str(entry.get("id") or "").strip()
+    if not pid:
+        _print("❌ 供应商缺少非空 id")
+        return 2
+    existing = {str(p.get("id") or "").strip() for p in data["providers"] if isinstance(p, dict)}
+    if pid in existing:
+        _print(f"❌ 供应商 id {pid!r} 已存在（先删旧条目，或改 id）")
         return 2
 
     data["providers"].append(entry)
@@ -206,9 +224,18 @@ def _cmd_add(payload: str, *, dry: bool) -> int:
         return 0
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp_path.replace(path)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent,
+            prefix=".providers-", suffix=".tmp", delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(json.dumps(data, ensure_ascii=False, indent=2))
+        tmp_path.replace(path)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
     _print(f"✅ 已写入 {path}")
     _print("  下一步：little-crew provider test <模型 id>")
     return 0

@@ -165,15 +165,30 @@ def _upload(origin: str, key: str, path: Path) -> str:
     return _asset_url(result.get("url") or ticket.get("url"))
 
 
-def _request_body(model: str, prompt: str, seconds: float, height: int, *, image_count: int) -> dict:
+def _resolution_tier(short_edge: int) -> str:
+    if short_edge <= 0:
+        raise ValueError(f"分辨率边长无效: {short_edge}")
+    exact = {480: "480p", 720: "720p", 1080: "1080p", 2160: "4k"}
+    if short_edge in exact:
+        return exact[short_edge]
+    if short_edge <= 540:
+        return "480p"
+    if short_edge <= 860:
+        return "720p"
+    if short_edge <= 1440:
+        return "1080p"
+    return "4k"
+
+
+def _request_body(model: str, prompt: str, seconds: float, height: int | tuple[int, int], *, image_count: int) -> dict:
     maximum, resolutions, _ = PROFILES[model]
     duration = max(4, ceil(seconds))
     if duration > maximum:
         raise ValueError(f"{model} 单镜最多 {maximum} 秒，请在镜头表拆分后再运行")
-    tiers = {480: "480p", 720: "720p", 1080: "1080p", 2160: "4k"}
-    resolution = tiers[height]
+    short_edge = min(int(height[0]), int(height[1])) if isinstance(height, (tuple, list)) else int(height)
+    resolution = _resolution_tier(short_edge)
     if model == "minimax-h3":
-        resolution = "768p" if image_count == 1 or image_count > 6 or height < 1080 else "1080p" if height == 1080 else "2k"
+        resolution = "768p" if image_count == 1 or image_count > 6 or short_edge < 1080 else "1080p" if short_edge == 1080 else "2k"
     elif resolution not in resolutions:
         resolution = resolutions[-1]
     return {"model": model, "prompt": prompt, "duration": duration, "ratio": "16:9", "resolution": resolution}
@@ -250,7 +265,7 @@ def _submit(origin: str, key: str, body: dict, images: tuple[Path, ...], video: 
 def render_video(root: Path, ffmpeg: str, *, origin: str, key: str, model: str, prompt: str,
                  seconds: float, size: tuple[int, int], fps: int, images: tuple[Path, ...] = (),
                  video: Path | None = None, node_id: str) -> str:
-    body = _request_body(model, prompt, seconds, size[1], image_count=len(images))
+    body = _request_body(model, prompt, seconds, size, image_count=len(images))
     # Keep the pending task key stable for previously submitted one-file jobs.
     media_identity = ([list(map(str, images)), str(video or "")] if len(images) > 1 or images and video
                       else str(next(iter(images), video) or ""))

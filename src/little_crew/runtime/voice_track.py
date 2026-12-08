@@ -111,23 +111,34 @@ def assign_to_shots(lines, shots) -> list[dict]:
 
 
 def append_silence(path, seconds: float) -> dict:
-    """在 wav 末尾补一段静音（**句尾呼吸**）。原地改写，只用标准库。"""
+    """在 wav 末尾补一段静音（**句尾呼吸**）。原子写回，只用标准库。"""
+    import os
+    import tempfile
     import wave
+    from pathlib import Path
 
     sec = float(seconds or 0)
     if sec <= 0:
         return {"ok": True, "appended": 0.0}
+    target = Path(str(path))
+    tmp_path: Path | None = None
     try:
-        with wave.open(str(path), "rb") as w:
+        with wave.open(str(target), "rb") as w:
             params = w.getparams()
             frames = w.readframes(w.getnframes())
         n = int(round(sec * params.framerate))
         pad = b"\x00" * (params.sampwidth * params.nchannels) * n
-        with wave.open(str(path), "wb") as out:
+        fd, tmp_name = tempfile.mkstemp(prefix=".app_", suffix=".wav", dir=target.parent)
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        with wave.open(str(tmp_path), "wb") as out:
             out.setparams(params)
             out.writeframes(frames)
             out.writeframes(pad)
+        os.replace(tmp_path, target)
     except Exception as e:                                    # noqa: BLE001
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
         return {"ok": False, "appended": 0.0, "error": f"{type(e).__name__}: {e}"}
     return {"ok": True, "appended": round(sec, 3)}
 
@@ -189,44 +200,49 @@ def join_wavs(paths, out_path, gaps) -> dict:
     为什么不用 FFmpeg：这是**逐句合成后的拼接**，发生在 TTS 内部，
     不该让核心层依赖外部命令（而且比调进程快得多）。
     """
+    import os
+    import tempfile
     import wave
     from pathlib import Path
 
     paths = [str(x) for x in (paths or ()) if x]
     if not paths:
         return {"ok": False, "seconds": 0.0, "error": "no-segments"}
-    # ⚠️ **父目录必须先建**（2026-11-11 真因）：
-    # 单段路径走 `synth`，服务端会 `out.parent.mkdir()`；多段路径各段写在临时目录，
-    # 直接 `wave.open(out_path, "wb")` 时 `delivery/voice/` 还不存在 ->
-    # `FileNotFoundError`。这正好解释"第一句（多段）必挂、重跑同一集就好"（上次已建目录）。
+    dst = Path(str(out_path))
     try:
-        Path(str(out_path)).parent.mkdir(parents=True, exist_ok=True)
+        dst.parent.mkdir(parents=True, exist_ok=True)
     except Exception:                                         # noqa: BLE001
         pass
+    tmp_path: Path | None = None
     try:
         with wave.open(paths[0], "rb") as w0:
             params = w0.getparams()
-        out = wave.open(str(out_path), "wb")
-        out.setparams(params)
-        silent_frame = b"\x00" * (params.sampwidth * params.nchannels)
-        total = 0
-        for i, path in enumerate(paths):
-            with wave.open(path, "rb") as w:
-                if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (
-                        params.framerate, params.nchannels, params.sampwidth):
-                    out.close()
-                    return {"ok": False, "seconds": 0.0,
-                            "error": "segment-params-mismatch"}
-                frames = w.readframes(w.getnframes())
-                out.writeframes(frames)
-                total += w.getnframes()
-            gap = float((gaps or [])[i] if i < len(gaps or []) else 0.0)
-            if gap > 0:
-                n = int(round(gap * params.framerate))
-                out.writeframes(silent_frame * n)
-                total += n
-        out.close()
+        fd, tmp_name = tempfile.mkstemp(prefix=".join_", suffix=".wav", dir=dst.parent)
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        with wave.open(str(tmp_path), "wb") as out:
+            out.setparams(params)
+            silent_frame = b"\x00" * (params.sampwidth * params.nchannels)
+            total = 0
+            for i, path in enumerate(paths):
+                with wave.open(path, "rb") as w:
+                    if (w.getframerate(), w.getnchannels(), w.getsampwidth()) != (
+                            params.framerate, params.nchannels, params.sampwidth):
+                        tmp_path.unlink(missing_ok=True)
+                        return {"ok": False, "seconds": 0.0,
+                                "error": "segment-params-mismatch"}
+                    frames = w.readframes(w.getnframes())
+                    out.writeframes(frames)
+                    total += w.getnframes()
+                gap = float((gaps or [])[i] if i < len(gaps or []) else 0.0)
+                if gap > 0:
+                    n = int(round(gap * params.framerate))
+                    out.writeframes(silent_frame * n)
+                    total += n
+        os.replace(tmp_path, dst)
     except Exception as e:                                    # noqa: BLE001
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
         return {"ok": False, "seconds": 0.0, "error": f"{type(e).__name__}: {e}"}
     return {"ok": True, "seconds": round(total / float(params.framerate), 3),
             "error": "", "segments": len(paths)}
@@ -360,10 +376,14 @@ def build(lines, shots, *, synth, cast_map, max_lines: int = 0,
         who = ln["character"]
         spec = (cast_map or {}).get(who) or {}
         wav = ""
+        _exit_hash = ""
         r = {"ok": False, "seconds": 0.0, "error": "skipped", "voice": "",
              "sha256": ""}
         if out_dir:
-            wav = str(Path(str(out_dir)) / f"voice_{n:02d}_{who}.wav")
+            import re as _re_vt
+
+            safe_who = _re_vt.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", str(who or "")).strip(". ") or "speaker"
+            wav = str(Path(str(out_dir)) / f"voice_{n:02d}_{safe_who}.wav")
             # 走对白编辑：分句合成 + 停顿拼接（单句时自动退化为整句合成）
             # 音色=ver（固定锚点）· 语气=instruction（角色基调 + 本句情绪）
             from little_crew.governance.voice_cast import emotion_note

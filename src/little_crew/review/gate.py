@@ -272,7 +272,7 @@ class Gate:
         # 执行算子。算子**结构错**（约束写错）不该被当成"产物不合格"
         try:
             outcome = fn(assertion, observed)
-        except AssertionError_ as e:
+        except (AssertionError_, TypeError, ValueError) as e:
             # 约束本身非法 -> 判定不可信 -> 升级（不是返工产物）
             return ConstraintAssertion(
                 constraint_ref=ref, op=op_name, enforcement=enforcement,

@@ -265,13 +265,32 @@ def _artifacts_for(agent: str, workdir: Path,
 
 
 
+def _safe_json_for_script(obj: Any) -> str:
+    """Serialize JSON safely for embedding inside an HTML <script> tag."""
+    return (
+        json.dumps(obj, ensure_ascii=False)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 EDIT_JS_SRC = """
 let CUR=null,CUR_RES=null,CUR_FPS=null;
+function _appendText(parent,tag,text,color){
+  const el=document.createElement(tag);
+  if(color)el.style.color=color;
+  el.textContent=text;
+  parent.appendChild(el);
+  return el;
+}
 async function openShot(sid){
   const r=await fetch('/api/shot/'+encodeURIComponent(sid));
   const j=await r.json();
   const out=document.getElementById('ed-out');
-  if(!j.ok){out.textContent='读不到：'+j.reason;return;}
+  if(!j.ok){out.textContent='读不到：'+(j.reason||'');return;}
   CUR=sid;const s=(j.layout&&j.layout.shot)||{};
   document.getElementById('editor').style.display='block';
   document.getElementById('ed-sid').textContent=sid;
@@ -298,13 +317,28 @@ document.getElementById('ed-go').addEventListener('click',async()=>{
   const r=await fetch('/api/shot/'+encodeURIComponent(CUR),
     {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   const j=await r.json();
-  if(!j.ok){out.innerHTML='<b style="color:#f87171">失败</b> '+(j.reason||'')
-    +((j.blockers&&j.blockers.length)?'<br>'+j.blockers.map(x=>x.code+': '+x.detail).join('<br>'):'');return;}
+  out.replaceChildren();
+  if(!j.ok){
+    _appendText(out,'b','失败 ','#f87171');
+    out.appendChild(document.createTextNode(String(j.reason||'')));
+    if(Array.isArray(j.blockers)&&j.blockers.length){
+      j.blockers.forEach(x=>{
+        out.appendChild(document.createElement('br'));
+        out.appendChild(document.createTextNode(String(x.code||'')+': '+String(x.detail||'')));
+      });
+    }
+    return;
+  }
   const rr=j.render||{};
-  out.innerHTML='<b style="color:#4ade80">完成</b> 判定 '+j.verdict
-    +(rr.ok?' · 帧 '+rr.frames:' · 渲染失败 '+(rr.reason||''))
-    +((j.majors&&j.majors.length)?'<br><span style="color:#fbbf24">提示 '+j.majors.map(m=>m.code).join(' / ')+'</span>':'')
-    +'<br><span style="color:#6f7a8a">刷新页面可见新缩略图</span>';
+  _appendText(out,'b','完成 ','#4ade80');
+  out.appendChild(document.createTextNode('判定 '+String(j.verdict||'')
+    +(rr.ok?' · 帧 '+String(rr.frames||''):' · 渲染失败 '+String(rr.reason||''))));
+  if(Array.isArray(j.majors)&&j.majors.length){
+    out.appendChild(document.createElement('br'));
+    _appendText(out,'span','提示 '+j.majors.map(m=>String(m.code||'')).join(' / '),'#fbbf24');
+  }
+  out.appendChild(document.createElement('br'));
+  _appendText(out,'span','刷新页面可见新缩略图','#6f7a8a');
 });
 """
 
@@ -572,30 +606,80 @@ margin-right:5px;vertical-align:middle}}
 </div>
 <script>
 const EDITABLE={'true' if editable else 'false'};
-const D={json.dumps(detail, ensure_ascii=False)};
+const D={_safe_json_for_script(detail)};
 const dl=document.getElementById('dl');
+function _safeAssetUrl(raw){{
+  try{{
+    const u=new URL(String(raw||''),window.location.href);
+    return (u.protocol==='http:'||u.protocol==='https:'||u.protocol==='file:')?String(raw||''):'#';
+  }}catch(_e){{return '#';}}
+}}
+function _addField(label,buildVal){{
+  const dt=document.createElement('dt');
+  dt.textContent=label;
+  dl.appendChild(dt);
+  const dd=document.createElement('dd');
+  buildVal(dd);
+  dl.appendChild(dd);
+  return dd;
+}}
+function _addCodeList(dd,arr){{
+  if(!Array.isArray(arr)||!arr.length){{dd.textContent='—';return;}}
+  arr.forEach((x,i)=>{{
+    if(i>0)dd.appendChild(document.createTextNode(' '));
+    const c=document.createElement('code');
+    c.textContent=String(x);
+    dd.appendChild(c);
+  }});
+}}
 document.querySelectorAll('.node').forEach(g=>{{
   g.addEventListener('click',()=>{{
     document.querySelectorAll('.node.sel').forEach(x=>x.classList.remove('sel'));
     g.classList.add('sel');
     const d=D[g.dataset.id]||{{}};
-    const L=(a)=>Array.isArray(a)?(a.length?a.map(x=>`<code>${{x}}</code>`).join(' '):'—'):'—';
-    dl.innerHTML=`
-      <dt>职位</dt><dd><b>${{d.title||''}}</b>　<span style="color:#6f7a8a">${{d.dept||''}}</span></dd>
-      <dt>本集状态</dt><dd>${{d.state||'—'}}</dd>
-      <dt>执行方式</dt><dd>${{d.exec||'—'}}</dd>
-      <dt>真实职责</dt><dd>${{d.duty||'—'}}</dd>
-      <dt>需要（requires）</dt><dd>${{L(d.requires)}}</dd>
-      <dt>产出（produces）</dt><dd>${{L(d.produces)}}</dd>
-      ${{(d.arts&&d.arts.length)?`
-        <dt>这一集的产物（${{d.arts.length}}）</dt>
-        <dd class="arts">${{
-          d.arts.map(a=>`<a ${{d.canEdit&&EDITABLE
-              ? `href="#" onclick="openShot('${{a.label}}');return false"` 
-              : `href="${{a.src}}" target="_blank" rel="noopener"`}}
-             title="${{a.label}}"><img loading="lazy" src="${{a.src}}"
-             alt="${{a.label}}"><span>${{a.label.replace(/^SH-E[0-9]+-/,'')}}</span></a>`).join('')
-        }}</dd>`:''}}
+    dl.replaceChildren();
+    _addField('职位',dd=>{{
+      const b=document.createElement('b');
+      b.textContent=String(d.title||'');
+      dd.appendChild(b);
+      dd.appendChild(document.createTextNode('　'));
+      const sp=document.createElement('span');
+      sp.style.color='#6f7a8a';
+      sp.textContent=String(d.dept||'');
+      dd.appendChild(sp);
+    }});
+    _addField('本集状态',dd=>{{dd.textContent=String(d.state||'—');}});
+    _addField('执行方式',dd=>{{dd.textContent=String(d.exec||'—');}});
+    _addField('真实职责',dd=>{{dd.textContent=String(d.duty||'—');}});
+    _addField('需要（requires）',dd=>_addCodeList(dd,d.requires));
+    _addField('产出（produces）',dd=>_addCodeList(dd,d.produces));
+    if(Array.isArray(d.arts)&&d.arts.length){{
+      const dd=_addField('这一集的产物（'+d.arts.length+'）',()=>{{}});
+      dd.className='arts';
+      d.arts.forEach(a=>{{
+        const link=document.createElement('a');
+        const lbl=String((a&&a.label)||'');
+        const safeSrc=_safeAssetUrl(a&&a.src);
+        link.title=lbl;
+        if(d.canEdit&&EDITABLE){{
+          link.href='#';
+          link.addEventListener('click',ev=>{{ev.preventDefault();openShot(lbl);}});
+        }}else{{
+          link.href=safeSrc;
+          link.target='_blank';
+          link.rel='noopener';
+        }}
+        const img=document.createElement('img');
+        img.loading='lazy';
+        img.src=safeSrc;
+        img.alt=lbl;
+        const cap=document.createElement('span');
+        cap.textContent=lbl.replace(/^SH-E[0-9]+-/,'');
+        link.appendChild(img);
+        link.appendChild(cap);
+        dd.appendChild(link);
+      }});
+    }}
   }});
 }});
 {edit_js}

@@ -69,8 +69,12 @@ class DesktopService:
 
 def read_local(port: int, path: str, *, limit: int = 65536) -> tuple[int, bytes]:
     connection = HTTPConnection(LOOPBACK, port, timeout=3)
+    headers = {"Host": f"{LOOPBACK}:{port}"}
+    token = str(os.environ.get("LITTLE_CREW_API_TOKEN") or "").strip()
+    if token and path != "/healthz":
+        headers["Authorization"] = f"Bearer {token}"
     try:
-        connection.request("GET", path)
+        connection.request("GET", path, headers=headers)
         response = connection.getresponse()
         data = response.read(limit + 1)
         if len(data) > limit:
@@ -84,7 +88,8 @@ def _same_workbench(port: int) -> bool:
     try:
         status, data = read_local(port, "/healthz")
         health = json.loads(data)
-        if status != 200 or not isinstance(health, dict) or health.get("workbenchIdentity") != workbench_identity():
+        if (status != 200 or not isinstance(health, dict) or health.get("ok") is not True
+                or health.get("workbenchIdentity") != workbench_identity()):
             return False
         status, html = read_local(port, "/")
         return status == 200 and b'type="module"' in html
@@ -106,5 +111,7 @@ def open_service(paths: DesktopPaths):
     try:
         yield DesktopService(server.server_port, server)
     finally:
-        server.shutdown()
-        server.server_close()
+        try:
+            server.shutdown()
+        finally:
+            server.server_close()

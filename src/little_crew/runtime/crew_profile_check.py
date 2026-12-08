@@ -85,8 +85,8 @@ def main() -> int:
 
     print(); print("C. 三预设 + 自定义")
     f = CP.resolve(profile="full")
-    check("C1 ★★★ full = 全部 14 位且 level=full",
-          set(f["active"]) == all_ids and len(f["active"]) == 14
+    check("C1 ★★★ full = 全部 15 位且 level=full",
+          set(f["active"]) == all_ids and len(f["active"]) == 15
           and f["level"] == "full"
           and not f["unverified"], f"{len(f['active'])}/{f['level']}")
     s = CP.resolve(profile="standard")

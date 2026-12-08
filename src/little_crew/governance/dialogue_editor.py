@@ -71,6 +71,9 @@ TAIL_PAUSE = 0.18
 LONG_LINE = 12
 
 
+_CLOSERS = "”’」』）)》】\""
+
+
 def segments(line: str, *, long_line: int = LONG_LINE, max_length: int | None = None) -> list[dict]:
     """把一句台词切成**可分的语段**，每段带"后面停多久"。
 
@@ -81,10 +84,20 @@ def segments(line: str, *, long_line: int = LONG_LINE, max_length: int | None = 
         return []
     out: list[str] = []
     buf = ""
-    for ch in text:
+    n_chars = len(text)
+    for idx, ch in enumerate(text):
         buf += ch
+        # 若紧跟句末标点的是成对后引号/后括号，先收入同一段，避免把后引号切到下一段开头
+        if ch in _CLOSERS and out and not buf[:-1].strip():
+            out[-1] += ch
+            buf = ""
+            continue
         clause = ch in _BREAKS and (ch not in "，、：" or len(buf) >= long_line)
         if clause or (max_length and len(buf) >= max_length):
+            # 句末标点后若紧跟后引号/后括号，延迟到收完闭合符号后再切
+            nxt = text[idx + 1] if idx + 1 < n_chars else ""
+            if nxt in _CLOSERS:
+                continue
             out.append(buf.strip())
             buf = ""
     if buf.strip():
@@ -94,13 +107,17 @@ def segments(line: str, *, long_line: int = LONG_LINE, max_length: int | None = 
     # 「……水……」被切成 4 段，其中 3 段只有「…」—— 每段单独送去合成，
     # 出来的就是喘气和杂音，听起来"这句坏了"）。
     merged: list[str] = []
+    leading_punct = ""
     for seg in out:
         if not _spoken(seg):
             if merged:
                 merged[-1] += seg          # 并回前一段
-            elif out and len(out) > 1:
-                continue                   # 开头的纯标点直接丢
+            else:
+                leading_punct += seg       # 暂存前导标点（如「……」），拼到首段开口处
         else:
+            if leading_punct:
+                seg = leading_punct + seg
+                leading_punct = ""
             merged.append(seg)
     if not merged:                         # 整句都是标点（极端情况）
         merged = [text]
@@ -113,7 +130,7 @@ def segments(line: str, *, long_line: int = LONG_LINE, max_length: int | None = 
     for i, seg in enumerate(merged):
         p = 0.0
         if i < len(merged) - 1:
-            tail = seg[-1] if seg else ""
+            tail = seg.rstrip(_CLOSERS)[-1:] if seg.rstrip(_CLOSERS) else (seg[-1] if seg else "")
             p = PAUSE.get(tail, 0.25)
         rows.append({"text": seg, "pause": round(p, 2)})
     return rows
@@ -122,6 +139,8 @@ def segments(line: str, *, long_line: int = LONG_LINE, max_length: int | None = 
 def estimate_segment(text: str) -> float:
     """单段语音时长 = 起音 + 字数 × 每字。**不含停顿。**"""
     n = len(_spoken(text or ""))
+    if n == 0:
+        return 0.0
     return round(ONSET_SECONDS + PER_CHAR_SECONDS * n, 3)
 
 
@@ -135,14 +154,23 @@ def estimate(segs) -> float:
 
 
 def _spoken(text: str) -> str:
-    """去掉标点后数"要念的字"（标点不发音）。"""
-    return "".join(ch for ch in str(text) if ch not in _BREAKS + "“”「」\"'（）()《》—— ")
+    """去掉标点与空白后数"要念的字"（标点与空白不发音）。"""
+    skip = _BREAKS + "“”‘’「」『』\"'（）()《》【】——.!?,;:- \t\r\n\u3000"
+    return "".join(ch for ch in str(text) if ch not in skip)
 
 
-def advise(line: str, shot_seconds: float, *, tolerance: float = 0.5) -> dict:
+def advise(
+    line: str,
+    shot_seconds: float,
+    *,
+    tolerance: float = 0.5,
+    max_length: int | None = None,
+    include_tail: bool = False,
+) -> dict:
     """给这条台词出一句**能直接照做**的建议。"""
-    segs = segments(line)
-    est = estimate(segs)
+    segs = segments(line, max_length=max_length)
+    tail = TAIL_PAUSE if (include_tail and segs) else 0.0
+    est = round(estimate(segs) + tail, 2)
     shot = float(shot_seconds or 0)
     diff = round(est - shot, 2)
     if shot <= 0:
@@ -167,4 +195,4 @@ def speech_plan(line: str, shot_seconds: float = 0.0, *, max_length: int | None 
             "totalPause": round(sum(s["pause"] for s in segs), 2),
             "tailPause": tail,
             "estimate": round(estimate(segs) + tail, 2),
-            "advice": advise(line, shot_seconds)}
+            "advice": advise(line, shot_seconds, max_length=max_length, include_tail=True)}

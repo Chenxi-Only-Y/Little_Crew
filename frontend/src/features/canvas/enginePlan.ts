@@ -1,3 +1,4 @@
+import catalog from "../../../../contracts/engines.json";
 import { readJson } from "../../shared/api/client";
 import type { Board, BoardEdge, Position } from "../../shared/workspace";
 
@@ -12,6 +13,7 @@ export type EnginePlanRequest = {
   productionSceneTarget?: number;
   productionShotTarget?: number;
   productionScenes?: Array<{ id: string; index?: number; heading: string; text: string; characters?: string[] }>;
+  characterRoster?: string[];
   manual?: boolean; additions?: Array<{ id: string; artifact: string; position: Position; shotNumber?: number; shotId?: string }>;
   links?: Array<{ from: string; to: string }>;
   excludedLinks?: Array<{ from: string; to: string }>;
@@ -35,8 +37,7 @@ export type EnginePlan = {
   scriptDecision?: { mode: "direct" | "review" | "revise"; reason: string };
 };
 
-export const defaultProducts = ["script.final", "character.sheet", "character.anchor_set", "scene.library", "scene.image", "prop.image", "shot.list",
-  "shot.image", "shot.video", "episode.master", "review.verdict"];
+export const defaultProducts: string[] = [...catalog.defaultProducts, ...catalog.storyboardDefaultExtras];
 const storyboardProducts = ["script.final", "character.sheet", "scene.library", "shot.list"];
 
 export function initialEnginePlanRequest(episodeId: string, preset?: Board["engineWorkflow"]): EnginePlanRequest {

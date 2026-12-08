@@ -456,12 +456,16 @@ def _enum_or(enum_cls: Any, raw: Any, default: Any) -> Any:
     """
     if isinstance(raw, enum_cls):
         return raw
-    if raw is None or raw == "":
+    if raw is None:
         return default
-    try:
-        return enum_cls(str(raw))
-    except ValueError:
+    s = str(raw).strip()
+    if not s:
         return default
+    s_low = s.lower()
+    for member in enum_cls:
+        if member.value == s or str(member.value).lower() == s_low:
+            return member
+    return default
 
 
 def _int_or(raw: Any, default: int) -> int:
@@ -594,6 +598,8 @@ def _score_from(raw: Any) -> QcScore | None:
     if not dims:
         return None
     claimed = raw.get("claimedScore")
+    if claimed is None:
+        claimed = raw.get("claimed_score")
     try:
         claimed_f = float(claimed) if claimed is not None else None
     except (TypeError, ValueError):
@@ -795,7 +801,7 @@ class ReviewFeedback(Message):
         kw["note"] = note
         return cls(
             **kw,
-            verdict=_enum_or(Verdict, d.get("verdict"), Verdict.PASS),
+            verdict=_enum_or(Verdict, d.get("verdict"), Verdict.ESCALATE),
             score=_score_from(d.get("score")),
             issues=tuple(issues),
             repair_hints=tuple(hints),
@@ -810,14 +816,16 @@ class ReviewFeedback(Message):
 def _family(model_id: str) -> str:
     """取模型族。用于"跨模型族盲读"判定。
 
-    "minimax-h3" -> "minimax"；"qwen3-vl-max" -> "qwen3"；
-    "deepseek-flash" -> "deepseek"
+    "minimax-h3" -> "minimax"；"Qwen/Qwen3-VL-Max" -> "qwen"；
+    "GLM-5.3-flash" -> "glm"；"wan2.2-5b" -> "wan"
     """
     if not model_id:
         return ""
-    head = model_id.replace("_", "-").split("-")[0]
-    # 去掉尾部纯数字版本号（qwen3 -> qwen）以便同族不同代互判为同族
-    return head.rstrip("0123456789") or head
+    s = str(model_id).strip().lower()
+    if "/" in s:
+        s = s.rsplit("/", 1)[-1]
+    head = s.replace("_", "-").split("-")[0]
+    return head.rstrip("0123456789.") or head
 
 
 # ==========================================================================

@@ -235,10 +235,11 @@ class GateRunner:
             constraints_by_shot, artifacts_by_shot, resolve)
         wants_similarity = bool(sigs)
 
-        for shot_id, refs in artifacts_by_shot.items():
-            cons = list(constraints_by_shot.get(shot_id) or ())
+        for shot_id, raw_cons in constraints_by_shot.items():
+            cons = list(raw_cons or ())
             if not cons:
                 continue
+            refs = artifacts_by_shot.get(shot_id) or {}
 
             # 先放**来自镜头计划**的观测（如 characterCount）——
             # 它们不从产物文件量，但同样是可执行的断言依据。
@@ -255,8 +256,9 @@ class GateRunner:
                         want_signature=wants_similarity).items():
                     values.setdefault(k, v)
 
-            # ---- 注入跨镜相似度 ----
-            values.update(self._similarity_values(shot_id, sigs, cons))
+            # ---- 注入跨镜相似度（不覆盖上游真实相似度模型输出）----
+            for k, v in self._similarity_values(shot_id, sigs, cons).items():
+                values.setdefault(k, v)
             available |= set(values)
 
             plan: ObservationPlan = plan_observations(
@@ -265,8 +267,27 @@ class GateRunner:
                 f"{shot_id}/{line}" for line in plan.audit_lines())
 
             if not plan.executable:
-                # 全部约束都算不出 -> **不产出结果**，但审计里会说清为什么。
-                # 不能产出一个"空通过"的结果，那会被读成"这一镜查过了"。
+                # 全部约束都算不出：
+                # 若连产物条目都缺且存在硬约束未执行，不能静默让整集 all_kept=True；
+                # 但若 artifacts_by_shot 中显式有该镜条目（如 {"SH-1": {}} 仅测上下文场景），
+                # 仍保持「不产出虚构 GateResult、只在 skipped 留痕」（见 review/check.py H16）。
+                if shot_id not in artifacts_by_shot:
+                    hard_skipped = [
+                        s for s, c in zip(plan.skipped, cons)
+                        if str(c.get("enforcement") or "hard").lower() == "hard"
+                    ]
+                    if hard_skipped or any(
+                        str(c.get("enforcement") or "hard").lower() == "hard"
+                        for c in cons
+                    ):
+                        results.append(GateResult(
+                            artifact_id=shot_id,
+                            verdict=GateVerdict.ESCALATE,
+                            assertions=(),
+                            escalations=(
+                                f"{shot_id}: 缺少产物，{len(plan.skipped)} 条约束未能执行",
+                            ),
+                        ))
                 continue
 
             results.append(self.gate.evaluate(

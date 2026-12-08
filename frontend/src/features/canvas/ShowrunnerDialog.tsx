@@ -19,12 +19,13 @@ const seriesExample = "[第1集] 末班站台\n[场1] 站台\n@林夏 把信折�
   + "[第2集] 车厢来信\n[场1] 车厢\n@林夏 坐进空车厢，展开信。";
 
 export function ShowrunnerDialog({ open, onClose, request, onChange, onSubmit, pending, running, error, destination, replacing,
-  onCreateEpisodes, seriesPending, seriesError, seriesDestination }: {
+  onCreateEpisodes, seriesPending, seriesError, seriesDestination, seriesDraft }: {
   open: boolean; onClose: () => void; request: EnginePlanRequest; onChange: Dispatch<SetStateAction<EnginePlanRequest>>;
   onSubmit: (request: EnginePlanRequest) => void; pending: boolean; running?: boolean; error?: string;
   destination?: ReactNode; replacing?: boolean;
   onCreateEpisodes?: (request: EnginePlanRequest, episodes: EpisodeScript[]) => void;
   seriesPending?: boolean; seriesError?: string; seriesDestination?: ReactNode;
+  seriesDraft?: { openId: number; script: string };
 }) {
   const [fileError, setFileError] = useState("");
   const [seriesMode, setSeriesMode] = useState(false);
@@ -39,7 +40,7 @@ export function ShowrunnerDialog({ open, onClose, request, onChange, onSubmit, p
   const scriptFile = useRef<HTMLInputElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const busy = pending || seriesPending || splitting || fileReading;
-  const scriptLimit = seriesMode ? 120000 : 12000;
+  const scriptLimit = seriesMode ? 300000 : 12000;
   const target = seriesMode ? seriesDestination ?? destination : destination;
   const scriptMode = request.scriptMode ?? (request.preserveScript === false ? "revise" : "auto");
   const styleChoice = request.visualBible?.stylePreset ?? (request.style.trim() ? "custom" : "");
@@ -49,6 +50,15 @@ export function ShowrunnerDialog({ open, onClose, request, onChange, onSubmit, p
     if (!open) return;
     contentRef.current?.scrollTo({ top: 0 });
   }, [open, seriesMode]);
+
+  useEffect(() => {
+    if (!seriesDraft) return;
+    setSeriesMode(true);
+    setSeriesScript(seriesDraft.script);
+    setEpisodes(undefined);
+    setSplitError("");
+    setFileError("");
+  }, [seriesDraft?.openId]);
 
   // 按鼠标所在区域决定滚动对象：先让文本域/产物列表自己滚，到头后交回弹窗主滚动区。
   useEffect(() => {
@@ -218,13 +228,13 @@ export function ShowrunnerDialog({ open, onClose, request, onChange, onSubmit, p
               {visualStyles.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
               <option value="custom">自定义画风</option>
             </select></label>
-            {styleChoice === "custom" ? <label className="showrunner-field showrunner-field--wide">自定义画风
+            {styleChoice === "custom" && <label className="showrunner-field showrunner-field--wide">自定义画风
               <textarea rows={1} value={request.style} disabled={busy}
-                onChange={event => onChange({ ...request, style: event.target.value })} maxLength={500} /></label>
-              : seriesMode ? <label className="showrunner-field">集数（选填）<input type="number" min={2} max={12} step={1}
-                value={episodeCount} disabled={busy} placeholder="按分集标题" onChange={event => {
-                  setEpisodeCount(event.target.value); setEpisodes(undefined); setSplitError("");
-                }} /></label> : null}
+                onChange={event => onChange({ ...request, style: event.target.value })} maxLength={500} /></label>}
+            {seriesMode && <label className="showrunner-field">集数（选填）<input type="number" min={2} max={30} step={1}
+              value={episodeCount} disabled={busy} placeholder="按标题或长文自动拆" onChange={event => {
+                setEpisodeCount(event.target.value); setEpisodes(undefined); setSplitError("");
+              }} /></label>}
             <label className="showrunner-field showrunner-field--wide">工作区文件夹（选填）
               <span className="showrunner-workspace-input">
                 <input value={request.workspaceRoot ?? ""} disabled={busy} placeholder="例如 D:/AI/短剧工作区"

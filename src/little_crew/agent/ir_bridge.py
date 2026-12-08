@@ -375,7 +375,7 @@ def shot_to_ir(
     # ---- 身份锁定（可选）：有锚点图才生成引用节点 ----
     model_ref: dict[str, str] = {"ref": "n_ckpt", "port": "MODEL"}
     if anchor_sets:
-        locked = [c for c in shot.characters if c in anchor_sets]
+        locked = [c for c in shot.characters if str(anchor_sets.get(c) or "").strip()]
         if locked:
             cid = locked[0]
             nodes.append({

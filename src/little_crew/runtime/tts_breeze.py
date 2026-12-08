@@ -94,9 +94,12 @@ def synth(text: str, out_wav, *, voice: str = "", instruction: str = "",
     import os as _os_tts
 
     _prefer = (_os_tts.environ.get("BREEZE_TTS_PREFER") or "auto").strip().lower()
+    seed_val = DEFAULT_SEED if seed is None else int(seed)
+    tried_server = False
     if _prefer != "cli" and server_alive():
+        tried_server = True
         r = synth_server(text, out_wav, voice=voice,
-                         instruction=instruction, seed=seed)
+                         instruction=instruction, seed=seed_val)
         if r.get("ok"):
             r.setdefault("backend", "server")
             r.setdefault("voice", voice)
@@ -108,9 +111,9 @@ def synth(text: str, out_wav, *, voice: str = "", instruction: str = "",
         # 于是 CLI 分支一律 `backend-missing` —— 而**上层只看到"配音失败"**，
         # 真实原因（缺后端）被埋在错误字符串里，整片配音静默没了。
         # 这里改成：CLI 不在就试服务端（`/v1/audio/speech`，OpenAI 兼容）。
-        if server_alive():
+        if not tried_server and server_alive():
             r = synth_server(text, out_wav, voice=voice,
-                             instruction=instruction, seed=seed)
+                             instruction=instruction, seed=seed_val)
             r.setdefault("backend", "server")
             r.setdefault("voice", voice)
             return r
@@ -121,7 +124,7 @@ def synth(text: str, out_wav, *, voice: str = "", instruction: str = "",
         out.unlink()
 
     cmd = [str(exe_path()), str(model_path()), "--text", text,
-           "--output", str(out), "--seed", str(int(seed)),
+           "--output", str(out), "--seed", str(seed_val),
            "--voices-dir", str(voices_dir())]
     # ⚠️ **两者要同时给**（2026-11-08 用户反馈"音色一直在变"）：
     # 原来写成 `if instruction: ... elif voice:` —— 只要给了语气描述，
@@ -151,7 +154,7 @@ def synth(text: str, out_wav, *, voice: str = "", instruction: str = "",
 
     data = out.read_bytes()
     return {"ok": True, "seconds": wav_seconds(out), "voice": voice,
-            "seed": int(seed), "error": "", "bytes": len(data),
+            "seed": seed_val, "error": "", "bytes": len(data),
             "sha256": hashlib.sha256(data).hexdigest()[:16]}
 
 
@@ -260,7 +263,9 @@ def synth_server(text: str, out_wav, *, voice: str = "", instruction: str = "",
                 "error": f"server-empty-response: {len(data)} 字节"}
     out.write_bytes(data)
     # **必须归一化**：流式头会让后续 wave 写回直接 struct 溢出
-    normalize_wav(out)
+    if not normalize_wav(out):
+        return {"ok": False, "seconds": 0.0, "error": "server-invalid-wav",
+                "backend": "server", "bytes": len(data)}
     secs = duration_of(out)
     return {"ok": bool(secs > 0), "seconds": round(secs, 3), "error": "",
             "backend": "server", "bytes": len(data)}

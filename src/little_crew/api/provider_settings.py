@@ -19,6 +19,7 @@ import re
 import socket
 import ssl
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -36,6 +37,7 @@ _KEY_ENV = re.compile(r"[A-Z][A-Z0-9_]{0,80}_API_KEY")
 _MAX_READ = 1024 * 1024
 _METADATA_HOSTS = {"metadata.google.internal", "metadata", "instance-data"}
 _METADATA_IPS = {"169.254.169.254", "fd00:ec2::254"}
+_LOCK = threading.Lock()
 _MODEL_OVERRIDES = {
     "size", "capability", "bodyTemplate", "responsePath", "responseB64Path",
     "path", "method", "asyncTask", "statusPath", "artifactKind", "kind",
@@ -58,6 +60,17 @@ def _url(value: Any, *, field: str = "API 地址") -> str:
     return text.rstrip("/")
 
 
+def _blocked_ip(address: ipaddress._BaseAddress) -> bool:
+    """Block link-local/metadata/unspecified/multicast IPs while allowing loopback and LAN."""
+    if address.is_loopback:
+        return False
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None and _blocked_ip(mapped):
+        return True
+    return (address.is_link_local or address.is_unspecified
+            or address.is_multicast or str(address) in _METADATA_IPS)
+
+
 def _blocked(host: str) -> bool:
     """拒绝云元数据地址；本机/内网地址允许（本地推理服务要用）。"""
     name = str(host or "").strip().lower()
@@ -67,8 +80,7 @@ def _blocked(host: str) -> bool:
         address = ipaddress.ip_address(name)
     except ValueError:
         return False
-    return (address.is_link_local or address.is_unspecified
-            or address.is_multicast or str(address) in _METADATA_IPS)
+    return _blocked_ip(address)
 
 
 def _file() -> tuple[Path, dict[str, Any]]:
@@ -264,37 +276,38 @@ def read_providers() -> dict[str, Any]:
 
 
 def save_provider(body: Mapping[str, Any]) -> dict[str, Any]:
-    path, data = _file()
-    providers = [item for item in data.get("providers") or () if isinstance(item, Mapping)]
     raw = body.get("provider")
     remove = body.get("remove") is True
     if not isinstance(raw, Mapping):
         raise ValueError("缺少 provider 对象。")
     pid = str(raw.get("id") or "").strip()
-    if remove:
-        kept = [item for item in providers if str(item.get("id")) != pid]
-        if len(kept) == len(providers):
-            raise ValueError(f"没有找到供应商 {pid!r}。")
-        data["providers"] = kept
+    with _LOCK:
+        path, data = _file()
+        providers = [item for item in data.get("providers") or () if isinstance(item, Mapping)]
+        if remove:
+            kept = [item for item in providers if str(item.get("id")) != pid]
+            if len(kept) == len(providers):
+                raise ValueError(f"没有找到供应商 {pid!r}。")
+            data["providers"] = kept
+            _atomic_write(path, data)
+            return read_providers()
+        provider = _normalize(raw, providers=providers)
+        seen = _models_seen(providers, skip_id=provider["id"])
+        duplicated = [m["id"] for m in provider["models"] if m["id"] in seen]
+        if duplicated:
+            raise ValueError(f"模型 id 已被其他供应商占用：{duplicated[0]!r}")
+        replaced = False
+        for index, item in enumerate(providers):
+            if str(item.get("id")) == provider["id"]:
+                providers[index] = provider
+                replaced = True
+                break
+        if not replaced:
+            providers.append(provider)
+        data["providers"] = providers
+        if not isinstance(data.get("version"), int):
+            data["version"] = 2
         _atomic_write(path, data)
-        return read_providers()
-    provider = _normalize(raw, providers=providers)
-    seen = _models_seen(providers, skip_id=provider["id"])
-    duplicated = [m["id"] for m in provider["models"] if m["id"] in seen]
-    if duplicated:
-        raise ValueError(f"模型 id 已被其他供应商占用：{duplicated[0]!r}")
-    replaced = False
-    for index, item in enumerate(providers):
-        if str(item.get("id")) == provider["id"]:
-            providers[index] = provider
-            replaced = True
-            break
-    if not replaced:
-        providers.append(provider)
-    data["providers"] = providers
-    if not isinstance(data.get("version"), int):
-        data["version"] = 2
-    _atomic_write(path, data)
 
     key_saved = False
     key_error = ""
@@ -314,8 +327,25 @@ def save_provider(body: Mapping[str, Any]) -> dict[str, Any]:
 
 def _fetch(url: str, headers: Mapping[str, str]) -> dict[str, Any]:
     parsed = urlsplit(url)
-    if _blocked(parsed.hostname or ""):
+    hostname = parsed.hostname or ""
+    if _blocked(hostname):
         raise ValueError("拒绝访问云元数据地址。")
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        try:
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        except socket.gaierror as error:
+            raise ValueError("无法解析服务地址。") from error
+        for info in infos:
+            addr_text = info[4][0].split("%", 1)[0]
+            try:
+                if _blocked_ip(ipaddress.ip_address(addr_text)):
+                    raise ValueError("拒绝访问云元数据地址。")
+            except ValueError as exc:
+                if "元数据" in str(exc):
+                    raise
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
         with opener.open(urllib.request.Request(url, headers=dict(headers)), timeout=6) as response:
@@ -415,7 +445,9 @@ def probe_models(body: Mapping[str, Any]) -> dict[str, Any]:
         if key:
             headers["x-api-key"] = key
     elif protocol == "gemini.generate":
-        url = base + "/v1beta/models" + (f"?key={key}" if key else "")
+        url = base + "/v1beta/models"
+        if key:
+            headers["x-goog-api-key"] = key
     else:
         return {"ok": False, "error": "该协议暂不支持拉取模型列表。"}
     try:

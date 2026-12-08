@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from threading import Event, RLock, Thread
 from time import monotonic, time
@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from little_crew.agent.workbench_director import mentioned_nodes
 from little_crew.runtime import director_context as ctx, director_conversation, director_policy, director_retrieval, series_bible
-from little_crew.runtime.director_harness import DirectorBlocked, DirectorHarness, Proposal
+from little_crew.runtime.director_harness import DirectorBlocked, DirectorHarness, Proposal, _check_director_access
 from little_crew.runtime.director_journal import DirectorJournal, encode
 from little_crew.runtime.engine_canvas import build_engine_plan, digest, workflow_board_identity
 
@@ -239,17 +239,18 @@ class DirectorSessions:
                 raise _Stopped("画布已更新，请基于当前版本重新分析。")
             context = json.loads(row["context"])
             memory = ctx.read_memory(self._memory_path(row, context))
-            bundle = series_bible.load(self._series_dir({"seriesKey": row["project"]}), strict=True) if context.get("seriesKey") and mode != "chat" else {}
+            bundle = series_bible.load(self._series_dir({"seriesKey": row["project"]}), strict=True) if context.get("seriesKey") else {}
             cast = [{key: asset[key] for key in ("id", "name", "character", "outfit", "version") if key in asset}
                     | {"name": (asset.get("sheet") or {}).get("name"), "label": asset.get("label"), "preferred": asset.get("preferred")}
                     for asset in bundle.get("characterAssets", []) if isinstance(asset, dict) and not asset.get("removed")]
             decisions = memory.get("decisions", [])
+            notes = ctx.read_notes(self._memory_path(row, context))[:20]
             project = {"style": context["request"].get("style") or memory.get("style"),
                        "pace": context["request"].get("pace") or memory.get("pace"), "assets": cast,
                        "modelPreferences": [{"role": role, "model": model}
-                                            for role, model in memory.get("modelPreferences", {}).items()]}
-            if mode != "chat":
-                project["scriptSummary"] = live.get("script", "")
+                                            for role, model in memory.get("modelPreferences", {}).items()],
+                       "directorNotes": [{"id": n["id"], "category": n["category"], "text": n["text"]} for n in notes],
+                       "scriptSummary": live.get("script", "")}
             pending = [{"actionId": item["id"], "op": json.loads(item["card"]).get("op", "model-dialogue"),
                         "stale": item["version"] != version} for item in db.execute(
                 "SELECT id, version, card FROM actions WHERE session = ? AND status = 'pending' ORDER BY rowid", (session_id,))]
@@ -260,9 +261,9 @@ class DirectorSessions:
                        "decided": [{"op": item["op"], "change": item.get("change")} for item in decisions[:6]],
                        "completed": [task["runId"] for task in tasks if task["state"] == "verified"],
                        "awaitingConfirmation": pending, "clarification": self._awaiting(db, session_id, version),
-                       "constraints": ["付费调度和重分析需用户确认", "审片方保留独立裁决"]}
+                       "constraints": ["写操作与运行须经用户确认", "审片与合规门禁不可删改", "不得代写剧本或批准交付"]}
             profile = director_policy.PROFILES[mode]
-            sources = None if mode == "chat" else self._sources(row, context, build_engine_plan(context["request"]), query, for_model=True)
+            sources = self._sources(row, context, build_engine_plan(context["request"]), query, for_model=True)
             layers = ctx.assemble(live, project, summary, recent, query, sources or [], exchange_bytes=ctx.json_bytes(exchange),
                                   ranked=True, context_bytes=profile.input_tokens)
             layers, question, exchange = director_policy.redact([layers, query, exchange], credential=credential)
@@ -274,12 +275,15 @@ class DirectorSessions:
                                                  "directorMode": mode})
         return fitted
 
-    def _save_card(self, db, row, context: dict, card: dict, *, paid: bool = False) -> dict:
+    def _save_card(self, db, row, context: dict, card: dict, *, paid: bool = False, auto_start_model: bool = False) -> dict:
         proposal = self.harness.detach(card["id"])
         count = db.execute("SELECT COUNT(*) FROM actions WHERE session = ? AND status = 'pending'", (row["id"],)).fetchone()[0]
         if count >= _PENDING_LIMIT:
             raise ValueError("本会话待确认的操作较多，请先处理几项。")
-        risk = "low" if paid and proposal.change.get("directorMode") == "chat" else "confirm"
+        can_auto = paid and proposal.change.get("op") == "model-dialogue" and (
+            proposal.change.get("directorMode") == "chat" or auto_start_model
+        )
+        risk = "low" if can_auto else "confirm"
         card = {**card, "risk": risk, "expectedPlanVersion": row["version"], "paid": paid, "controlRunId": context.get("runId")
                 if proposal.change["op"] in ("pause", "resume", "cancel") else None}
         db.execute("INSERT INTO actions(id, session, version, context, card, proposal, status) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -343,7 +347,6 @@ class DirectorSessions:
                 queue.append(body)
                 return 202, {"kind": "clarification", "risk": "low", "queued": True,
                              "reply": "当前任务还在处理，这条要求已排队；完成后会自动继续。"}
-        with self._lock:
             with self.journal.connect(write=True) as db:
                 row = self._session(db, session_id)
                 prior = db.execute("SELECT signature, response FROM requests WHERE session = ? AND key = ?",
@@ -369,6 +372,9 @@ class DirectorSessions:
                 self.journal.append(db, session_id, {"kind": "user", "message": message, "messageId": key,
                                                      "runId": context.get("runId"), "planVersion": row["version"], "attachments": references})
                 brief = self._brief(db, session_id)
+            strategy = body.get("directorStrategy")
+            if strategy not in {"auto", "fast", "smart"}:
+                strategy = "auto"
             start = monotonic()
             try:
                 with self.journal.connect(write=True) as db:
@@ -376,9 +382,38 @@ class DirectorSessions:
                     snapshot = self._snapshot(context, plan, version)
                     self.journal.append(db, session_id, {"kind": "context", "planVersion": version, "runId": snapshot["runId"],
                                                          "contextHash": digest(snapshot), "snapshot": snapshot})
-                    request = {"message": message, "context": context, "brief": brief, "attachments": references}
-                    if references and re.fullmatch(r"\s*(?:导入剧本|编排)[。！]?\s*", message):
-                        source = "\n\n".join(item["text"] for item in references if item["kind"] == "text")
+                    has_text_attachment = any(isinstance(item, dict) and item.get("kind") == "text" for item in references)
+                    model_references = references
+                    if (not has_text_attachment
+                            and (not (context.get("request") or {}).get("script", "").strip()
+                                 or context.get("request", {}).get("manual") is True)
+                            and not re.search(r"新建一集|新建分集|新建单集|新开一集|另开一集|再建一集|开新集|另建一集", message)):
+                        prior_rows = db.execute(
+                            "SELECT payload FROM events WHERE session = ? AND kind = 'user' ORDER BY seq DESC LIMIT 8",
+                            (session_id,),
+                        ).fetchall()
+                        for prior_row in prior_rows:
+                            try:
+                                prior_atts = json.loads(prior_row["payload"]).get("attachments") or []
+                            except (TypeError, ValueError):
+                                continue
+                            prior_texts = [
+                                item for item in prior_atts
+                                if isinstance(item, dict) and item.get("kind") == "text" and str(item.get("text") or "").strip()
+                            ]
+                            if prior_texts:
+                                model_references = [*references, *prior_texts]
+                                has_text_attachment = True
+                                break
+                    request = {"message": message, "context": context, "brief": brief, "attachments": model_references}
+                    is_script_import = bool(has_text_attachment and (
+                        re.fullmatch(
+                            r"\s*(?:请|帮我|麻烦)?\s*(?:导入|使用|按|根据)?(?:(?:我)?上传的|这份|这个|此|以上)?(?:剧本|文本)?(?:来)?(?:导入剧本|编排(?:完整)?(?:工作流|计划)?|生成(?:完整)?工作流|构建(?:完整)?工作流|建(?:完整)?工作流|搭建(?:完整)?工作流|生成计划|铺图)[吧啊呀。！]?\s*",
+                            message,
+                        )
+                    ) and not re.search(r"新建|新开|分集|画风|风格|节奏|只要|只做", message))
+                    if is_script_import:
+                        source = "\n\n".join(item["text"] for item in model_references if item["kind"] == "text")
                         if source:
                             if len(source) > 12000:
                                 raise ValueError("合并剧本超过 12000 字，请使用「导入剧本并编排」分集处理。")
@@ -388,9 +423,24 @@ class DirectorSessions:
                     waiting = self._awaiting(db, session_id, version)
                     pending = db.execute("SELECT 1 FROM actions WHERE session = ? AND version = ? AND status = 'pending' LIMIT 1",
                                          (session_id, version)).fetchone() is not None
-                    intent, normalized, conversational = director_conversation.route(
-                        request["message"], snapshot, waiting, force_model=force_model, attached=bool(references), pending=pending,
+                    smart_llm = (
+                        strategy == "smart"
+                        and prefer_model
+                        and requested_mode != "analysis"
+                        and not force_model
+                        and not body.get("runId")
+                        and not is_script_import
+                        and not (references and message == "查看本次添加的素材")
                     )
+                    if smart_llm:
+                        _check_director_access(request["message"])
+                        intent = "query" if requested_mode == "chat" else "task"
+                        normalized = request["message"]
+                        conversational = None
+                    else:
+                        intent, normalized, conversational = director_conversation.route(
+                            request["message"], snapshot, waiting, force_model=force_model, attached=bool(references), pending=pending,
+                        )
                     request["message"] = normalized
                     prior_mode = None
                     if requested_mode == "auto":
@@ -402,13 +452,13 @@ class DirectorSessions:
                                 prior_mode = json.loads(last_mode["payload"]).get("directorMode")
                             except (TypeError, ValueError):
                                 prior_mode = None
-                    selected_mode = selected_director_mode(requested_mode, normalized, prior_mode)
-                    strategy = body.get("directorStrategy")
-                    if strategy not in {"auto", "fast", "smart"}:
-                        strategy = "auto"
+                    selected_mode = ("chat" if requested_mode == "chat" else "orchestration") if smart_llm else selected_director_mode(requested_mode, normalized, prior_mode)
                     self.journal.append(db, session_id, {"kind": "mode", "directorMode": selected_mode})
                     read_only_result = None
-                    if conversational is not None:
+                    if smart_llm:
+                        reply = self._model_reply(db, row, context, request, body, model_references,
+                                                  mode=selected_mode, auto_start=True)
+                    elif conversational is not None:
                         reply = conversational
                         if waiting and waiting["kind"] == "theme" and reply.get("awaiting") == {"kind": "direction"}:
                             self.journal.append(db, session_id, {"kind": "brief", "brief": None})
@@ -417,7 +467,7 @@ class DirectorSessions:
                             reply = director_conversation.clarification("重分析需要一个已配置的模型。请在输入框右下角选择。")
                         else:
                             model_mode = "orchestration" if force_model and "directorMode" not in body else selected_mode
-                            reply = self._model_reply(db, row, context, request, body, references, mode=model_mode)
+                            reply = self._model_reply(db, row, context, request, body, model_references, mode=model_mode)
                     elif references and message == "查看本次添加的素材":
                         reply = {"kind": "clarification", "modelSuggested": True, "reply": "已收到 " + "、".join(item["name"] for item in references)
                                  + "。可以指定对应节点，或用右下角的模型分析素材说明。"}
@@ -432,7 +482,7 @@ class DirectorSessions:
                                  "awaiting": {"kind": "direction", "topic": digest(normalized)}}
                     elif strategy == "smart" and prefer_model and requested_mode != "chat" and intent == "task" and not pending:
                         # 智能模式：任务类消息直接交给模型理解/决策，本地规则只保留控制与只读快路径。
-                        reply = self._model_reply(db, row, context, request, body, references, mode=selected_mode)
+                        reply = self._model_reply(db, row, context, request, body, model_references, mode=selected_mode)
                     else:
                         try:
                             reply = self.harness.propose(request, node_references=bindings,
@@ -441,7 +491,7 @@ class DirectorSessions:
                             # 本地规则解析不了时，别把内部错误扔给用户：有模型就交给模型理解。
                             if prefer_model and requested_mode in ("auto", "chat") and strategy != "fast":
                                 fallback = str(exc)
-                                reply = self._model_reply(db, row, context, request, body, references,
+                                reply = self._model_reply(db, row, context, request, body, model_references,
                                                           mode=selected_mode, fallback=fallback)
                             elif strategy == "fast":
                                 reply = director_conversation.clarification(
@@ -457,24 +507,25 @@ class DirectorSessions:
                             self.journal.append(db, session_id, {"kind": "brief", "brief": reply["brief"]})
                         if reply.get("awaiting") == {"kind": "direction"} and reply.get("modelSuggested"):
                             reply["awaiting"]["topic"] = digest(normalized.rstrip("。！？!? "))
-                    reply = director_conversation.vary_clarification(reply, waiting)
-                    if (prefer_model and strategy != "fast" and requested_mode in ("auto", "chat") and not body.get("runId")
-                            and (intent in {"smalltalk", "meta"} or reply["kind"] == "inspect")):
-                        fallback = reply
-                        if fallback["kind"] == "inspect":
-                            intent = "query"
-                        reply = self._model_reply(db, row, context, request, body, references, mode="chat", fallback=fallback.get("reply", ""))
-                        if reply["kind"] == "offer" and fallback["kind"] == "inspect":
-                            read_only_result = fallback
-                        elif reply["kind"] != "offer" and fallback["kind"] == "inspect":
-                            reply = fallback
-                    elif prefer_model and strategy != "fast" and not reply.get("localOnly") and (reply.get("modelSuggested") or (
-                            selected_mode == "orchestration" and reply["kind"] == "clarification"
-                            and not reply.get("refusing"))):
-                        fallback = reply
-                        reply = self._model_reply(db, row, context, request, body, references, mode=selected_mode, fallback=fallback["reply"])
-                        if reply["kind"] == "clarification" and fallback.get("awaiting"):
-                            reply["awaiting"] = fallback["awaiting"]
+                    if not smart_llm:
+                        reply = director_conversation.vary_clarification(reply, waiting)
+                        if (prefer_model and strategy != "fast" and requested_mode in ("auto", "chat") and not body.get("runId")
+                                and (intent in {"smalltalk", "meta"} or reply["kind"] == "inspect")):
+                            fallback = reply
+                            if fallback["kind"] == "inspect":
+                                intent = "query"
+                            reply = self._model_reply(db, row, context, request, body, model_references, mode="chat", fallback=fallback.get("reply", ""))
+                            if reply["kind"] == "offer" and fallback["kind"] == "inspect":
+                                read_only_result = fallback
+                            elif reply["kind"] != "offer" and fallback["kind"] == "inspect":
+                                reply = fallback
+                        elif prefer_model and strategy != "fast" and not reply.get("localOnly") and (reply.get("modelSuggested") or (
+                                selected_mode == "orchestration" and reply["kind"] == "clarification"
+                                and not reply.get("refusing"))):
+                            fallback = reply
+                            reply = self._model_reply(db, row, context, request, body, model_references, mode=selected_mode, fallback=fallback["reply"])
+                            if reply["kind"] == "clarification" and fallback.get("awaiting"):
+                                reply["awaiting"] = fallback["awaiting"]
                     intent = intent or ("query" if reply["kind"] in {"inspect", "compare", "retrieval"} else "task" if reply["kind"] in {"proposal", "offer"} else "clarify")
                     reply["intent"] = intent
                     reply.setdefault("directorMode", "orchestration" if reply["kind"] == "proposal" else "chat")
@@ -488,10 +539,10 @@ class DirectorSessions:
                     if reply.get("reply"):
                         self.journal.append(db, session_id, {"kind": "answer", "reply": reply["reply"], "messageId": key,
                                                              **{key: reply[key] for key in ("choices", "sources") if key in reply}})
-                if reply["kind"] == "offer" and reply.get("risk") == "low" and reply.get("directorMode") == "chat":
+                if reply["kind"] == "offer" and reply.get("risk") == "low" and reply.get("directorMode") in {"chat", "orchestration"}:
                     _, started = self.confirm(session_id, {"actionId": reply["id"], "expectedPlanVersion": row["version"],
                                                             "idempotencyKey": key, "decision": "approve"}, automatic=True)
-                    reply = {"kind": "model-running", "directorMode": "chat", "model": reply["model"], **started,
+                    reply = {"kind": "model-running", "directorMode": reply["directorMode"], "model": reply["model"], **started,
                              **({"readOnlyResult": read_only_result} if read_only_result else {})}
                 result = (200, reply)
             except DirectorBlocked as exc:
@@ -504,7 +555,8 @@ class DirectorSessions:
                 db.execute("UPDATE requests SET response = ? WHERE session = ? AND key = ?", (encode(director_policy.redact(result)), session_id, key))
             return result
 
-    def _model_reply(self, db, row, context: dict, request: dict, body: dict, references: list[dict], *, mode: str, fallback: str = "") -> dict:
+    def _model_reply(self, db, row, context: dict, request: dict, body: dict, references: list[dict], *,
+                     mode: str, fallback: str = "", auto_start: bool = False) -> dict:
         try:
             if mode == "chat" and any(owner == row["id"] for owner, _ in self._active):
                 return director_conversation.clarification("我还在处理上一条消息。可以等它完成，或先停止。")
@@ -518,7 +570,8 @@ class DirectorSessions:
                 raise
             return {"kind": "clarification", "reply": fallback + "\n\n当前连接的模型暂时无法分析，可以检查模型是否可用。",
                     "modelSuggested": False}
-        return {"kind": "offer", **self._save_card(db, row, context, {**offer, "message": request["message"]}, paid=True)}
+        return {"kind": "offer", **self._save_card(db, row, context, {**offer, "message": request["message"]},
+                                                   paid=True, auto_start_model=auto_start)}
 
     def confirm(self, session_id: str, body: dict, *, automatic: bool = False) -> tuple[int, dict]:
         key = self._key(body.get("idempotencyKey"))
@@ -543,7 +596,9 @@ class DirectorSessions:
                 proposal = Proposal(**json.loads(action["proposal"]))
                 context = json.loads(action["context"])
                 paid = card["paid"]
-                if automatic and not (paid and card["risk"] == "low" and proposal.change.get("directorMode") == "chat"):
+                if automatic and not (paid and card["risk"] == "low"
+                                      and proposal.change.get("op") == "model-dialogue"
+                                      and proposal.change.get("directorMode") in {"chat", "orchestration"}):
                     raise DirectorBlocked("此操作须在界面确认。")
                 if decision == "approve" and paid and any(owner == session_id for owner, _ in self._active):
                     raise SessionConflict("本会话正在分析，请等待完成或停止后再确认。")
@@ -572,16 +627,26 @@ class DirectorSessions:
             try:
                 status_code, change = self.harness.apply(
                     {"id": action_id, "context": context, "confirmed": True,
-                     **({"selectedNodeIds": body.get("selectedNodeIds")} if body.get("selectedNodeIds") else {})},
+                     **({"selectedNodeIds": body["selectedNodeIds"]}
+                        if "selectedNodeIds" in body and body.get("selectedNodeIds") is not None else {})},
                     prepared=proposal, manual_confirmation=not automatic)
+            except DirectorBlocked as exc:
+                status_code, change = 403, {"error": str(exc)}
             except ValueError as exc:
                 status_code, change = 400, {"error": str(exc)}
+            except Exception as exc:                           # noqa: BLE001
+                status_code, change = 500, {"error": f"{type(exc).__name__}: {exc}"}
             run_id = change.get("runId") if change.get("op") in ("run", "retry", "rework") else None
             status = "failed" if status_code >= 400 else "submitted" if run_id else "applying"
             result = (status_code, change)
+            updated_proposal = (
+                encode(asdict(replace(proposal, change=change)))
+                if status_code < 400 and isinstance(change, dict) and change != proposal.change
+                else action["proposal"]
+            )
             with self.journal.connect(write=True) as db:
-                db.execute("UPDATE actions SET status = ?, run_id = ?, response = ? WHERE id = ?",
-                           (status, run_id, encode(result), action_id))
+                db.execute("UPDATE actions SET status = ?, run_id = ?, response = ?, proposal = ? WHERE id = ?",
+                           (status, run_id, encode(result), updated_proposal, action_id))
                 self.journal.append(db, session_id, {"kind": "dispatch", "actionId": action_id, "op": card["op"],
                                                      "planVersion": action["version"], "state": status, "runId": run_id,
                                                      "result": change.get("error"), "seconds": monotonic() - start})
@@ -609,6 +674,10 @@ class DirectorSessions:
                     raise SessionConflict("工作台回执跟确认的计划不一致，请核对画布。")
                 if proposal["op"] == "edit" and context["edits"].get(proposal["target"]) != proposal["edits"].get(proposal["target"]):
                     raise SessionConflict("节点参数与确认结果不一致，请核对画布。")
+                if proposal["op"] == "batch":
+                    for edited_id in proposal.get("editedTargets") or ():
+                        if context["edits"].get(edited_id) != proposal["edits"].get(edited_id):
+                            raise SessionConflict("批量节点参数与确认结果不一致，请核对画布。")
                 version = row["version"] if canvas_hash == ctx.plan_version(json.loads(row["context"])) else digest([canvas_hash, uuid4().hex])
                 db.execute("UPDATE sessions SET context = ?, version = ? WHERE id = ?", (encode(context), version, session_id))
                 row = self._session(db, session_id)
@@ -674,10 +743,90 @@ class DirectorSessions:
                 emit({"kind": "sources", "sources": current_sources})
             return snapshot
 
+        recent_turns: list[dict[str, str]] = []
+        with self._lock, self.journal.connect() as db:
+            current_row = self._session(db, session_id)
+            raw_recent = self._recent(db, session_id, 16)
+            prior_events = list(raw_recent)
+            if prior_events and prior_events[-1].get("kind") == "user" and prior_events[-1].get("message") == proposal.change["message"]:
+                prior_events = prior_events[:-1]
+            for ev in prior_events:
+                ev_kind = ev.get("kind")
+                if ev_kind == "user" and isinstance(msg := ev.get("message"), str) and msg.strip():
+                    recent_turns.append({"role": "user", "content": msg.strip()})
+                elif ev_kind in {"answer", "blocked"} and isinstance(rep := ev.get("reply"), str) and rep.strip():
+                    if not ctx._RETIRED_BILLING_NOTICE.search(rep):
+                        recent_turns.append({"role": "assistant", "content": rep.strip()})
+            recent_turns = recent_turns[-12:]
+            current_context = json.loads(current_row["context"])
+
+        def read_series_bible_session():
+            with self._lock, self.journal.connect() as db:
+                row_now = self._session(db, session_id)
+                ctx_now = json.loads(row_now["context"])
+            memory = ctx.read_memory(self._memory_path(row_now, ctx_now))
+            bundle = series_bible.load(self._series_dir({"seriesKey": row_now["project"]}), strict=True) if ctx_now.get("seriesKey") else {}
+            return {
+                "seriesKey": row_now["project"],
+                "style": ctx_now["request"].get("style") or memory.get("style", ""),
+                "pace": ctx_now["request"].get("pace") or memory.get("pace", ""),
+                "characterAssets": [
+                    {key: asset[key] for key in ("id", "label", "preferred", "version") if key in asset}
+                    | ({"name": (asset.get("sheet") or {}).get("name")} if isinstance(asset.get("sheet"), dict) else {})
+                    for asset in bundle.get("characterAssets", []) if isinstance(asset, dict) and not asset.get("removed")
+                ],
+                "assets": (ctx_now.get("assets") or [])[:40],
+                "modelPreferences": memory.get("modelPreferences", {}),
+                "directorNotes": ctx.read_notes(self._memory_path(row_now, ctx_now))[:20],
+                "recentDecisions": memory.get("decisions", [])[:8],
+            }
+
+        def save_director_note_session(action: str, text: str = "", category: str = "general", noteId: str = ""):
+            with self._lock, self.journal.connect() as db:
+                row_now = self._session(db, session_id)
+                ctx_now = json.loads(row_now["context"])
+            mem_path = self._memory_path(row_now, ctx_now)
+            if action == "remove":
+                removed = ctx.delete_note(mem_path, noteId)
+                return {"ok": removed, "action": "remove", "noteId": noteId,
+                        **({} if removed else {"error": "未找到对应的导演备忘录，请先调用 read_series_bible 查看 id。"})}
+            if action != "add":
+                raise ValueError(f"不支持的备忘录操作：{action}")
+            _check_director_access(text)
+            if director_policy.is_redline_override(text):
+                raise DirectorBlocked("系统红线（审片/合规门禁、交付权限与系统设置）不能写入长期备忘录或被覆盖。")
+            try:
+                note = ctx.save_note(mem_path, text=text, category=category, episode=row_now["episode"], note_id=noteId or None)
+            except ValueError as exc:
+                if "红线" in str(exc):
+                    raise DirectorBlocked(str(exc)) from exc
+                raise
+            return {"ok": True, "action": "add", "note": note}
+
+        def search_project_session(query: str, kinds: list[str] | None = None):
+            with self._lock, self.journal.connect() as db:
+                row_now = self._session(db, session_id)
+                ctx_now = json.loads(row_now["context"])
+            plan_now = build_engine_plan(ctx_now["request"])
+            selected_kinds = set(kinds or ("script", "asset", "review", "decision", "doc"))
+            products = (director_retrieval.SCRIPT_TYPES if "script" in selected_kinds else set()) | (
+                director_retrieval.REVIEW_TYPES if "review" in selected_kinds else set()
+            )
+            records = self.harness.retrieval_records(ctx_now, plan_now, products) if products else []
+            series_dir = self._series_dir({"seriesKey": row_now["project"]}) if ctx_now.get("seriesKey") else None
+            decisions = ctx.read_memory(self._memory_path(row_now, ctx_now)).get("decisions", []) if "decision" in selected_kinds else []
+            candidates = director_retrieval.collect(selected_kinds, ctx_now, records, series_dir, decisions)
+            sources = director_retrieval.search(query, candidates)
+            return {"query": query, "count": len(sources), "sources": sources}
+
         state = "completed"
         try:
             self.harness.model_reply({"id": action_id, "context": context, "confirmed": True}, emit,
-                                     prepared=proposal, assemble=assemble, manual_confirmation=manual_confirmation, check=check)
+                                     prepared=proposal, assemble=assemble, manual_confirmation=manual_confirmation,
+                                     check=check, recent_turns=recent_turns,
+                                     extra_handlers={"read_series_bible": read_series_bible_session,
+                                                     "search_project": search_project_session,
+                                                     "save_director_note": save_director_note_session})
         except Exception as exc:
             state = "stopped" if isinstance(exc, _Stopped) else "blocked" if isinstance(exc, DirectorBlocked) else "failed"
             self.journal.emit(session_id, {"kind": "error", "actionId": action_id, "planVersion": version,
@@ -715,6 +864,38 @@ class DirectorSessions:
         with self._lock:
             return bool(self._active)
 
+    def notes(self, session_id: str) -> dict:
+        with self._lock, self.journal.connect() as db:
+            row = self._session(db, session_id)
+            context = json.loads(row["context"])
+        return {"notes": ctx.read_notes(self._memory_path(row, context))}
+
+    def update_notes(self, session_id: str, body: dict) -> dict:
+        action = body.get("action")
+        with self._lock, self.journal.connect() as db:
+            row = self._session(db, session_id)
+            context = json.loads(row["context"])
+        path = self._memory_path(row, context)
+        if action == "remove":
+            note_id = str(body.get("noteId") or "").strip()
+            if not ctx.delete_note(path, note_id):
+                raise ValueError("找不到要删除的导演备忘。")
+            return {"notes": ctx.read_notes(path)}
+        if action != "add":
+            raise ValueError("不支持的备忘录操作。")
+        text = str(body.get("text") or "")
+        category = str(body.get("category") or "general")
+        _check_director_access(text)
+        if director_policy.is_redline_override(text):
+            raise DirectorBlocked("系统红线（审片/合规门禁、交付权限与系统设置）不能写入长期备忘录或被覆盖。")
+        try:
+            ctx.save_note(path, text=text, category=category, episode=row["episode"], note_id=body.get("noteId") or None)
+        except ValueError as exc:
+            if "红线" in str(exc):
+                raise DirectorBlocked(str(exc)) from exc
+            raise
+        return {"notes": ctx.read_notes(path)}
+
     def stop(self, session_id: str, action_id: object) -> dict:
         with self._lock, self.journal.connect(write=True) as db:
             item = self._action(db, session_id, self._key(action_id))
@@ -742,6 +923,16 @@ class DirectorSessions:
                     (task["actionId"], task_hash)).rowcount
                 if changed:
                     self.journal.append(db, session_id, {"kind": "task-update", **task})
+                    if diagnosis := task.get("diagnosis"):
+                        seen = db.execute(
+                            "SELECT 1 FROM events WHERE session = ? AND kind = 'diagnosis' AND json_extract(payload, '$.runId') = ? LIMIT 1",
+                            (session_id, task["runId"]),
+                        ).fetchone()
+                        if seen is None:
+                            self.journal.append(db, session_id, {
+                                "kind": "diagnosis", "actionId": task["actionId"],
+                                "runId": task["runId"], "diagnosis": diagnosis,
+                            })
             metrics = {} if stream else self._metrics(db, session_id)
         events = self.journal.events(session_id, after, audit=not stream)
         return {"events": events, "next": events[-1]["seq"] if events else after,

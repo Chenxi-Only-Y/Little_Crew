@@ -27,9 +27,11 @@ class EngineWorkflowService:
         from little_crew.models.http_image import select_image_backend
         from little_crew.runtime import series_assets, series_bible, series_characters
         from little_crew.runtime.canvas_models import (
-            MEDIA_CHOICES, REGISTRY_IMAGE, REGISTRY_VIDEO, image_reference_limit, registered_image_backend,
+            MEDIA_CHOICES, REGISTRY_IMAGE, REGISTRY_VIDEO, image_model_choices, image_reference_limit, registered_image_backend,
         )
-        from little_crew.runtime.engine_canvas import digest, engine_workflow, reconcile_storyboard, workflow_board_identity
+        from little_crew.runtime.engine_canvas import (
+            digest, engine_workflow, reconcile_preproduction, reconcile_storyboard, workflow_board_identity,
+        )
         from little_crew.runtime.node_workflow import ENGINE_WORKFLOW_LIMITS, _graph, _scope, execute_node_workflow
         from little_crew.runtime.node_workflow_media import media_path, render_references, uploaded_images
         from little_crew.runtime.sudorelay_edits import DEFAULT_EDIT_MODEL, EDIT_MODELS, character_edit_key, edit_image
@@ -43,6 +45,15 @@ class EngineWorkflowService:
             if isinstance(selection, str) and selection.startswith(REGISTRY_IMAGE):
                 return registered_image_backend(selection, role)
             backend = select_image_backend(selection)
+            if not backend.endpoint and not selection:
+                for choice in image_model_choices():
+                    if not choice.get("configured"):
+                        continue
+                    if role and choice.get("roles") and role not in choice["roles"]:
+                        continue
+                    candidate = registered_image_backend(choice["id"], role)
+                    if candidate.api_key_env:
+                        return candidate
             require_local(backend.endpoint)
             return backend
 
@@ -216,13 +227,29 @@ class EngineWorkflowService:
                         series_assets.archive(series_dir, media_root, plan["episodeId"], entries, auto=True)
                     except (OSError, ValueError, series_bible.LedgerLockTimeout) as exc:
                         asset_warning = f"部分产物归档失败：{exc}"
-                if plan.get("shotMode") == "storyboard" and result.get("type") == "shot.list" and result["status"] == "ready":
-                    try:
-                        final = next((entry["value"] for entry in partial.values()
-                                      if entry.get("type") == "script.final" and entry["status"] == "ready"), None)
-                        replan = reconcile_storyboard(body["plan"], plan, result, final)
-                    except (ValueError, TypeError, KeyError) as exc:
-                        storyboard_error = str(exc)
+                if plan.get("shotMode") == "storyboard" and result["status"] == "ready":
+                    def _ready_value(artifact: str) -> Any:
+                        return next((entry["value"] for entry in partial.values()
+                                     if entry.get("type") == artifact and entry["status"] == "ready"), None)
+
+                    if result.get("type") == "shot.list":
+                        try:
+                            replan = reconcile_storyboard(
+                                body["plan"], plan, result, _ready_value("script.final"), _ready_value("character.sheet"),
+                            )
+                        except (ValueError, TypeError, KeyError) as exc:
+                            storyboard_error = str(exc)
+                    elif result.get("type") in {"script.final", "character.sheet"} and replan is None:
+                        target_out = by_id[workflow["target"]]["output"] if workflow.get("target") in by_id else None
+                        if target_out != "shot.list":
+                            try:
+                                replan = reconcile_preproduction(
+                                    body["plan"], plan,
+                                    final_script=_ready_value("script.final"),
+                                    character_sheet=_ready_value("character.sheet"),
+                                )
+                            except (ValueError, TypeError, KeyError) as exc:
+                                storyboard_error = str(exc)
 
             def previs_progress(node_id: str, layout: dict, index: int, total: int) -> None:
                 if control["state"] == "cancelled":
@@ -282,16 +309,33 @@ class EngineWorkflowService:
                     return {"ok": False, "interrupted": True, "cancelled": True,
                             "reason": "已按用户要求停止", "nodes": result["nodes"],
                             "planHash": plan["hash"]}
+                if replan is None and plan.get("shotMode") == "storyboard" and control["state"] != "cancelled" and not storyboard_error:
+                    try:
+                        final_ready = next((entry["value"] for entry in result["nodes"].values()
+                                            if entry.get("type") == "script.final" and entry["status"] == "ready"), None)
+                        sheet_ready = next((entry["value"] for entry in result["nodes"].values()
+                                            if entry.get("type") == "character.sheet" and entry["status"] == "ready"), None)
+                        if final_ready is not None or sheet_ready is not None:
+                            replan = reconcile_preproduction(
+                                body["plan"], plan, final_script=final_ready, character_sheet=sheet_ready,
+                            )
+                    except (ValueError, TypeError, KeyError) as exc:
+                        storyboard_error = str(exc)
                 if storyboard_error:
                     return {"ok": False, "reason": storyboard_error, "nodes": result["nodes"], "planHash": plan["hash"]}
-                if replan and control["state"] != "cancelled":
-                    return {"nodes": result["nodes"], "planHash": plan["hash"], "replan": replan,
-                            **({"assetWarning": asset_warning} if asset_warning else {})}
                 failed = [(key, record) for key, record in result["nodes"].items()
                           if record["status"] in ("failed", "blocked")]
                 if failed and result.get("ok") is not False:
                     critical = next((item for item in failed if item[1]["status"] == "failed"), failed[0])
                     result.update(ok=False, reason=f"{titles[critical[0]]}：{critical[1].get('error') or '未完成'}")
+                if replan and control["state"] != "cancelled":
+                    payload_out = {"nodes": result["nodes"], "planHash": plan["hash"], "replan": replan}
+                    if asset_warning:
+                        payload_out["assetWarning"] = asset_warning
+                    if result.get("ok") is False and failed:
+                        payload_out["ok"] = False
+                        payload_out["reason"] = result.get("reason", "")
+                    return payload_out
                 return {**result, "planHash": plan["hash"]}
             except Exception as exc:
                 if control["state"] == "cancelled":

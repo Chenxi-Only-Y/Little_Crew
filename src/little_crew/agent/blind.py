@@ -114,7 +114,8 @@ class BlindReader:
             payload.setdefault("artifacts", list(artifacts))
 
         try:
-            reviews, invalid = fn(self.ARTIFACT_KEY, self.generator_id,
+            reviews, invalid = fn(self.ARTIFACT_KEY,
+                                  generator_id=self.generator_id,
                                   payload=payload)
         except Exception as e:                            # noqa: BLE001
             return BlindReadOutcome(
@@ -152,16 +153,22 @@ class BlindReader:
         worst_rank = -1
         blocking = 0
 
+        reasons: list[str] = []
         for r in reviews:
             v = r.effective_verdict() if hasattr(r, "effective_verdict") \
                 else getattr(r, "verdict", None)
             name = getattr(v, "value", str(v)).upper()
             blocking += len(getattr(r, "blocking_issues", ()) or ())
+            if not getattr(r, "cross_family_ok", True):
+                reasons.append("审核方与生成方同模型族，判定无效")
+            if not getattr(r, "self_report_ok", True):
+                reasons.append("审核自报分与维度明细偏差超限，判定无效")
             if rank.get(name, 0) > worst_rank:
                 worst_rank, worst = rank.get(name, 0), r
 
+        effective_invalid = invalid or ("；".join(dict.fromkeys(reasons)) if reasons else "")
         if worst is None:
-            return {"blindVerdict": "", "blindInvalidReason": invalid}
+            return {"blindVerdict": "", "blindInvalidReason": effective_invalid}
 
         v = worst.effective_verdict() if hasattr(worst, "effective_verdict") \
             else getattr(worst, "verdict", None)
@@ -176,7 +183,7 @@ class BlindReader:
             "blindReviewerModel": str(getattr(worst, "reviewer_model", "")),
             "blindGeneratorModel": str(getattr(worst, "generator_model", "")),
             "blindBlocking": blocking,
-            "blindInvalidReason": invalid,
+            "blindInvalidReason": effective_invalid,
         }
 
     # ---- 供门禁用的注入 ------------------------------------------------

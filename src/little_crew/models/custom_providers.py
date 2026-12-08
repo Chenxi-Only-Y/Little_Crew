@@ -55,7 +55,7 @@ TASK_ALIASES: dict[str, str] = {
     "image.t2i": "IMAGE_T2I", "image.edit": "IMAGE_EDIT",
     "image.upscale": "IMAGE_UPSCALE",
     "video.i2v": "VIDEO_I2V", "video.t2v": "VIDEO_T2V",
-    "video.r2v": "VIDEO_R2V",
+    "video.r2v": "VIDEO_REF2V",
     "audio.tts": "AUDIO_TTS", "audio.music": "AUDIO_MUSIC",
 }
 
@@ -78,11 +78,18 @@ def _warn(msg: str) -> None:
 
 
 def resolve_path(path: str | Path | None = None) -> Path:
-    """配置文件路径：显式参数 > 环境变量 > 默认 `config/providers.custom.json`。"""
+    """配置文件路径：显式参数 > 环境变量 > LITTLE_CREW_CONFIG_DIR > 仓库根 `config/providers.custom.json`。"""
     if path:
         return Path(path)
     env = str(os.environ.get(ENV_PATH) or "").strip()
-    return Path(env) if env else DEFAULT_PATH
+    if env:
+        return Path(env)
+    cfg_dir = str(os.environ.get("LITTLE_CREW_CONFIG_DIR") or "").strip()
+    if cfg_dir:
+        return Path(cfg_dir).expanduser() / "providers.custom.json"
+    from little_crew.config import repo_root
+
+    return repo_root() / DEFAULT_PATH
 
 
 def allow_unverified() -> bool:
@@ -162,15 +169,24 @@ def _provider_base(item: Mapping[str, Any]) -> dict[str, Any]:
     if not pid:
         raise ValueError("缺字段 id")
     v = _vendor(str(item.get("vendor") or ""))
+    raw_agents = item.get("allowedAgents")
+    if isinstance(raw_agents, str):
+        allowed_agents = (raw_agents.strip(),) if raw_agents.strip() else ()
+    elif isinstance(raw_agents, (list, tuple)):
+        allowed_agents = tuple(str(a) for a in raw_agents if str(a).strip())
+    elif not raw_agents:
+        allowed_agents = ()
+    else:
+        raise ValueError("allowedAgents 必须是字符串数组")
     base = {
         "id": pid,
         "displayName": str(item.get("displayName") or (v.display_name if v else pid)),
         # `endpoint` 是 v1 的写法，`baseUrl` 是 v2（对齐界面）；两个都认
         "baseUrl": str(item.get("baseUrl") or item.get("endpoint")
-                       or (v.base_url if v else "")).rstrip("/"),
+                       or (v.base_url if v else "")).strip().rstrip("/"),
         "protocol": str(item.get("protocol") or (v.protocol if v else "")),
         "keyEnv": str(item.get("apiKeyEnv") or (v.key_env if v else "")),
-        "allowedAgents": tuple(str(a) for a in (item.get("allowedAgents") or ())),
+        "allowedAgents": allowed_agents,
         "insecureTls": bool(item.get("insecureTls")),
         "userAgent": str(item.get("userAgent") or ""),
         "responseB64Path": str(item.get("responseB64Path") or ""),
@@ -223,23 +239,33 @@ def _model_spec(provider: Mapping[str, Any], model: Mapping[str, Any]) -> Any:
     # 请求形状：显式模板优先，其次协议预设，最后报错
     path = str(ov.get("path") or (proto or {}).get("path") or "")
     body = str(ov.get("bodyTemplate") or (proto or {}).get("body") or "")
+    body_json = str(ov.get("bodyTemplateJson") or (proto or {}).get("body_json") or "")
     resp = str(ov.get("responsePath") or (proto or {}).get("response") or "")
     artifact = str(ov.get("artifactKind") or (proto or {}).get("artifact")
-                   or ("image" if "IMAGE_" in str(model["task"]) else "text"))
+                   or ("image" if "image" in str(model["task"]).lower() else "text"))
     task_raw = str(model["task"] or (proto or {}).get("task") or "")
     if not path or not body or not resp:
         raise ValueError(
             f"无法确定请求形状：protocol={provider['protocol']!r} 未预设，"
             f"且未给 path/bodyTemplate/responsePath")
-    # 模板里的 `{model}` 在**配置加载时**就烘成模型 id：
+    # 模板/路径里的 `{model}` 在**配置加载时**就烘成模型 id：
     # 模型名是配置的一部分，不该等到运行期再猜（IR 里没有 modelId 时会填空）。
     mid = str(model["id"])
+    path = path.replace("{model}", mid)
     for pat in ('"{model}"', "{model}"):
         body = body.replace(pat, json.dumps(mid) if pat == '"{model}"' else mid)
+        if body_json:
+            body_json = body_json.replace(pat, json.dumps(mid) if pat == '"{model}"' else mid)
     task = _task_kind(task_raw)
     endpoint = provider_base_url(provider["baseUrl"], protocol)
     if path.startswith("/v1/") and (origin := api_88_origin(endpoint)):
         endpoint = origin
+
+    status_failures = ov.get("statusFailureValues")
+    if isinstance(status_failures, (list, tuple)):
+        status_failures_tuple = tuple(str(x) for x in status_failures)
+    else:
+        status_failures_tuple = ("failed", "error", "Failed", "Error", "FAIL")
 
     be = Backend(
         kind=kind,
@@ -248,11 +274,17 @@ def _model_spec(provider: Mapping[str, Any], model: Mapping[str, Any]) -> Any:
         path=path,
         method=str(ov.get("method") or "POST"),
         body_template=body,
+        body_template_json=body_json,
         response_path=resp,
         response_b64_path=str(ov.get("responseB64Path")
                               or provider.get("responseB64Path") or ""),
         async_task=bool(ov.get("asyncTask", False)),
         status_path=str(ov.get("statusPath") or ""),
+        status_success_value=str(ov.get("statusSuccessValue") or "succeeded"),
+        status_failure_values=status_failures_tuple,
+        auth_header=str(ov.get("authHeader") or provider.get("authHeader") or "Authorization"),
+        auth_prefix=str(ov.get("authPrefix") if "authPrefix" in ov else provider.get("authPrefix", "Bearer ")),
+        request_model=str(ov.get("requestModel") or mid),
         artifact_kind=artifact,
         is_local_by_default=is_local,
         serial_only=ov.get("serialOnly") is True,

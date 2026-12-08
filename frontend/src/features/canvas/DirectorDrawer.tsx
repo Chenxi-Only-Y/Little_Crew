@@ -1,7 +1,7 @@
 import { createPortal } from "react-dom";
 import { CHARACTER_STATES, type CharacterState } from "@aora-bot/react";
 import { useEffect, useId, useRef, useState, type MouseEvent as ReactMouseEvent, type Ref } from "react";
-import { Check, ChevronDown, Clapperboard, Copy, Download, ExternalLink, GitCompareArrows, History, Minus, PanelBottomOpen, PanelRightOpen, WandSparkles, X } from "lucide-react";
+import { Bookmark, Check, ChevronDown, Clapperboard, Copy, Download, ExternalLink, GitCompareArrows, History, Minus, PanelBottomOpen, PanelRightOpen, Trash2, WandSparkles, X } from "lucide-react";
 import catalog from "../../../../contracts/engines.json";
 import { modelCatalogRevisionKey, readJson, uploadWorkflowFrame, uploadWorkflowVideo, uploadWorkflowAudio,
   type CanvasModelChoice, type NodeWorkflowResult } from "../../shared/api/client";
@@ -87,9 +87,14 @@ type Audit = {
   events: AuditEvent[]; next: number; tasks: { runId: string; state: string }[];
   metrics?: { commands: number; confirmations: number; tools: number; directorBudgetCny: number; unpricedRequests?: number };
 };
+type DirectorNote = { id: string; category: string; text: string; episode?: string | null; updatedAt?: number };
+const noteCategoryLabels: Record<string, string> = {
+  style: "画风", character: "人物", camera: "机位", pacing: "节奏", avoid: "避坑", general: "通用",
+};
 type ModelEvent = { kind: "token"; text: string } | { kind: "tool"; tool: string }
   | { kind: "round"; round: number } | { kind: "artifact"; nodeId: string; runId?: string | null; previousPlan?: boolean; node?: CardNode }
   | { kind: "sources"; sources: DirectorSource[] }
+  | { kind: "memory"; action?: string; note?: DirectorNote; noteId?: string }
   | { kind: "result"; value: Reply } | { kind: "answer" | "error"; reply: string; expression?: string }
   | { kind: "done" | "interrupted"; state: string } | { kind: "cost"; costCny: number | null };
 type EvidenceEvent = Extract<ModelEvent, { kind: "artifact" | "sources" }>;
@@ -97,7 +102,7 @@ type PresentationEvent = { seq: number } & (EvidenceEvent
   | { kind: "reply"; messageId: string; input?: string; value: Reply; readOnlyResult?: Reply });
 type MessageContent =
   | { type: "user" | "assistant"; text: string; at?: number; modelInput?: string; modelReferences?: DirectorAttachment[]; attachmentNames?: string[];
-      choices?: ReplyChoice[]; sources?: DirectorSource[]; expression?: string }
+      choices?: ReplyChoice[]; sources?: DirectorSource[]; expression?: string; actionLabel?: string; actionPlanHash?: string }
   | { type: "offer"; value: ModelOffer; rejected?: boolean }
   | { type: "proposal"; value: Proposal; state?: "applied" | "discarded" | "failed" | "unverified"; note?: string }
   | { type: "task"; runId: string }
@@ -197,6 +202,7 @@ const commands = ["做一个 60 秒公益广告", "查看状态", "查看审片�
 const auditLabels: Record<string, string> = {
   user: "用户指令", answer: "小导回复", context: "上下文快照", proposal: "计划差异", confirmation: "确认",
   dispatch: "运行派发", "task-update": "任务进度", "canvas-receipt": "画布回执", tool: "工具调用", artifact: "产物读取",
+  memory: "导演备忘", diagnosis: "失败诊断",
   cost: "费用台账", done: "会话动作结束", blocked: "权限拒绝", error: "异常",
 };
 const runControls = ["pause", "resume", "cancel"];
@@ -289,6 +295,21 @@ function ResultCard({ card, onOpen }: { card: CardData; onOpen: (id: string) => 
   </article>;
 }
 
+function readPref(key: string): string {
+  try { return localStorage.getItem(key) ?? ""; } catch { return ""; }
+}
+function savePref(key: string, value: string | undefined) {
+  try {
+    if (value) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
+  } catch { /* optional */ }
+}
+
+const DIRECTOR_MODEL_KEY = "littlecrew.director.modelId";
+const DIRECTOR_ANALYSIS_MODEL_KEY = "littlecrew.director.analysisModelId";
+const DIRECTOR_EFFORT_KEY = "littlecrew.director.effort";
+const DIRECTOR_MODE_KEY = "littlecrew.director.mode";
+
 export type DirectorCanvasPicker = {
   canvasProjects: { id: string; title: string; episodes: { id: string; title: string; code: string }[] }[];
   surfaceCanvasId: string;
@@ -297,16 +318,20 @@ export type DirectorCanvasPicker = {
 
 export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpression, title, code, conversationId, nodes, results, activeNodes, busy, runHistory,
   canvasProjects, surfaceCanvasId, onChooseCanvas,
-  context, onApply, onOpenNode, onImportScript, selectedId, picking, onPickNode, mentionRef, onMentionActive }: {
+  context, onApply, onOpenNode, onImportScript, selectedId, picking, onPickNode, mentionRef, onMentionActive,
+  autoRun = false, onAutoRunChange, replanNotice, onContinueWorkflow }: {
   host: HTMLDivElement | null; open: boolean; onClose?: () => void; view: DirectorView; onToggleView?: () => void;
   onExpression?: (state?: CharacterState) => void;
   title: string; code: string; conversationId: string; nodes: EngineNode[];
   results: Record<string, DirectorResult>; activeNodes?: Set<string>; busy?: boolean; runHistory?: string[];
   context: () => DirectorContext;
   onApply: (change: DirectorChange, expected: DirectorContext) => void | Promise<void>;
-  onOpenNode: (id: string) => void; onImportScript: (script?: string) => void;
+  onOpenNode: (id: string) => void; onImportScript: (script?: string, options?: { seriesMode?: boolean }) => void;
   selectedId?: string | null; picking: boolean; onPickNode: (pick?: (node: EngineNode) => void) => void;
   mentionRef: Ref<DirectorMentionHandle>; onMentionActive: (active: boolean) => void;
+  autoRun?: boolean; onAutoRunChange?: (next: boolean) => void;
+  replanNotice?: { id: string; planHash: string; text: string; target?: string; nextCount: number };
+  onContinueWorkflow?: () => void;
 } & DirectorCanvasPicker) {
   const storageKey = directorThreadStorageKey(conversationId);
   const [restored] = useState(() => readThread(storageKey));
@@ -320,17 +345,20 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
   const [nodeSelection, setNodeSelection] = useState<Record<string, string[]>>({});
   const [copied, setCopied] = useState<string>();
   const [models, setModels] = useState<CanvasModelChoice[]>([]);
-  const [modelId, setModelId] = useState(restored.modelId ?? "");
-  const [analysisModelId, setAnalysisModelId] = useState(restored.analysisModelId ?? "");
-  const [effort, setEffort] = useState<Effort>(restored.effort ?? "none");
+  const [modelId, setModelId] = useState(() => readPref(DIRECTOR_MODEL_KEY) || restored.modelId || "");
+  const [analysisModelId, setAnalysisModelId] = useState(() => readPref(DIRECTOR_ANALYSIS_MODEL_KEY) || restored.analysisModelId || "");
+  const [effort, setEffort] = useState<Effort | undefined>(() => (readPref(DIRECTOR_EFFORT_KEY) as Effort) || restored.effort);
   const [attachments, setAttachments] = useState<DirectorAttachment[]>(restored.attachments ?? []);
   const [uploading, setUploading] = useState(false);
-  const [mode, setMode] = useState<DirectorMode>(restored.directorMode ?? "auto");
+  const [mode, setMode] = useState<DirectorMode>(() => {
+    const saved = readPref(DIRECTOR_MODE_KEY) as DirectorMode;
+    return saved && saved in directorModeLabels ? saved : (restored.directorMode ?? "auto");
+  });
   const [strategy, setStrategy] = useState<DirectorStrategy>(() => {
     try {
       const saved = localStorage.getItem("littlecrew.director.strategy");
-      return saved === "fast" || saved === "smart" ? saved : "auto";
-    } catch { return "auto"; }
+      return saved === "fast" || saved === "auto" ? saved : "smart";
+    } catch { return "smart"; }
   });
   const session = useRef<Session | undefined>(undefined);
   const sessionId = useRef(restored.sessionId);
@@ -338,6 +366,12 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
   const [reviewTwice, setReviewTwice] = useState(false);
   const [audit, setAudit] = useState<Audit>();
   const [auditError, setAuditError] = useState("");
+  const [notesOpen, setNotesOpen] = useState(false);
+  const [notes, setNotes] = useState<DirectorNote[]>([]);
+  const [notesError, setNotesError] = useState("");
+  const [noteDraft, setNoteDraft] = useState("");
+  const [noteCategory, setNoteCategory] = useState("general");
+  const [noteBusy, setNoteBusy] = useState(false);
   const [stream, setStream] = useState<{ sessionId: string; actionId: string; after: number; input: string }>();
   const cursor = useRef<{ actionId: string; seq: number } | undefined>(undefined);
   const [sessionReady, setSessionReady] = useState(false);
@@ -348,6 +382,7 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
   const [taskActivity, setTaskActivity] = useState<{ runId: string; state: string }>();
   const query = useRef<AbortController | undefined>(undefined);
   const list = useRef<HTMLDivElement>(null);
+  const lastReplanId = useRef("");
   const canvasMenuId = useId();
   const canvasMenu = useRef<HTMLDivElement>(null);
   const latest = useRef({ context, nodes, results, activeNodes, runHistory });
@@ -370,6 +405,21 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
 
   useEffect(() => () => query.current?.abort(), []);
   useEffect(() => {
+    if (!replanNotice || lastReplanId.current === replanNotice.id) return;
+    lastReplanId.current = replanNotice.id;
+    push({
+      type: "assistant",
+      text: autoRun
+        ? `${replanNotice.text} 已开启免确认，正在自动继续运行后续节点。`
+        : `${replanNotice.text} 可点击下方按钮继续运行后续节点。`,
+      ...(!autoRun && replanNotice.nextCount > 0 ? {
+        actionLabel: "继续运行后续节点",
+        actionPlanHash: replanNotice.planHash,
+      } : {}),
+    }, `replan:${replanNotice.id}`);
+  }, [replanNotice, autoRun]);
+
+  useEffect(() => {
     if (!open) return;
     let controller: AbortController | undefined;
     function refreshModels() {
@@ -381,7 +431,9 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
           if (next.signal.aborted) return;
           setModels(models);
           setModelId(previous => models.some(model => model.id === previous) ? previous
-            : models.find(model => model.directorDefaults?.includes("chat"))?.id ?? models[0]?.id ?? "");
+            : models.find(model => model.directorDefaults?.includes("orchestration"))?.id
+              ?? models.find(model => model.directorDefaults?.includes("chat"))?.id
+              ?? models[0]?.id ?? "");
           setAnalysisModelId(previous => models.some(model => model.id === previous) ? previous
             : models.find(model => model.directorDefaults?.includes("analysis"))?.id ?? models[0]?.id ?? "");
         }, () => { /* Keep the last available models if configuration is unavailable. */ });
@@ -408,11 +460,41 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
   }, [messages, modelId, analysisModelId, effort, mode, sessionReady, storageKey, draftInput, attachments]);
 
   useEffect(() => {
+    if (!replanNotice || lastReplanId.current === replanNotice.id) return;
+    lastReplanId.current = replanNotice.id;
+    push({
+      type: "assistant",
+      text: autoRun
+        ? `${replanNotice.text} 已开启免确认，正在自动继续运行后续节点。`
+        : `${replanNotice.text} 可点击下方按钮继续运行后续节点。`,
+      ...(!autoRun && replanNotice.nextCount > 0 ? {
+        actionLabel: "继续运行后续节点",
+        actionPlanHash: replanNotice.planHash,
+      } : {}),
+    }, `replan:${replanNotice.id}`);
+  }, [replanNotice, autoRun]);
+
+  useEffect(() => {
     if (!open) return;
     const controller = new AbortController();
     void openSession(controller.signal);
     return () => controller.abort();
   }, [open]);
+
+  useEffect(() => {
+    if (!replanNotice || lastReplanId.current === replanNotice.id) return;
+    lastReplanId.current = replanNotice.id;
+    push({
+      type: "assistant",
+      text: autoRun
+        ? `${replanNotice.text} 已开启免确认，正在自动继续运行后续节点。`
+        : `${replanNotice.text} 可点击下方按钮继续运行后续节点。`,
+      ...(!autoRun && replanNotice.nextCount > 0 ? {
+        actionLabel: "继续运行后续节点",
+        actionPlanHash: replanNotice.planHash,
+      } : {}),
+    }, `replan:${replanNotice.id}`);
+  }, [replanNotice, autoRun]);
 
   useEffect(() => {
     if (!open) return;
@@ -557,7 +639,7 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
       directorMode: controlRunId ? "orchestration" : mode, directorStrategy: strategy,
       runId: controlRunId, useModel, preferModel, modelId: (useModel || preferModel) && modelId ? modelId : undefined,
       chatModelId: modelId || undefined, analysisModelId: analysisModelId || undefined,
-      reasoningEffort: (useModel || preferModel) && modelId ? effort : undefined, attachments: references,
+      reasoningEffort: (useModel || preferModel) && modelId && effort ? effort : undefined, attachments: references,
     }, signal);
     if (response.kind === "model-running") {
       if (response.readOnlyResult) await acceptReply(response.readOnlyResult, input, signal, false, references, `assistant:${requestId}`);
@@ -588,9 +670,16 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
         if (file.type.startsWith("image/")) added.push({ kind: "image", name, url: (await uploadWorkflowFrame(file)).frame });
         else if (file.type.startsWith("video/")) added.push({ kind: "video", name, url: (await uploadWorkflowVideo(file)).video });
         else if (file.type.startsWith("audio/") || /\.wav$/i.test(name)) added.push({ kind: "audio", name, url: (await uploadWorkflowAudio(file)).audio });
-        else if (/\.(txt|md)$/i.test(name) && file.size <= 48_000) {
+        else if (/\.(txt|md)$/i.test(name) && file.size <= 1_200_000) {
           const text = (await file.text()).trim();
-          if (!text || text.length > 12000) throw new Error("请选用 12000 字以内的文本素材。");
+          if (!text) throw new Error("文本素材为空。");
+          if (text.length > 300_000) throw new Error("单次最多支持 300000 字，请先拆成多批导入。");
+          const episodeHeadings = text.match(/(?:^|\n)[ \t]*(?:#{1,6}[ \t]+)?(?:\[(?:第[ \t]*[0-9零〇一二两三四五六七八九十百]+[ \t]*集|E\d{1,3})\]|(?:第[ \t]*[0-9零〇一二两三四五六七八九十百]+[ \t]*集|E\d{1,3})(?=$|[ \t：:、.．—-]))/gim);
+          if (text.length > 12_000 || (episodeHeadings && episodeHeadings.length >= 2)) {
+            onImportScript(text, { seriesMode: true });
+            push({ type: "assistant", text: `${name} 检测到较长或多集剧本（${text.length} 字），已自动打开「系列分集」窗口并预填全文，预览分集后即可批量创建画布。` });
+            continue;
+          }
           added.push({ kind: "text", name, text });
         } else throw new Error("支持 TXT、Markdown、图片、视频和 WAV 音频。");
       } catch (error) {
@@ -654,9 +743,9 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
     if (response.kind === "proposal") {
       setMessages(previous => previous.some(entry => entry.id === response.id) ? previous
         : [...previous, { id: response.id, type: "proposal", value: response }]);
-      // 用户已经明确说“运行/继续运行/跑白模”，不再要求再点一次确认；
-      // 同时带上卡片里默认勾选的节点，避免“所有白模”变成只跑第一个。
-      if (response.autoRun) window.setTimeout(() => {
+      // 用户已经明确说“运行/继续运行/跑白模”，或已开启“免确认”且非高风险操作时直接确认应用；
+      // 高风险操作仍保留手动确认。
+      if (response.autoRun || (autoRun && !response.highRisk)) window.setTimeout(() => {
         void resolveCard(response, true, { automatic: true, selectedNodeIds: selectedNodes(response) });
       }, 0);
       return;
@@ -749,11 +838,31 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
       if (value.kind === "round") { setThinkingStage(`正在分析 · 第 ${value.round} 轮`); setModelActivity("thinking"); }
       if (value.kind === "tool") {
         setDraftReply("");
-        setModelActivity(value.tool.startsWith("read_") ? "reading" : "working");
-        setThinkingStage(value.tool === "read_artifact" ? "正在读取节点产物和证据…" : "正在校验工具参数和计划…");
+        const reading = value.tool.startsWith("read_") || value.tool.startsWith("search_");
+        setModelActivity(reading ? "reading" : "working");
+        const labels: Record<string, string> = {
+          read_state: "正在读取集状态和报错…",
+          read_plan: "正在读取画布节点与连线…",
+          read_artifact: "正在读取节点产物和审片结论…",
+          read_series_bible: "正在查阅系列设定和资产库…",
+          search_project: "正在检索剧本、审片和决策档案…",
+          save_director_note: "正在更新导演备忘录…",
+          propose_plan_changes: "正在整理画布变更提案卡…",
+          propose_run: "正在生成运行提案卡…",
+          propose_rerun: "正在生成重跑/返工提案卡…",
+          propose_episode_brief: "正在生成分集编排提案卡…",
+        };
+        setThinkingStage(labels[value.tool] ?? "正在校验工具参数和计划…");
       }
       if (value.kind === "sources" || value.kind === "artifact") {
         void acceptEvidence(value, stream.sessionId, Number(event.lastEventId));
+      }
+      if (value.kind === "memory") {
+        const text = value.action === "remove"
+          ? "已移除一条导演备忘录。"
+          : value.note ? `已记入导演备忘录（${noteCategoryLabels[value.note.category] ?? value.note.category}）：${value.note.text}` : "";
+        if (text) push({ type: "assistant", text }, `event:${event.lastEventId}`);
+        if (notesOpen) void readNotes();
       }
       if (value.kind === "answer" || value.kind === "error") push({ type: "assistant", text: value.reply,
         expression: value.kind === "error" ? "alerting" : value.expression }, `event:${event.lastEventId}`);
@@ -825,15 +934,55 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
   function selectedNodes(proposal: Proposal): string[] {
     const explicit = nodeSelection[proposal.id];
     if (explicit) return explicit;
-    return (proposal.affected ?? []).filter(item => item.defaultSelected).map(item => item.id);
+    const affected = proposal.affected ?? [];
+    const byId = new Map(affected.map(item => [item.id, item]));
+    const defaults = affected.filter(item => item.defaultSelected).map(item => item.id);
+    const seed = defaults.length ? defaults : affected.map(item => item.id);
+    const closed = new Set(seed);
+    let added = true;
+    while (added) {
+      added = false;
+      for (const id of [...closed]) {
+        for (const req of byId.get(id)?.requires ?? []) {
+          if (!closed.has(req)) {
+            closed.add(req);
+            added = true;
+          }
+        }
+      }
+    }
+    return affected.filter(item => closed.has(item.id)).map(item => item.id);
   }
 
   function toggleNode(proposal: Proposal, id: string) {
-    const current = selectedNodes(proposal);
-    const item = (proposal.affected ?? []).find(entry => entry.id === id);
-    const next = current.includes(id)
-      ? current.filter(key => key !== id)
-      : [...new Set([...current, id, ...(item?.requires ?? [])])];
+    const current = new Set(selectedNodes(proposal));
+    const affected = proposal.affected ?? [];
+    const byId = new Map(affected.map(entry => [entry.id, entry]));
+    if (current.has(id)) {
+      const removed = new Set([id]);
+      let propagated = true;
+      while (propagated) {
+        propagated = false;
+        for (const entry of affected) {
+          if (!removed.has(entry.id) && (entry.requires ?? []).some(req => removed.has(req))) {
+            removed.add(entry.id);
+            propagated = true;
+          }
+        }
+      }
+      for (const drop of removed) current.delete(drop);
+    } else {
+      const queue = [id];
+      while (queue.length) {
+        const nextId = queue.pop()!;
+        if (current.has(nextId)) continue;
+        current.add(nextId);
+        for (const req of byId.get(nextId)?.requires ?? []) {
+          if (!current.has(req)) queue.push(req);
+        }
+      }
+    }
+    const next = affected.filter(entry => current.has(entry.id)).map(entry => entry.id);
     setNodeSelection(previous => ({ ...previous, [proposal.id]: next }));
   }
 
@@ -852,7 +1001,7 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
       const value = await directorPost<DirectorChange>(`${current.id}/confirm`, {
         actionId: card.id, decision: approve ? "approve" : "reject", idempotencyKey: card.id,
         expectedPlanVersion: card.expectedPlanVersion,
-        ...(approve && options?.selectedNodeIds?.length ? { selectedNodeIds: options.selectedNodeIds } : {}),
+        ...(approve && options?.selectedNodeIds !== undefined ? { selectedNodeIds: options.selectedNodeIds } : {}),
       });
       setReview(undefined);
       if (card.kind === "offer") {
@@ -886,6 +1035,32 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
       setAudit(previous => ({ ...result, events: after && previous ? [...previous.events, ...result.events] : result.events }));
     } catch (error) {
       setAuditError(error instanceof Error ? error.message : "审计记录暂时不可用。");
+    }
+  }
+
+  async function readNotes() {
+    if (!session.current) return;
+    setNotesError("");
+    try {
+      const result = await readJson<{ notes: DirectorNote[] }>(`/v1/director/${session.current.id}/notes`);
+      setNotes(result.notes ?? []);
+    } catch (error) {
+      setNotesError(error instanceof Error ? error.message : "备忘录暂时不可用。");
+    }
+  }
+
+  async function mutateNote(payload: { action: "add"; text: string; category: string } | { action: "remove"; noteId: string }) {
+    if (!session.current || noteBusy) return;
+    setNoteBusy(true);
+    setNotesError("");
+    try {
+      const result = await directorPost<{ notes: DirectorNote[] }>(`${session.current.id}/notes`, payload);
+      setNotes(result.notes ?? []);
+      if (payload.action === "add") setNoteDraft("");
+    } catch (error) {
+      setNotesError(error instanceof Error ? error.message : "备忘录操作失败。");
+    } finally {
+      setNoteBusy(false);
     }
   }
 
@@ -1023,6 +1198,8 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
     void copyText(conversationText(), "conversation");
   }
 
+  const notesButton = <Button type="button" variant="ghost" className="icon-button" aria-label="导演备忘录" title="导演备忘录" disabled={!sessionReady}
+    onClick={() => { setNotesOpen(true); void readNotes(); }}><Bookmark size={16} /></Button>;
   const auditButton = <Button type="button" variant="ghost" className="icon-button" aria-label="审计与回放" title="审计与回放" disabled={!sessionReady}
     onClick={() => { setAudit({ events: [], tasks: [], next: 0 }); void readAudit(); }}><History size={16} /></Button>;
   const toggleLabel = compact ? "展开到右侧" : "切换到底部对话";
@@ -1036,6 +1213,7 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
           disabled={!messages.some(message => message.type === "user" || message.type === "assistant")} onClick={copyConversation}>
           {copied === "conversation" ? <Check size={16} /> : <Copy size={16} />}
         </Button>
+        {compact && notesButton}
         {compact && auditButton}
         <Button type="button" variant="ghost" className="icon-button" aria-label={toggleLabel} title={toggleLabel} onClick={onToggleView}>
           {compact ? <PanelRightOpen size={17} /> : <PanelBottomOpen size={17} />}
@@ -1045,7 +1223,7 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
         </Button>
       </div>
     </header>
-    {!compact && <div className="director-top">{projectLabel}<div className="director-top-actions">{auditButton}</div></div>}
+    {!compact && <div className="director-top">{projectLabel}<div className="director-top-actions">{notesButton}{auditButton}</div></div>}
     <div className="director-thread-wrap">
       {!compact && userTurns.length > 2 && <nav className="director-turn-nav" aria-label="对话轮次，点击任意位置跳到最近的消息"
         onClick={jumpToNearestTurn} onScroll={() => setTurnCard(undefined)}>
@@ -1096,6 +1274,10 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
                 {message.choices.map(choice => <button type="button" key={choice.message} disabled={thinking}
                   onClick={() => void send(choice.message)}>{choice.label}</button>)}
               </div>}
+              {message.actionLabel && onContinueWorkflow && replanNotice?.planHash === message.actionPlanHash &&
+                <div className="director-reply-options">
+                  <button type="button" disabled={!!busy} onClick={onContinueWorkflow}>{message.actionLabel}</button>
+                </div>}
               {message.modelInput && models.length > 0 && message === messages.at(-1) &&
                 <button type="button" className="director-model-option" disabled={thinking}
                   onClick={() => void send(message.modelInput!, undefined, true, message.modelReferences)}>
@@ -1151,7 +1333,7 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
         const estimate = knownSeconds.length && knownSeconds.every(value => value !== undefined)
           ? knownSeconds.reduce<number>((sum, value) => sum + (value ?? 0), 0) : undefined;
         return <section key={message.id} id={"director-msg-" + message.id} data-turn={message.id} className="director-proposal">
-          <h3><GitCompareArrows size={16} />{proposed.brief ? "制作提案" : "计划差异"}</h3>
+          <h3><GitCompareArrows size={16} />{proposed.brief ? "制作提案" : proposed.op === "batch" ? "批量计划差异" : "计划差异"}</h3>
           {proposed.reply && <p>{proposed.reply}</p>}
           {observation && observation.planHash && <div className="director-estimate">
             <span>计划 {observation.planHash.slice(0, 8)}</span>
@@ -1181,13 +1363,18 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
             需重跑才生效：{proposed.needsRerun.map(item => item.title).join("、")}
           </p>}
           {!!affected.length && <div className="director-node-select">
-            <p>选择要应用/重跑的节点（勾选会自动带上必需前置）</p>
-            {affected.map(item => <label key={item.id}>
-              <input type="checkbox" checked={selectedNodes(proposed).includes(item.id)}
-                onChange={() => toggleNode(proposed, item.id)} />
-              <span>{item.title}</span>
-              {!!item.requires?.length && <small>含前置 {item.requires.length} 个</small>}
-            </label>)}
+            <p>点选要应用/重跑的节点（选中会自动带上必需前置）</p>
+            <div className="director-node-pills" role="group" aria-label="点选要应用的节点">
+              {affected.map(item => {
+                const isSelected = selectedNodes(proposed).includes(item.id);
+                return <button type="button" key={item.id} aria-pressed={isSelected}
+                  className={isSelected ? "director-node-pill director-node-pill--selected" : "director-node-pill"}
+                  disabled={!!confirming} onClick={() => toggleNode(proposed, item.id)}>
+                  <span>{item.title}</span>
+                  {!!item.requires?.length && <small> · 前置 {item.requires.length}</small>}
+                </button>;
+              })}
+            </div>
           </div>}
           {message.state ? <p role="status" className={message.state === "failed" ? "director-error" : undefined}>
             {message.note ?? "已取消"}
@@ -1195,7 +1382,9 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
             {proposed.stale && <small>画布已更新，请重新提出。</small>}
             {armedHighRisk === proposed.id && <small className="director-risk">高风险操作：再点一次「再次确认执行」立即应用。</small>}
             <button type="button" disabled={!!confirming} onClick={() => void resolveCard(proposed, false)}>拒绝</button>
-            <button type="button" className="director-confirm" disabled={!!confirming || proposed.stale || !!busy && !availableWhileBusy.includes(proposed.op)}
+            <button type="button" className="director-confirm"
+              disabled={!!confirming || proposed.stale || (affected.length > 0 && selectedNodes(proposed).length === 0)
+                || !!busy && !availableWhileBusy.includes(proposed.op)}
               onClick={() => {
                 if (proposed.highRisk && armedHighRisk !== proposed.id) {
                   setArmedHighRisk(proposed.id);
@@ -1215,16 +1404,28 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
     </div>
     <DirectorComposer value={draftInput} mentionRef={mentionRef} onMentionActive={onMentionActive}
       onChange={setDraftInput} onSend={() => void send()} onStop={() => void stop()}
-      onUpload={files => void addFiles(files)} onImportScript={onImportScript} attachments={attachments} nodes={nodes}
+      onUpload={files => void addFiles(files)} onImportScript={script => onImportScript(script)} attachments={attachments} nodes={nodes}
       selectedId={selectedId} picking={picking} onStartPick={onPickNode}
       onCancelPick={() => onPickNode(undefined)} onLocateNode={onOpenNode}
       onAttachmentLimit={attachmentLimit}
       onRemove={index => setAttachments(previous => previous.filter((_, position) => position !== index))}
-      mode={mode} onMode={setMode} strategy={strategy}
+      mode={mode} onMode={value => { setMode(value); savePref(DIRECTOR_MODE_KEY, value); }} strategy={strategy}
   onStrategy={value => { setStrategy(value); try { localStorage.setItem("littlecrew.director.strategy", value); } catch { /* optional */ } }}
+  autoRun={autoRun} onAutoRun={next => onAutoRunChange?.(next)}
   models={models} modelId={mode === "analysis" ? analysisModelId : modelId}
-      onModel={value => { (mode === "analysis" ? setAnalysisModelId : setModelId)(value); setEffort("none"); }}
-      effort={effort} onEffort={setEffort} thinking={thinking} uploading={uploading} disabled={!sessionReady || !!confirming} />
+      onModel={value => {
+        if (mode === "analysis") {
+          setAnalysisModelId(value);
+          savePref(DIRECTOR_ANALYSIS_MODEL_KEY, value);
+        } else {
+          setModelId(value);
+          savePref(DIRECTOR_MODEL_KEY, value);
+        }
+        setEffort(undefined);
+        savePref(DIRECTOR_EFFORT_KEY, undefined);
+      }}
+      effort={effort} onEffort={value => { setEffort(value); savePref(DIRECTOR_EFFORT_KEY, value); }}
+      thinking={thinking} uploading={uploading} disabled={!sessionReady || !!confirming} />
   </aside>, host)}
   <Modal open={open && !!review} onOpenChange={next => { if (!next && !confirming) setReview(undefined); }} title="确认小导操作">
       {review && <div className="director-confirm-dialog">
@@ -1270,6 +1471,32 @@ export function DirectorDrawer({ host, open, onClose, view, onToggleView, onExpr
       </li>)}</ol>
       <Button type="button" variant="ghost" onClick={() => void readAudit(audit.next)}>继续读取</Button>
     </div>}
+  </Modal>
+  <Modal open={open && notesOpen} onOpenChange={next => { if (!next) setNotesOpen(false); }} title="导演备忘录">
+    <div className="director-notes">
+      <p className="director-notes-hint">记录长期有效的画风、人物、机位或避坑偏好；小导会在后续对话与分集中自动遵守。</p>
+      {!!notesError && <p role="alert" className="director-error">{notesError}</p>}
+      <form className="director-notes-form" onSubmit={event => {
+        event.preventDefault();
+        const trimmed = noteDraft.trim();
+        if (trimmed) void mutateNote({ action: "add", text: trimmed, category: noteCategory });
+      }}>
+        <select aria-label="备忘分类" value={noteCategory} disabled={noteBusy} onChange={event => setNoteCategory(event.target.value)}>
+          {Object.entries(noteCategoryLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+        </select>
+        <input type="text" value={noteDraft} maxLength={300} disabled={noteBusy}
+          placeholder="例如：男主特写保持冷蓝侧光" onChange={event => setNoteDraft(event.target.value)} />
+        <Button type="submit" disabled={noteBusy || !noteDraft.trim()}>添加</Button>
+      </form>
+      {!notes.length ? <p className="director-notes-empty">当前系列还没有导演备忘录。</p> : <ul className="director-notes-list">
+        {notes.map(note => <li key={note.id}>
+          <span className="director-note-tag">{noteCategoryLabels[note.category] ?? note.category}</span>
+          <span className="director-note-text">{note.text}</span>
+          <button type="button" className="director-note-del" aria-label="删除备忘" title="删除备忘" disabled={noteBusy}
+            onClick={() => void mutateNote({ action: "remove", noteId: note.id })}><Trash2 size={14} /></button>
+        </li>)}
+      </ul>}
+    </div>
   </Modal></>;
 }
 

@@ -79,9 +79,43 @@ OPERATOR_NEEDS: Mapping[str, frozenset[str]] = {
     "audio_track_present": frozenset({"hasAudio"}),
 }
 
-#: 带 `field` 参数的算子：真正需要的字段由 `expected["field"]` 决定。
-FIELD_PARAM_OPS: frozenset[str] = frozenset({"count_at_least", "count_at_most",
-                                             "not_empty"})
+#: 带 `field` 参数的算子：真正需要的字段由 `expected["field"]`（及默认值）决定。
+FIELD_PARAM_OPS: Mapping[str, str] = {
+    "count_at_least": "count",
+    "count_at_most": "count",
+    "not_empty": "value",
+}
+
+_IMAGE_SIG_EXT = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+
+
+def _apply_file_measurements(out: dict[str, Any], path: Path,
+                             *, want_signature: bool) -> None:
+    """从磁盘产物文件量可测字段（不将大视频读入内存）。"""
+    if "bytes" not in out:
+        try:
+            out["bytes"] = path.stat().st_size
+        except OSError as exc:
+            out["ioError"] = str(exc)
+    if "width" not in out:
+        sz = _image_size(path)
+        if sz:
+            out["width"], out["height"] = sz
+    ext = path.suffix.lower()
+    if ext in _MEDIA_EXT and "hasAudio" not in out:
+        try:
+            out.update(_media_flags(path.read_bytes()))
+        except OSError as exc:
+            out["ioError"] = str(exc)
+    if want_signature and "consistencySignature" not in out and ext in _IMAGE_SIG_EXT:
+        try:
+            from little_crew.review.embed import signature
+
+            out["consistencySignature"] = signature(path.read_bytes())
+        except OSError as exc:
+            out["ioError"] = str(exc)
+        except Exception:                                     # noqa: BLE001
+            out["consistencyUnavailable"] = "图片格式不支持一致性描述子"
 
 #: 图像文件的魔术字节 -> 尺寸解析器名。**只用标准库**（核心层零三方依赖）。
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
@@ -181,20 +215,7 @@ def measure_artifact(ref: Any, resolve: Callable[[str], Any] | None,
         name = str(ref)
         path = _resolve_path(name, resolve)
         if path is not None and path.is_file():
-            try:
-                out["bytes"] = path.stat().st_size
-            except OSError:
-                pass
-            sz = _image_size(path)
-            if sz:
-                out["width"], out["height"] = sz
-            # 视频/音频：读容器判有无音轨。**只在媒体扩展名时读** ——
-            # 图像也读一遍会白白多花 I/O（一集 24 镜）。
-            if path.suffix.lower() in _MEDIA_EXT:
-                try:
-                    out.update(_media_flags(path.read_bytes()))
-                except OSError:
-                    pass
+            _apply_file_measurements(out, path, want_signature=want_signature)
             out["name"] = name
         return out
 
@@ -225,15 +246,7 @@ def measure_artifact(ref: Any, resolve: Callable[[str], Any] | None,
     path = _resolve_path(name, resolve)
 
     if path is not None and path.is_file():
-        if "bytes" not in out:
-            try:
-                out["bytes"] = path.stat().st_size
-            except OSError:
-                pass
-        if "width" not in out:
-            sz = _image_size(path)
-            if sz:
-                out["width"], out["height"] = sz
+        _apply_file_measurements(out, path, want_signature=want_signature)
 
     # ---- ③ 上游若给了相似度，透传（同时透传算法名，便于追溯）----
     ex = _artifact_extras(ref)
@@ -255,8 +268,11 @@ def _resolve_path(name: str,
     门禁会据此把相关约束**显式跳过**（可审计）；
     抛异常则会让整次判定中断，反而更不透明。
     """
-    if not name or resolve is None:
+    if not name:
         return None
+    if resolve is None:
+        direct = Path(name)
+        return direct if direct.is_file() else None
     try:
         got = resolve(name)
     except Exception:                                         # noqa: BLE001
@@ -452,7 +468,14 @@ def plan_observations(
     skip: list[ObservableSpec] = []
 
     for c in constraints:
-        a = c.get("assertion") or {}
+        if not isinstance(c, Mapping):
+            exe.append(c)
+            continue
+        raw_a = c.get("assertion")
+        if not isinstance(raw_a, Mapping):
+            exe.append(c)
+            continue
+        a = raw_a
         op = str(a.get("op") or "")
         ref = str(c.get("ref") or "")
 
@@ -461,8 +484,13 @@ def plan_observations(
             continue
 
         need = set(OPERATOR_NEEDS.get(op, frozenset()))
-        if op in FIELD_PARAM_OPS and a.get("field"):
-            need.add(str(a["field"]))
+        if op in FIELD_PARAM_OPS:
+            field_name = str(a.get("field") or "").strip() or FIELD_PARAM_OPS[op]
+            need.add(field_name)
+        if op == "cast_consistent_with_text" and a.get("checkUnlisted"):
+            need.add("castNames")
+        if op == "audio_track_present" and a.get("requireVideo", True):
+            need.add("hasVideo")
 
         missing = frozenset(need - avail)
         if missing:

@@ -171,7 +171,11 @@ def patch_and_render(layout: Mapping[str, Any], patch: Mapping[str, Any], *,
         return result
 
     sid = str(lay.get("shotId") or "")
-    out_dir = Path(out_root) / "previs" / sid
+    out_dir = safe_child(Path(out_root) / "previs", sid)
+    if out_dir is None:
+        return {"ok": False, "applied": applied, "reasonMissing": reason_missing,
+                "verdict": chk.verdict.value, "blockers": blockers, "majors": majors,
+                "rendered": False, "reason": "非法的镜头目录名"}
 
     # ---- 分辨率/帧率：**服务端自己从原 spec 取，不靠前端记** ----
     #
@@ -281,7 +285,14 @@ class StudioServer:
                     return self._json({"ok": False, "reason": "越界路径"}, 403)
                 if not d.is_dir():
                     return self._json({"ok": False, "reason": "镜头不存在"}, 404)
-                n = int(self.headers.get("Content-Length") or 0)
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    return self._json({"ok": False, "reason": "无效的 Content-Length"}, 400)
+                if n < 0:
+                    return self._json({"ok": False, "reason": "无效的 Content-Length"}, 400)
+                if n > 4 * 1024 * 1024:
+                    return self._json({"ok": False, "reason": "请求体过大"}, 413)
                 try:
                     body = json.loads(self.rfile.read(n) or b"{}")
                 except Exception as e:                        # noqa: BLE001

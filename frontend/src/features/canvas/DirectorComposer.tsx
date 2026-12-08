@@ -1,5 +1,5 @@
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
-import { ArrowUp, Check, ChevronDown, FileText, MousePointer2, Paperclip, Plus, Square, X } from "lucide-react";
+import { ArrowUp, Check, ChevronDown, FileText, MousePointer2, Paperclip, Plus, Square, X, Zap } from "lucide-react";
 import catalog from "../../../../contracts/engines.json";
 import type { CanvasModelChoice } from "../../shared/api/client";
 import type { EngineNode } from "./enginePlan";
@@ -16,15 +16,15 @@ export type DirectorStrategy = "auto" | "fast" | "smart";
 export const directorModeLabels: Record<DirectorMode, string> = { auto: "自动", chat: "对话", orchestration: "编排", analysis: "重分析" };
 export const directorStrategyLabels: Record<DirectorStrategy, string> = { auto: "自动", fast: "快速", smart: "智能" };
 const strategyOptions = [
-  ["auto", "本地快路径 + 模型兜底"],
-  ["fast", "只走本地规则 · 快、零模型费用"],
-  ["smart", "任务优先交给模型理解"],
+  ["smart", "智能优先 · 对话与编排直连模型（写操作仍需确认）"],
+  ["auto", "混合策略 · 本地规则优先 + 模型兜底"],
+  ["fast", "仅本地规则 · 快、零模型费用"],
 ] as const;
 const modeOptions = [
-  ["auto", "按消息选择处理模式"],
-  ["chat", "快模型 · 只读 · 350 tokens"],
-  ["orchestration", "改计划或派活须确认 · 1,600 tokens"],
-  ["analysis", "强模型 · 费用确认 · 3,000 tokens"],
+  ["auto", "按需求自动切换对话或编排（推荐）"],
+  ["chat", "只读顾问 · 查全图/产物/设定但不改画布"],
+  ["orchestration", "导演编排 · 可提复合计划与派活确认卡"],
+  ["analysis", "深度重分析 · 强模型长上下文诊断"],
 ] as const;
 export type DirectorMentionHandle = { pickNode: (node: EngineNode) => boolean };
 
@@ -64,15 +64,17 @@ function MenuOption({ children, onClick, selected }: { children: ReactNode; onCl
 const unconfigured = { id: "", title: "未配置云端模型", provider: "默认" };
 
 export function DirectorComposer({ value, mentionRef, onMentionActive, onChange, onSend, onStop, onUpload, onImportScript, onAttachmentLimit,
-  onRemove, mode, onMode, strategy, onStrategy, models, modelId, onModel, effort, onEffort, attachments, nodes, disabled,
+  onRemove, mode, onMode, strategy, onStrategy, autoRun, onAutoRun, models, modelId, onModel, effort, onEffort, attachments, nodes, disabled,
   thinking, uploading, selectedId, picking, onStartPick, onCancelPick, onLocateNode }: {
   value: DirectorInputPart[]; onChange: (parts: DirectorInputPart[]) => void;
   mentionRef: Ref<DirectorMentionHandle>; onMentionActive: (active: boolean) => void;
   onSend: () => void; onStop: () => void; onUpload: (files: File[]) => void; onImportScript: (script?: string) => void;
   onAttachmentLimit: () => void; onRemove: (index: number) => void;
   mode: DirectorMode; onMode: (mode: DirectorMode) => void;
-  strategy: DirectorStrategy; onStrategy: (strategy: DirectorStrategy) => void; models: CanvasModelChoice[]; modelId: string;
-  onModel: (model: string) => void; effort: Effort; onEffort: (effort: Effort) => void;
+  strategy: DirectorStrategy; onStrategy: (strategy: DirectorStrategy) => void;
+  autoRun: boolean; onAutoRun: (next: boolean) => void;
+  models: CanvasModelChoice[]; modelId: string;
+  onModel: (model: string) => void; effort?: Effort; onEffort: (effort?: Effort) => void;
   attachments: DirectorAttachment[]; nodes: EngineNode[]; disabled: boolean; thinking: boolean; uploading: boolean;
   selectedId?: string | null; picking: boolean; onStartPick: (pick: (node: EngineNode) => void) => void;
   onCancelPick: () => void; onLocateNode: (id: string) => void;
@@ -275,11 +277,21 @@ export function DirectorComposer({ value, mentionRef, onMentionActive, onChange,
             <span>{directorStrategyLabels[key]}<small>{detail}</small></span>
           </MenuOption>)}
         </ComposerMenu>
+        <button type="button" role="switch" aria-checked={autoRun} disabled={locked}
+          className={autoRun ? "director-tool director-autorun-toggle is-active" : "director-tool director-autorun-toggle"}
+          title="开启后非高风险提案与工作流运行免确认直接执行（高风险与删改仍需确认）"
+          onClick={() => onAutoRun(!autoRun)}>
+          <Zap size={13} /><span>{autoRun ? "免确认·开" : "免确认"}</span>
+        </button>
       </div>
       <div className="director-compose-right">
         <ModelMenu label={mode === "analysis" ? "小导重分析模型" : "小导快模型"} model={modelId}
           choices={models.length ? models : [unconfigured]} disabled={locked}
-          onChange={onModel} reasoning={mode === "chat" ? undefined : { preset: "text", value: effort, onChange: value => onEffort(value ?? "none") }} />
+          onChange={onModel} reasoning={mode === "chat" ? undefined : {
+            preset: mode === "analysis" ? "vision" : "creative",
+            fallbackEffort: mode === "analysis" ? "high" : "none",
+            value: effort, onChange: onEffort,
+          }} />
         {thinking ? <button type="button" className="director-send" aria-label="停止回复" onClick={onStop}><Square size={14} /></button>
           : <button type="submit" className="director-send" aria-label="发送消息"
             disabled={locked || !attachments.length && !value.some(part => typeof part !== "string" || part.trim())}><ArrowUp size={19} /></button>}

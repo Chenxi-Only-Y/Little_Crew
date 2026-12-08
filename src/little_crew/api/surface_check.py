@@ -30,10 +30,10 @@ def main() -> int:
 
     print(); print("A. 能力清单")
     st, cap = srv.route("GET", "/v1/capabilities", {})
-    check("A1 ★★★ 200 且带名册规模", st == 200 and cap.get("roster") == 14,
+    check("A1 ★★★ 200 且带名册规模", st == 200 and cap.get("roster") == 15,
           f"{st} {cap.get('roster')}")
     check("A2 ★★★ 给出「在链路」数量（不许只给名册数）",
-          cap.get("inChain") == 14, str(cap.get("inChain")))
+          cap.get("inChain") == 15, str(cap.get("inChain")))
     check("A3 ★★ 列出任务→模型（4 类）",
           len(cap.get("modelsByTask") or {}) == 4, str(cap.get("modelsByTask")))
     check("A4 ★★ 列出端点与 API 清单",
@@ -192,7 +192,7 @@ def main() -> int:
     st_g, live = srv.route("GET", f"/v1/runs/{run.run_id}/graph", {})
     check("I4 ★★★ GET /v1/runs/{id}/graph -> 实时图（含证据状态）",
           st_g == 200 and live.get("graph", {}).get("kind") == "pipeline.graph"
-          and live.get("graph", {}).get("summary", {}).get("positions") == 14,
+          and live.get("graph", {}).get("summary", {}).get("positions") == 15,
           f"{st_g} {live.get('graph', {}).get('summary')}")
     st_p, paused = srv.route("POST", f"/v1/runs/{run.run_id}/pause", {})
     check("I5 ★★★ 暂停请求与已生效分开（没有 runner 时只是请求）",

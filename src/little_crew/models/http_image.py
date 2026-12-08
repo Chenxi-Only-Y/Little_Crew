@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import sys
 from urllib.parse import urlsplit
 
 from little_crew.config import load_env, local_gen_endpoint
@@ -65,22 +66,40 @@ def image_profile_from_env() -> bool:
 
 def read_image_profile() -> dict[str, str]:
     raw = os.environ.get(PROFILE_KEY, "").strip() or load_env().get(PROFILE_KEY, "")
-    return validate_image_profile(json.loads(raw)) if raw else dict(DEFAULT_PROFILE)
+    if not raw:
+        return dict(DEFAULT_PROFILE)
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            parsed = {**DEFAULT_PROFILE, **parsed}
+        return validate_image_profile(parsed)
+    except (json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+        print(f"  ⚠️ {PROFILE_KEY} 配置无效（退回默认）：{exc}", file=sys.stderr)
+        return dict(DEFAULT_PROFILE)
 
 
 def image_services() -> dict:
     raw = load_env().get(SERVICES_KEY)
-    catalog = json.loads(raw) if raw else {"defaultId": "", "items": []}
-    default_id = catalog["defaultId"]
+    try:
+        catalog = json.loads(raw) if raw else {"defaultId": "", "items": []}
+        if not isinstance(catalog, dict) or not isinstance(catalog.get("items"), list):
+            raise ValueError("服务目录格式无效")
+        default_id = str(catalog.get("defaultId") or "")
+        raw_items = [dict(item) for item in catalog["items"] if isinstance(item, dict) and item.get("id")]
+    except (json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
+        print(f"  ⚠️ {SERVICES_KEY} 配置无效（忽略）：{exc}", file=sys.stderr)
+        catalog = {"defaultId": "", "items": []}
+        default_id = ""
+        raw_items = []
     address = local_gen_endpoint()
     if address:
         default_id = default_id or LEGACY_SERVICE
         primary = {"id": default_id, "address": address, "profile": read_image_profile()}
-        items = [{**item, **primary} if item["id"] == default_id else item for item in catalog["items"]]
+        items = [{**item, **primary} if item["id"] == default_id else item for item in raw_items]
         if not any(item["id"] == default_id for item in items):
             items.insert(0, primary)
         return {"defaultId": default_id, "items": items}
-    items = [item for item in catalog["items"] if item["id"] != default_id or item.get("programPath")]
+    items = [item for item in raw_items if item["id"] != default_id or item.get("programPath")]
     return {"defaultId": default_id if any(item["id"] == default_id for item in items) else "", "items": items}
 
 
