@@ -68,6 +68,14 @@ def save_asset(series_dir: Path, media_root: Path, body: Mapping[str, Any]) -> d
         "promptFragment": _field(raw.get("promptFragment", ""), 4000),
     }
     label = _field(body.get("label", ""), 80)
+    card = raw.get("designCard")
+    if isinstance(card, dict) and card.get("mode") in ("clean", "dream") and card.get("name") == name:
+        from little_crew.runtime.character_skills import compile_prompt
+        if card.get("appearance") == sheet["promptFragment"]:
+            compile_prompt(card, card["mode"])
+            sheet["designCard"] = {k: card[k] for k in (
+                "mode", "name", "appearance", "age", "genre", "identity", "iris", "skin", "face", "styling",
+                "uniform", "gender", "contrast", "profile") if k in card}
     episode = _field(body.get("episode"), 80)
     if not episode:
         raise ValueError("缺少来源集号")

@@ -209,6 +209,7 @@ export function PrevisViewport({ layout, selected, disabled, onSelect, onTransfo
     const surface = canvas.current;
     const ctx = surface?.getContext("2d");
     if (!surface || !ctx) return;
+    const labelFont = "12px " + getComputedStyle(surface).fontFamily;
     const [width, height] = size;
     const density = window.devicePixelRatio || 1;
     const px = Math.round(width * density), py = Math.round(height * density);
@@ -249,7 +250,7 @@ export function PrevisViewport({ layout, selected, disabled, onSelect, onTransfo
       corners.forEach(corner => path([stage.camera, corner], "#4e8b86"));
       path([...corners, corners[0]], "#86d3c8", 1.5);
       const p = screen.project(stage.camera);
-      if (p) { ctx.fillStyle = "#9cddd4"; ctx.font = "12px sans-serif"; ctx.fillText("相机", p[0] + 9, p[1] - 6); }
+      if (p) { ctx.fillStyle = "#9cddd4"; ctx.font = labelFont; ctx.fillText("相机", p[0] + 9, p[1] - 6); }
     } else if (screen.frame) {
       const [fw, fh] = screen.frame, [cx, cy] = screen.center;
       ctx.fillStyle = "#19242d";
@@ -344,7 +345,7 @@ export function PrevisViewport({ layout, selected, disabled, onSelect, onTransfo
     faces.sort((a, b) => b.depth - a.depth).forEach(face => face.draw());
     for (const { point, text, color } of labels) {
       const p = screen.project(point);
-      if (p) { ctx.fillStyle = color; ctx.font = "12px sans-serif"; ctx.fillText(text.slice(0, 28), p[0] + 8, p[1] - 5); }
+      if (p) { ctx.fillStyle = color; ctx.font = labelFont; ctx.fillText(text.slice(0, 28), p[0] + 8, p[1] - 5); }
     }
     if (screen.frame) ctx.restore();
   }, [actors, layout.motion, objects, radius, screen, size, stage, view.mode, selected]);
@@ -470,7 +471,7 @@ export function PrevisViewport({ layout, selected, disabled, onSelect, onTransfo
       </PrevisToolButton>)}
       {actions && <div className="previs-tool-actions">{actions}</div>}
     </div>
-    <div className="previs-view-switch studio-glass" role="group" aria-label="视图">
+    <div className="previs-view-switch" role="group" aria-label="视图">
       <select aria-label="视图方向" value={view.mode} onChange={event => chooseView(event.target.value as Mode)}>
         {views.map(entry => <option value={entry.id} key={entry.id}>{entry.label}</option>)}
       </select>

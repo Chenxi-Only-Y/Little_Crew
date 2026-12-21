@@ -22,8 +22,8 @@ APP_VERSION_FILES = ("config/project.toml", "frontend/package.json", "frontend/p
 
 
 def pep440(v: str) -> str:
-    """0.4.0-alpha.2 -> 0.4.0a2"""
-    m = re.match(r"^(\d+\.\d+\.\d+)-(alpha|beta|rc)\.(\d+)$", v)
+    """Support legacy dotted prereleases and the public 1.0.0-rc1 tag."""
+    m = re.fullmatch(r"(\d+\.\d+\.\d+)-(alpha|beta|rc)\.?(\d+)", v)
     if not m:
         return v
     tag = {"alpha": "a", "beta": "b", "rc": "rc"}[m.group(2)]
@@ -68,8 +68,6 @@ def main() -> int:
         for path, content in pending.items():
             path.write_text(content, encoding="utf-8")
             print(f"  updated  {path.relative_to(BASE)}")
-        else:
-            print(f"  nochange {rel}")
 
     # ---------- 一致性校验 ----------
     print()
@@ -80,7 +78,7 @@ def main() -> int:
     sys.path.insert(0, str(BASE / "src"))
     import tomllib
 
-    from little_crew.version import PEP440_VERSION, VERSION, version_summary
+    from little_crew.version import PEP440_VERSION, VERSION, VERSION_STAGE, version_summary
 
     ok = True
 
@@ -91,6 +89,8 @@ def main() -> int:
             ok = False
 
     chk("version.py VERSION", VERSION == new, VERSION)
+    if stage := re.fullmatch(r"\d+\.\d+\.\d+-(alpha|beta|rc)\.?\d+", new):
+        chk("version.py VERSION_STAGE", VERSION_STAGE == stage[1], VERSION_STAGE)
     chk("version.py PEP440_VERSION", PEP440_VERSION == new_p, PEP440_VERSION)
 
     pp = tomllib.loads((BASE / "pyproject.toml").read_text(encoding="utf-8"))

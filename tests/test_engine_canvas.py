@@ -22,6 +22,19 @@ from little_crew.runtime.node_workflow_media import ffmpeg_run, save_reference_a
 from little_crew.runtime.video import find_ffmpeg
 
 
+@pytest.fixture
+def sudocode_image_provider(tmp_path, monkeypatch):
+    path = tmp_path / "user-providers.json"
+    path.write_text(json.dumps({"version": 2, "providers": [{
+        "id": "sudocode-image", "displayName": "SudoCode", "baseUrl": "https://api.sudocode.chat/v1",
+        "protocol": "openai.images", "apiKeyEnv": "SUDOCODE_API_KEY", "responseB64Path": "data.0.b64_json",
+        "license": {"id": "sudocode-image-api", "verified": True},
+        "models": [{"id": "gpt-image-2.6-sunburst", "task": "image.t2i"}],
+    }]}), encoding="utf-8")
+    monkeypatch.setenv("LITTLE_CREW_PROVIDERS_FILE", str(path))
+    monkeypatch.setenv("SUDOCODE_API_KEY", "fixture-credential")
+
+
 def test_engine_catalog_and_six_shot_plan():
     assert len(CATALOG["engines"]) == 8
     assert len(PRODUCTS) == 25
@@ -35,6 +48,19 @@ def test_engine_catalog_and_six_shot_plan():
             if source.startswith("shot.image:")] == [(f"shot-{i:03d}", f"shot-{i:03d}") for i in range(1, 7)]
     assert plan["sceneCount"] == 2
     assert plan["characters"] == ["林夏"]
+
+
+def test_text_video_plan_has_no_implicit_first_frames_and_keeps_optional_stills():
+    request = {"script": "[场1] 站台\n@林夏 走向车门。", "shotCount": 2, "videoInput": "text"}
+    plan = build_engine_plan(request)
+    assert all(node["artifact"] != "shot.image" for node in plan["nodes"])
+    assert {edge["label"] for edge in plan["edges"] if edge["to"].startswith("shot.video:")} == {"shot.list"}
+    request["products"] = ["shot.image", "shot.video", "continuity.report"]
+    plan = build_engine_plan(request)
+    assert sum(node["artifact"] == "shot.image" for node in plan["nodes"]) == 2
+    assert not any(edge["label"] == "shot.image" and edge["to"].startswith("shot.video:") for edge in plan["edges"])
+    with pytest.raises(ValueError, match="支持文生视频"):
+        engine_workflow({"plan": request, "confirmedHash": plan["hash"], "target": "shot.video:shot-001"})
 
 
 def test_storyboard_keeps_uploaded_script_and_repairs_model_prop_id_collisions(tmp_path, monkeypatch):
@@ -144,6 +170,71 @@ def test_engine_run_reports_independent_nodes_and_limits_parallel_images(tmp_pat
     assert len(calls) == 3
 
 
+def test_paused_canvas_publishes_inflight_outputs_before_resuming(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITTLE_CREW_OUT_ROOT", str(tmp_path / "outputs"))
+    monkeypatch.setenv("LITTLE_CREW_RUNS_DIR", str(tmp_path / "runs"))
+    api = ApiServer()
+    picture = tmp_path / "fixture.png"
+    Image.new("RGB", (32, 32), "teal").save(picture)
+    backend = Backend(BackendKind.HTTP, endpoint="https://image.example.test", request_model="fixture")
+    monkeypatch.setattr("little_crew.runtime.canvas_models.registered_image_backend", lambda *_: backend)
+    monkeypatch.setattr("little_crew.runtime.engine_canvas.registered_image_backend", lambda *_: backend)
+    started = [Event() for _ in range(3)]
+    release = [Event() for _ in range(3)]
+
+    def render(body, *, backend):
+        index = next(i for i in range(3) if f"候车区 {i}" in body["prompt"])
+        started[index].set()
+        assert release[index].wait(8)
+        return picture
+
+    monkeypatch.setattr(api, "_workflow_image", render)
+    request = {"manual": True, "additions": [
+        {"artifact": "scene.image", "id": f"scene-{i}", "position": {"x": 0, "y": 0}}
+        for i in range(3)
+    ]}
+    node_ids = [f"scene.image:manual-scene-{i}" for i in range(3)]
+    status, response = api.route("POST", "/v1/engine-workflow", {
+        "plan": request, "confirmedHash": build_engine_plan(request)["hash"], "confirmModelUse": True,
+        "edits": {node: {"sourceText": f"候车区 {i}", "inputMode": "manual", "imageService": "registry-image:fixture"}
+                  for i, node in enumerate(node_ids)},
+    })
+    assert status == 202, response
+    path = f"/v1/runs/{response['runId']}"
+
+    def wait_for_state(accept):
+        deadline = monotonic() + 3
+        while True:
+            snapshot = api.route("GET", path, {})[1]
+            if accept(snapshot):
+                return snapshot
+            assert monotonic() < deadline, snapshot
+            sleep(.01)
+
+    try:
+        assert started[0].wait(3) and started[1].wait(3)
+        assert api.route("POST", f"/v1/engine-workflow/{response['runId']}/pause", {})[0] == 200
+        snapshot = api.route("GET", path, {})[1]
+        assert snapshot["pauseRequested"] and not snapshot["paused"]
+        release[0].set()
+        snapshot = wait_for_state(lambda result: node_ids[0] in (result["result"] or {}).get("nodes", {}))
+        assert not snapshot["paused"]
+        release[1].set()
+        snapshot = wait_for_state(lambda result: result["paused"])
+        assert set(snapshot["result"]["nodes"]) == set(node_ids[:2])
+        assert snapshot["activeNodeIds"] == [] and not started[2].is_set()
+        assert api.route("POST", f"/v1/engine-workflow/{response['runId']}/resume", {})[0] == 200
+        assert started[2].wait(3)
+        assert not api.route("GET", path, {})[1]["paused"]
+        release[2].set()
+        snapshot = wait_for_state(lambda result: result["state"] == "succeeded")
+        assert all(node["status"] == "ready" for node in snapshot["result"]["nodes"].values())
+    finally:
+        api.route("POST", path + "/cancel", {})
+        for done in release:
+            done.set()
+
+
 @pytest.mark.parametrize(("first_content", "stop_reason", "second", "error"), [
     ("valid", "stop", None, None),
     ("", "stop", "valid", None),
@@ -152,7 +243,7 @@ def test_engine_run_reports_independent_nodes_and_limits_parallel_images(tmp_pat
     (None, "length", "valid", None),
     (None, "content_filter", None, "content-blocked"),
     ("", "stop", "", "已自动重试 1 次"),
-    ("", "stop", "invalid", "不符合镜头 JSON Schema"),
+    ("", "stop", "invalid", "缺少必填字段"),
     (None, "length", "truncated", "达到输出上限"),
 ])
 def test_canvas_storyboard_recovers_from_incomplete_model_replies(
@@ -236,6 +327,7 @@ def test_single_node_consumes_cached_upstream_through_links(tmp_path):
     assert set(independent) == {target}
 
 
+@pytest.mark.requires_ffmpeg
 @pytest.mark.parametrize(("artifact", "brief"), [
     ("script.final", "@林夏 等车。"),
     ("script.planning", "@林夏 等车。她终于决定上车。"),
@@ -254,7 +346,7 @@ def test_single_node_consumes_cached_upstream_through_links(tmp_path):
     ("shot.video", "站台远景，缓慢推进"),
     ("previs.layouts", "全景，@林夏 等车，相机缓慢推进"),
 ])
-def test_generation_engines_accept_standalone_text(artifact, brief, tmp_path):
+def test_generation_engines_accept_standalone_text(blender_extension, artifact, brief, tmp_path):
     if artifact in {"shot.video", "shot.music"} and not find_ffmpeg():
         pytest.skip("FFmpeg needed for audio/video processing")
     picture = Path(__file__).resolve().parents[1] / "assets" / "demo" / "shot-01.jpg"
@@ -280,7 +372,7 @@ def test_generation_engines_accept_standalone_text(artifact, brief, tmp_path):
         assert result["value"][0]["shot"]["camera_movement"] == "dolly_in"
 
 
-def test_standalone_reference_material_is_used(tmp_path):
+def test_standalone_reference_material_is_used(blender_extension, tmp_path):
     image = BytesIO()
     Image.new("RGB", (64, 64), "purple").save(image, "PNG")
     image_id = save_frame(tmp_path, base64.b64encode(image.getvalue()).decode())
@@ -359,7 +451,7 @@ def test_prop_reference_runs_independently_and_feeds_an_explicit_shot(tmp_path):
     assert asset["type"] == "prop.image" and asset["kind"] == "image"
 
 
-def test_showrunner_binds_only_matching_shots_to_the_same_prop_ir(tmp_path, monkeypatch):
+def test_showrunner_binds_only_matching_shots_to_the_same_prop_ir(film_extension, tmp_path, monkeypatch):
     from little_crew.ir.image_request import validate_prop_bindings
 
     monkeypatch.setenv("LITTLE_CREW_OUT_ROOT", str(tmp_path / "outputs"))
@@ -435,7 +527,7 @@ def test_showrunner_binds_only_matching_shots_to_the_same_prop_ir(tmp_path, monk
         assert result["nodes"]["episode.master:E98"]["value"]["video"].endswith(".mp4")
 
 
-def test_prop_edit_dispatches_references_and_size_from_ir(tmp_path, monkeypatch):
+def test_prop_edit_dispatches_references_and_size_from_ir(tmp_path, monkeypatch, sudocode_image_provider):
     from little_crew.runtime.sudorelay_edits import DEFAULT_EDIT_MODEL
 
     monkeypatch.setenv("LITTLE_CREW_OUT_ROOT", str(tmp_path))
@@ -445,18 +537,14 @@ def test_prop_edit_dispatches_references_and_size_from_ir(tmp_path, monkeypatch)
     media.mkdir()
     reference = "a" * 32 + ".png"
     Image.new("RGB", (80, 60), "peru").save(media / reference)
-    backend = Backend(BackendKind.HTTP, endpoint="https://api.sudorelay.com", request_model=DEFAULT_EDIT_MODEL)
-    monkeypatch.setattr("little_crew.runtime.canvas_models.registered_image_backend", lambda *_: backend)
-    monkeypatch.setattr("little_crew.runtime.engine_canvas.registered_image_backend", lambda *_: backend)
     calls = []
 
-    def edit(sources, prompt, *, model, size, out_path, api_key):
-        calls.append((sources, prompt, model, size))
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        Image.new("RGB", (80, 60), "blue").save(out_path)
-        return {"ok": True}
+    def send(request, *, timeout):
+        calls.append(request)
+        payload = {"data": [{"b64_json": base64.b64encode((media / reference).read_bytes()).decode()}]}
+        return BytesIO(json.dumps(payload).encode())
 
-    monkeypatch.setattr("little_crew.runtime.sudorelay_edits.edit_image", edit)
+    monkeypatch.setattr("little_crew.net.urlopen", send)
     request = {"manual": True, "additions": [{"artifact": "prop.image", "id": "prop", "position": {"x": 0, "y": 0}}]}
     target = "prop.image:manual-prop"
     status, response = api.route("POST", "/v1/engine-workflow", {"plan": request,
@@ -470,9 +558,13 @@ def test_prop_edit_dispatches_references_and_size_from_ir(tmp_path, monkeypatch)
         assert monotonic() < deadline
         sleep(.02)
     assert active.result["nodes"][target]["status"] == "ready", active.result
-    [(references, prompt, model, size)] = calls
-    assert references == [media / reference] and model == DEFAULT_EDIT_MODEL and size == "1024x1024"
-    assert prompt.endswith("沿用转盘形制\n避免：文字")
+    [call] = calls
+    assert call.full_url == "https://api.sudocode.chat/v1/images/edits"
+    assert call.get_header("Authorization") == "Bearer fixture-credential"
+    assert (media / reference).read_bytes() in call.data
+    assert f'name="model"\r\n\r\n{DEFAULT_EDIT_MODEL}'.encode() in call.data
+    assert b'name="size"\r\n\r\n1024x1024' in call.data
+    assert "沿用转盘形制\n避免：文字".encode() in call.data
 
 
 def test_character_anchor_lets_user_direct_ordered_references(tmp_path):
@@ -850,7 +942,6 @@ def test_provider_model_type_reaches_workbench_after_save(tmp_path, monkeypatch)
     monkeypatch.setenv("LITTLE_CREW_PROVIDERS_FILE", str(tmp_path / "providers.json"))
     monkeypatch.setenv("LITTLE_CREW_CUSTOM_PROVIDERS", "1")
     monkeypatch.setenv("LITTLE_CREW_RUNS_DIR", str(tmp_path / "runs"))
-    monkeypatch.setenv("CUSTOM_FIXTURE_API_KEY", "fixture")
     monkeypatch.setattr("little_crew.api.provider_settings._fetch", lambda *_: {"data": [
         {"id": "test-captioner", "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]}},
         {"id": "test-writer", "input_modalities": ["text"], "output_modalities": ["text"]},
@@ -879,6 +970,7 @@ def test_provider_model_type_reaches_workbench_after_save(tmp_path, monkeypatch)
                                "path": "/video", "bodyTemplate": '{"model":"{model}","prompt":"{prompt}"}',
                                "responsePath": "data.0.url", "capability": {"video_modes": details["test-video-both"]["videoModes"]}})
     assert api.route("POST", "/v1/providers", {"provider": provider})[0] == 200
+    monkeypatch.setenv("CUSTOM_FIXTURE_API_KEY", "fixture")
     _, saved_catalog = api.route("GET", "/v1/providers", {})
     saved_modes = {model["id"]: model["videoModes"] for model in saved_catalog["models"] if "videoModes" in model}
     assert saved_modes["test-video-both"] == saved_modes["wan22-5b-ti2v"] == ["video.t2v", "video.i2v"]
@@ -932,7 +1024,8 @@ def test_standalone_voice_synthesizes_a_plain_narration(tmp_path, monkeypatch):
     assert lines == [("末班车已经进站。", "平静")]
 
 
-def test_uploaded_still_and_standalone_previs_handoff_to_video(tmp_path):
+@pytest.mark.requires_ffmpeg
+def test_uploaded_still_and_standalone_previs_handoff_to_video(blender_extension, tmp_path):
     if not find_ffmpeg():
         pytest.skip("FFmpeg needed for video processing")
     image = BytesIO()
@@ -972,7 +1065,23 @@ def test_engine_routes_dialogue_and_both_review_stages():
     assert ("review.verdict:E01", "episode.master:E01") not in links
 
 
-def test_visual_review_requires_confirmation_and_reads_actual_media(tmp_path, monkeypatch):
+@pytest.mark.parametrize("override", [None, "mimo-v2.6-flash", "vlm-judge-cloud"])
+def test_default_visual_reviewer_respects_node_overrides(override, monkeypatch):
+    for key in ("DEEPSEEK_API_KEY", "MIMO_API_KEY", "DASHSCOPE_API_KEY"):
+        monkeypatch.setenv(key, "offline-test")
+    request = {"script": "[场1] 站台\n@林夏 等车。", "shotCount": 2, "products": ["shot.image", "shot.video"]}
+    plan = build_engine_plan(request)
+    targets = [n["id"] for n in plan["nodes"] if n["artifact"] in ("shot.image", "shot.video")]
+    assert len(targets) == 4
+    edit = {"vision": True, **({"visionModel": override} if override else {})}
+    _, workflow = engine_workflow({"plan": request, "confirmedHash": plan["hash"], "confirmModelUse": True,
+                                   "edits": {k: dict(edit) for k in targets}})
+    assert {n["id"]: n.get("visionModel") for n in workflow["nodes"] if n["id"] in targets} == {
+        key: override or "deepseek-flash" for key in targets}
+
+
+@pytest.mark.requires_ffmpeg
+def test_visual_review_requires_confirmation_and_reads_actual_media(film_extension, tmp_path, monkeypatch):
     if not find_ffmpeg():
         pytest.skip("FFmpeg needed to sample rendered clips")
     calls = []
@@ -981,9 +1090,10 @@ def test_visual_review_requires_confirmation_and_reads_actual_media(tmp_path, mo
         configured = True
 
         def __init__(self, model):
-            assert model == "vlm-judge-cloud"
+            self.model = model
 
         def chat_image(self, prompt, image_b64, *, what, **kwargs):
+            assert self.model == ("vlm-judge-cloud" if what == "内容合规初审" else "deepseek-flash")
             with Image.open(BytesIO(base64.b64decode(image_b64))) as image:
                 assert image.size in {(640, 360), (768, 432), (854, 480), (64, 64)}
             calls.append(what)
@@ -1010,6 +1120,7 @@ def test_visual_review_requires_confirmation_and_reads_actual_media(tmp_path, mo
     assert calls.count("镜头画面抽检") == calls.count("内容合规初审") == 4
 
 
+@pytest.mark.requires_ffmpeg
 def test_three_shot_continuity_repair_reuses_neighbors_and_rechecks_cut_points(tmp_path, monkeypatch):
     if not find_ffmpeg():
         pytest.skip("FFmpeg needed to sample shot boundaries")
@@ -1140,6 +1251,23 @@ def test_visual_checks_request_a_final_json_answer(monkeypatch, model, budget_ke
     ]
 
 
+def test_json_vision_reads_public_answer_only(monkeypatch):
+    from little_crew.agent.llm import LLMError, LLMReply, LlmClient
+    client = LlmClient("deepseek-flash", api_key="unit-test")
+    message = dict(content=None, reasoning_content='{"verdict":"pass"}')
+    choice = dict(message=message)
+    monkeypatch.setattr(client, "_post_with_retry",
+                        lambda *args: LLMReply("", raw=dict(choices=[choice])))
+    assert client.chat_image("test", "fixture", json_mode=True) == ""
+    message["content"] = [dict(type="text", text='{"verdict":'), dict(type="output_text", text='"revise"}')]
+    assert client.chat_image("test", "fixture", json_mode=True) == '{"verdict":"revise"}'
+    for finish, kind in (("length", "output-limit"), ("content_filter", "content-blocked")):
+        choice["finish_reason"] = finish
+        with pytest.raises(LLMError) as caught:
+            client.chat_image("test", "fixture", json_mode=True)
+        assert caught.value.kind == kind
+
+
 def test_deepseek_workbench_sampling_and_effort_reach_the_api(monkeypatch):
     from little_crew.agent.llm import LLMReply, LlmClient
 
@@ -1175,7 +1303,8 @@ def test_mimo_hand_positions_use_actor_coordinates():
     assert _hand_from_position({**position, "propX": 490}) is None
 
 
-def test_workbench_vision_flows_through_scene_layout_still_and_clip(tmp_path, monkeypatch):
+@pytest.mark.requires_ffmpeg
+def test_workbench_vision_flows_through_scene_layout_still_and_clip(blender_extension, tmp_path, monkeypatch):
     from little_crew.runtime.previs import layout_to_spec
 
     if not find_ffmpeg():
@@ -1215,6 +1344,11 @@ def test_workbench_vision_flows_through_scene_layout_still_and_clip(tmp_path, mo
     picture = tmp_path / "image.png"
     Image.new("RGB", (160, 90), "teal").save(picture)
     _, workflow = engine_workflow({**payload, "confirmModelUse": True})
+    efforts = {n["id"]: n["params"]["visionEffort"] for n in workflow["nodes"] if n.get("visionModel")}
+    assert efforts[frame] == "none" and efforts[previs] == efforts[video] == "high"
+    payload["edits"][frame]["visionEffort"] = "high"
+    _, custom = engine_workflow({**payload, "confirmModelUse": True})
+    assert next(n for n in custom["nodes"] if n["id"] == frame)["params"]["visionEffort"] == "high"
     results = execute_node_workflow(workflow, media_root=tmp_path / "media", allow_vision=True,
                                     render_image=lambda _: picture)["nodes"]
     assert all(results[node]["status"] == "ready" for node in (scene, previs, frame, video)), results
@@ -1227,6 +1361,7 @@ def test_workbench_vision_flows_through_scene_layout_still_and_clip(tmp_path, mo
     assert results[frame]["value"]["visualReview"]["findings"][0]["sample"] == "待审镜头首帧"
     movie_review = results[video]["value"]["visualReview"]
     assert movie_review["verdict"] == "pass" and len(movie_review["samples"]) >= 2
+    assert "制作参考图 1" in movie_review["samples"]
     assert [item[0] for item in calls] == ["白模场景布局提取", "镜头首帧对照验收", "镜头视频时序抽检"]
     assert "制作参考图 1" in calls[1][1] and calls[1][2] == 2
 
@@ -1238,7 +1373,7 @@ def test_workbench_vision_flows_through_scene_layout_still_and_clip(tmp_path, mo
     assert failure["value"]["visualReview"]["verdict"] == "unverified"
 
 
-def test_engine_first_frame_uses_edited_layout_and_matching_reference_images(tmp_path):
+def test_engine_first_frame_uses_edited_layout_and_matching_reference_images(blender_extension, tmp_path):
     request = {"script": "[场1] 站台\n@林夏 望向出口。@林夏 走向列车。", "shotCount": 2,
                "products": ["shot.image", "previs.layouts", "scene.library", "scene.image",
                             "character.sheet", "character.anchor_set"]}
@@ -1312,6 +1447,11 @@ def test_first_frame_preserves_two_character_edges_and_batch_uploads(tmp_path):
         target: {"referenceImages": [first], "adoptReference": True, "imageService": "http-image:" + "a" * 32},
     }})
     result = execute_node_workflow(workflow, media_root=tmp_path, render_image=render)["nodes"][target]
+    assert result["value"]["frameSource"] == "uploaded" and len(calls) == 1
+    _, workflow = engine_workflow({"plan": standalone, "confirmedHash": plan["hash"], "target": target, "edits": {
+        target: {"referenceImages": [first], "adoptReference": False, "imageService": "http-image:" + "a" * 32},
+    }})
+    result = execute_node_workflow(workflow, media_root=tmp_path, render_image=render)["nodes"][target]
     assert result["value"]["frameSource"] == "generated" and calls[-1]["referenceImages"] == [first]
 
     library = {key: {"id": key, "image": "/v1/workflow-media/" + image, "sheet": {"name": name, "promptFragment": ""},
@@ -1329,7 +1469,9 @@ def test_first_frame_preserves_two_character_edges_and_batch_uploads(tmp_path):
 
 def test_sudorelay_edit_sends_each_reference_in_the_same_request(tmp_path, monkeypatch):
     from little_crew.runtime.sudorelay_edits import edit_image
+    monkeypatch.setenv("LITTLE_CREW_PROVIDERS_FILE", str(Path(__file__).resolve().parents[1] / "config/providers.custom.json"))
 
+    monkeypatch.setenv("LITTLE_CREW_ALLOW_UNVERIFIED", "1")
     refs = [tmp_path / name for name in ("first.png", "second.png", "third.png")]
     for image, color in zip(refs, ("red", "green", "blue")):
         Image.new("RGB", (32, 32), color).save(image)
@@ -1412,7 +1554,7 @@ def test_deleted_automatic_nodes_stay_excluded_from_the_execution_graph():
     assert [node["id"] for node in updated["nodes"] if node["artifact"] == "shot.list"] == ["shot.list:manual-replacement"]
 
 
-def test_manual_engines_connect_and_adapt_by_shot():
+def test_manual_engines_connect_and_adapt_by_shot(film_extension, ):
     def placed(artifact, uid, x, y, number=None):
         return {"artifact": artifact, "id": uid, "position": {"x": x, "y": y}, "shotNumber": number}
 
@@ -1451,7 +1593,7 @@ def test_manual_engines_connect_and_adapt_by_shot():
         build_engine_plan({**request, "links": [{"from": "shot.image:manual-frame-2", "to": video}]})
 
 
-def test_engine_run_cache_reuses_unchanged_shots(tmp_path: Path, monkeypatch):
+def test_engine_run_cache_reuses_unchanged_shots(film_extension, tmp_path: Path, monkeypatch):
     class Vision:
         configured = True
 
@@ -1496,6 +1638,7 @@ def test_engine_run_cache_reuses_unchanged_shots(tmp_path: Path, monkeypatch):
     assert all(edited[f"shot.video:shot-{i:03d}"]["cacheHit"] for i in range(1, 7) if i != 3)
 
 
+@pytest.mark.requires_ffmpeg
 def test_retake_keeps_downstream_reuse_when_series_assets_are_archived(tmp_path):
     """局部重拍后「仅复用上游产物做审片」不能被阻塞。
 
@@ -1572,7 +1715,8 @@ def test_model_shot_list_fills_scene_cast_when_characters_missing(tmp_path, monk
     assert result["value"]["shots"][0]["characters"] == ["林夏"]
 
 
-def test_canvas_shots_have_no_black_frame_at_cut(tmp_path):
+@pytest.mark.requires_ffmpeg
+def test_canvas_shots_have_no_black_frame_at_cut(film_extension, tmp_path):
     """画布片段按 cut 拼接时，接缝处不能出现单帧纯黑。
 
     2026-12-05 两集成片实测：`render()` 默认给每段加 0.12s 首尾淡入淡出，
@@ -1597,12 +1741,13 @@ def test_canvas_shots_have_no_black_frame_at_cut(tmp_path):
     still = tmp_path / "boundary.png"
     ffmpeg_run(ffmpeg, ["-ss", f"{boundary:.3f}", "-i", str(source), "-frames:v", "1", str(still)])
     with Image.open(still) as image:
-        pixels = list(image.convert("RGB").resize((16, 9)).getdata())  # noqa: F841
-    average = sum(sum(color) for color in pixels) / (3 * len(pixels))
+        pixels = image.convert("RGB").resize((16, 9)).tobytes()
+    average = sum(pixels) / len(pixels)
     assert average > 10, f"拼接边界出现黑帧（亮度 {average:.1f}）"
 
 
-def test_video_renders_from_frame_and_matching_previs_layout(tmp_path):
+@pytest.mark.requires_ffmpeg
+def test_video_renders_from_frame_and_matching_previs_layout(blender_extension, tmp_path):
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         pytest.skip("FFmpeg needed to verify the rendered camera move")
@@ -1661,18 +1806,23 @@ def test_video_renders_from_frame_and_matching_previs_layout(tmp_path):
     )
 
 
-def test_single_node_runs_overlap_on_independent_branches(tmp_path, monkeypatch):
+@pytest.mark.parametrize("second_product", ["scene.library", "shot.list"])
+@pytest.mark.parametrize("reuse", [True, False])
+def test_single_node_runs_overlap_on_independent_branches(tmp_path, monkeypatch, second_product, reuse):
     from little_crew.runtime import node_workflow
 
     monkeypatch.setenv("LITTLE_CREW_OUT_ROOT", str(tmp_path / "outputs"))
     monkeypatch.setenv("LITTLE_CREW_RUNS_DIR", str(tmp_path / "runs"))
     api = ApiServer()
-    request = {"script": "[场1] 站台\n@林夏 等车。", "products": ["character.sheet", "scene.library"]}
+    request = {"script": "[场1] 站台\n@林夏 等车。她看向车窗。", "shotMode": "storyboard",
+               "products": ["character.sheet", second_product]}
+    if second_product == "shot.list":
+        request["excludedLinks"] = [{"from": "character.sheet:E01", "to": "shot.list:E01"}]
     plan = build_engine_plan(request)
 
     def start(target=None):
         return api.route("POST", "/v1/engine-workflow", {
-            "plan": request, "confirmedHash": plan["hash"], "reuseInputs": bool(target), "target": target,
+            "plan": request, "confirmedHash": plan["hash"], "reuseInputs": bool(target) and reuse, "target": target,
         })
 
     def wait(started):
@@ -1684,13 +1834,13 @@ def test_single_node_runs_overlap_on_independent_branches(tmp_path, monkeypatch)
         assert run.state == "succeeded", run.as_dict()
         return run.result["nodes"]
 
-    script, characters, scene = "script.final:E01", "character.sheet:E01", "scene.library:E01"
+    script, characters, other = "script.final:E01", "character.sheet:E01", f"{second_product}:E01"
     status, prepared = start(script)
     assert status == 202
     assert wait(prepared)[script]["status"] == "ready"
 
     release = Event()
-    entered = {characters: Event(), scene: Event()}
+    entered = {characters: Event(), other: Event()}
     execute = node_workflow.execute_node_workflow
 
     def delayed(workflow, *, before_node, **options):
@@ -1706,17 +1856,60 @@ def test_single_node_runs_overlap_on_independent_branches(tmp_path, monkeypatch)
     try:
         status, first = start(characters)
         assert status == 202 and entered[characters].wait(3)
-        status, second = start(scene)
-        assert status == 202 and entered[scene].wait(3)
+        assert first["nodeScope"] == {"target": characters, "writes": [characters], "reads": [script]}
+        status, second = start(other)
+        assert status == 202 and entered[other].wait(3)
         assert start(characters)[0] == 409
         assert start(script)[0] == 409
         assert start()[0] == 409
     finally:
         release.set()
     assert wait(first)[characters]["status"] == "ready"
-    assert wait(second)[scene]["status"] == "ready"
+    assert wait(second)[other]["status"] == "ready"
     status, rerun = start(script)
     assert status == 202 and wait(rerun)[script]["status"] == "ready"
+
+
+def test_fill_upstream_reserves_only_writable_branch(tmp_path, monkeypatch):
+    from little_crew.runtime import node_workflow
+
+    monkeypatch.setenv("LITTLE_CREW_OUT_ROOT", str(tmp_path / "outputs"))
+    monkeypatch.setenv("LITTLE_CREW_RUNS_DIR", str(tmp_path / "runs"))
+    api = ApiServer()
+    draft, final, other = "script.draft:manual-a", "script.final:manual-b", "script.draft:manual-c"
+    request = {"manual": True, "episodeId": "E01", "additions": [
+        {"id": key, "artifact": kind, "position": {"x": index * 300, "y": 0}}
+        for index, (key, kind) in enumerate([("a", "script.draft"), ("b", "script.final"), ("c", "script.draft")])
+    ], "links": [{"from": draft, "to": final}]}
+    payload = {"plan": request, "confirmedHash": build_engine_plan(request)["hash"], "boardId": "same-board"}
+    release, started = Event(), {final: Event(), other: Event()}
+
+    def hold(workflow, **kwargs):
+        started[workflow["target"]].set()
+        assert release.wait(8)
+        return {"nodes": {}, "ok": True}
+
+    def run(target, **options):
+        return api.route("POST", "/v1/engine-workflow", {**payload, "target": target, **options})
+
+    monkeypatch.setattr(node_workflow, "execute_node_workflow", hold)
+    try:
+        status, first = run(final)
+        assert status == 202 and started[final].wait(3), first
+        assert first["nodeScope"]["writes"] == [final, draft]
+        assert run(draft, reuseInputs=True)[0] == 409
+        assert run(final)[0] == 409
+        assert run(other, downstream=True)[0] == 409
+        status, second = run(other)
+        assert status == 202 and started[other].wait(3), second
+        assert run(None)[0] == 409
+    finally:
+        release.set()
+    deadline = monotonic() + 5
+    while any(item.state in ("running", "pending") for item in api.runs.all()):
+        assert monotonic() < deadline
+        sleep(.02)
+    assert len(api.runs.all()) == 2
 
 
 @pytest.mark.parametrize(("model", "key_env", "parallel"), [
@@ -1809,7 +2002,8 @@ def test_engine_api_requires_confirmation_and_returns_run(tmp_path, monkeypatch)
     assert run["result"]["nodes"]["shot.list:E07"]["value"]["shotCount"] == 6
 
 
-def test_series_character_references_reuse_assets_across_episodes(tmp_path, monkeypatch):
+def test_series_character_references_reuse_assets_across_episodes(tmp_path, monkeypatch, sudocode_image_provider):
+    monkeypatch.setenv("LITTLE_CREW_ALLOW_UNVERIFIED", "1")
     monkeypatch.setenv("LITTLE_CREW_OUT_ROOT", str(tmp_path / "outputs"))
     monkeypatch.setenv("LITTLE_CREW_RUNS_DIR", str(tmp_path / "runs"))
     api = ApiServer()
@@ -1901,9 +2095,6 @@ def test_series_character_references_reuse_assets_across_episodes(tmp_path, monk
     }, "anchor")
     assert empty_revision["status"] == "failed" and len(calls) == 3
     requests = []
-    monkeypatch.setattr("little_crew.runtime.sudorelay_edits.env_value", lambda key, default="": {
-        "SHENGTU_API_KEY": "fixture-credential",
-    }.get(key, default))
 
     def cloud_response(request, *, timeout):
         requests.append(request)
@@ -1921,7 +2112,7 @@ def test_series_character_references_reuse_assets_across_episodes(tmp_path, monk
     assert first_edit["sourceAssetId"] == first["id"] and first_edit["image"] != first["image"]
     assert first_edit["sheet"]["characterId"] == first["sheet"]["characterId"]
     request = requests[-1]
-    assert request.full_url == "https://api.sudorelay.com/v1/images/edits"
+    assert request.full_url == "https://api.sudocode.chat/v1/images/edits"
     assert request.get_header("Authorization") == "Bearer fixture-credential"
     assert b'name="model"\r\n\r\ngpt-image-2.6-sunburst' in request.data
     assert api.route("GET", first["image"], {})[1] in request.data
@@ -1938,9 +2129,9 @@ def test_series_character_references_reuse_assets_across_episodes(tmp_path, monk
     assert "把领口扣起来" in second_edit["value"]["sheet"]["promptFragment"]
     assert len(calls) == 3 and len(requests) == 2
 
-    monkeypatch.setattr("little_crew.runtime.sudorelay_edits.env_value", lambda key, default="": default)
+    monkeypatch.setattr("little_crew.runtime.sudorelay_edits.openai_image_key", lambda backend: "")
     _, missing_key = run_request("character.anchor_set", series, {**base, "seriesRevision": "换成白色衬衫"}, "anchor")
-    assert missing_key["status"] == "failed" and "Sudorelay 尚未配置 API 密钥" in missing_key["error"]
+    assert missing_key["status"] == "failed" and "缺少 SUDOCODE_API_KEY" in missing_key["error"]
     assert len(requests) == 2
 
 
@@ -2020,6 +2211,48 @@ def test_edit_text_artifact_keeps_origin_and_supplies_downstream(tmp_path, monke
     rerun = run(updated_plan["request"], updated_plan["plan"], shot_node, changes)
     assert rerun.result["nodes"][shot_node]["value"]["shots"][0]["description"] == "镜头对准雨伞边缘"
     assert not rerun.result.get("replan")
+
+    # The canvas can still edit a saved storyboard after the original run leaves the available history.
+    stored = {"plan": updated_plan["request"], "confirmedHash": updated_plan["plan"]["hash"], "nodeId": shot_node,
+              "base": rerun.result["nodes"][shot_node]["value"], "runIds": ["gone"]}
+    code, opened = api.route("POST", "/v1/engine-text-artifact", stored)
+    assert code == 200 and opened["runId"] == ""
+    code, changed = api.route("POST", "/v1/engine-text-artifact", {
+        **stored, "changes": {'["shots",0,"description"]': "镜头停在车窗上"},
+    })
+    assert code == 200 and changed["value"]["shots"][0]["description"] == "镜头停在车窗上"
+
+
+def test_script_editor_removes_scene_and_keeps_surviving_binding(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITTLE_CREW_OUT_ROOT", str(tmp_path))
+    api = ApiServer()
+    request = {"shotMode": "storyboard", "sceneContinuity": True,
+               "script": "[场1] 站台·白天\n@林夏 等车。\n[场2] 车厢·夜\n@林夏 坐下。",
+               "products": ["script.final", "shot.list", "shot.image"]}
+    opening = build_engine_plan(request)
+    station, carriage = opening["sceneBindings"]
+    request["shotLayout"] = [
+        {"id": "station", "sceneId": station["occurrenceId"], "signature": "a" * 64},
+        {"id": "carriage", "sceneId": carriage["occurrenceId"], "signature": "b" * 64},
+    ]
+    plan = build_engine_plan(request)
+    source = {"plan": request, "confirmedHash": plan["hash"], "nodeId": "script.final:E01", "base": request["script"]}
+    status, opened = api.route("POST", "/v1/engine-text-artifact", source)
+    assert status == 200 and {field["groupIndex"] for field in opened["fields"] if field.get("removable")} == {0, 1}
+    denied, _ = api.route("POST", "/v1/engine-text-artifact", {**source, "removeIndices": [0, 1]})
+    assert denied == 400
+    status, edited = api.route("POST", "/v1/engine-text-artifact", {**source, "removeIndices": [0], "changes": {
+        '["scenes",1,"text"]': "林夏：还有一站。",
+    }})
+    assert status == 200, edited
+    assert edited["value"]["scenes"][0]["id"] == carriage["occurrenceId"]
+    assert edited["value"]["scenes"][0]["index"] == 1
+    assert edited["value"]["scenes"][0]["text"] == "林夏：还有一站。"
+    replanned = edited["replan"]["plan"]
+    assert replanned["sceneBindings"] == [carriage]
+    assert replanned["sceneCount"] == 1
+    assert replanned["awaitingStoryboard"]
+    assert not any(node["artifact"] == "shot.image" for node in replanned["nodes"])
 
 
 def test_script_editor_accepts_saved_text_without_a_run_history(tmp_path, monkeypatch):
@@ -2117,7 +2350,7 @@ def test_cross_episode_continuity_reuses_assets_and_keeps_changes_local(tmp_path
     assert isolated["scene.image"][0]["image"] != first["scene.image"][0]["image"]
 
 
-def test_series_asset_archive_preserves_output_and_removal(tmp_path, monkeypatch):
+def test_series_asset_archive_preserves_output_and_removal(blender_extension, tmp_path, monkeypatch):
     root = tmp_path / "outputs"
     monkeypatch.setenv("LITTLE_CREW_OUT_ROOT", str(root))
     monkeypatch.setenv("LITTLE_CREW_SERIES_ROOT", str(root))
@@ -2189,7 +2422,7 @@ def test_series_asset_archive_preserves_output_and_removal(tmp_path, monkeypatch
     assert not any(row.get("format") == "blend" for row in api.route("GET", library, {})[1]["assets"])
 
 
-def test_storyboard_drives_canvas_expansion_and_reuses_an_existing_shot(tmp_path, monkeypatch):
+def test_storyboard_drives_canvas_expansion_and_reuses_an_existing_shot(film_extension, tmp_path, monkeypatch):
     monkeypatch.setenv("LITTLE_CREW_OUT_ROOT", str(tmp_path / "outputs"))
     monkeypatch.setenv("LITTLE_CREW_RUNS_DIR", str(tmp_path / "runs"))
     api = ApiServer()
@@ -2255,6 +2488,7 @@ def test_storyboard_drives_canvas_expansion_and_reuses_an_existing_shot(tmp_path
     assert len(rendered) == 1
 
 
+@pytest.mark.requires_ffmpeg
 def test_storyboard_pace_changes_framing_without_setting_clip_duration(tmp_path):
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
@@ -2362,7 +2596,7 @@ def test_engine_uses_selected_image_model_and_parameters(tmp_path, monkeypatch, 
         assert api.route("GET", "/v1/crew", {})[1]["canvasImageModels"] == [{
             "id": selected, "title": spec.display_name, "configured": True,
             "provider": "其他服务", "menuTitle": spec.display_name,
-            "roles": ["scene_designer", "prop_designer", "first_frame_designer", "post_production", "camera_operator"],
+            "roles": ["scene_designer", "prop_designer", "first_frame_designer", "post_production", "camera_operator", "cover_designer"],
         }]
         from little_crew.runtime.canvas_models import registered_image_backend
 
@@ -2373,7 +2607,11 @@ def test_engine_uses_selected_image_model_and_parameters(tmp_path, monkeypatch, 
     Image.new("RGB", (64, 64), "teal").save(picture)
     calls = []
 
+    from little_crew.models.http_image import local_image_backend
+
     def backend(service_id="", model_id=""):
+        if not service_id:
+            return local_image_backend(service_id, model_id)
         assert (service_id, model_id) == (service, model)
         return Backend(BackendKind.HTTP, endpoint="http://127.0.0.1:8101", request_model="selected")
 
@@ -2449,7 +2687,9 @@ def test_character_and_post_design_use_the_selected_text_model(monkeypatch):
     assert result[post]["value"]["bgm"]["gainDb"] == -18
 
 
+@pytest.mark.requires_ffmpeg
 def test_selected_video_and_voice_models_reach_their_adapters(tmp_path, monkeypatch):
+    monkeypatch.setenv("LITTLE_CREW_H3_URL", "http://127.0.0.1:1")
     if not find_ffmpeg():
         pytest.skip("FFmpeg needed to publish the media")
     picture = tmp_path / "frame.png"
@@ -2535,6 +2775,100 @@ def test_88api_403_identifies_the_failed_video_step_without_exposing_credentials
     assert bool(list((tmp_path / "_88api_jobs").glob("*.txt"))) == (operation in {"poll", "download"})
 
 
+def test_88api_does_not_resubmit_when_the_first_response_is_lost(tmp_path, monkeypatch):
+    from little_crew.runtime import video_88api
+
+    calls = []
+
+    def lost_response(origin, path, key, body):
+        calls.append(path)
+        raise TimeoutError("fixture response lost")
+
+    monkeypatch.setattr(video_88api, "_json_request", lost_response)
+    args = dict(origin="https://api.88api.ai", key="fixture", model="doubao-seedance-2.0", prompt="静态测试",
+                seconds=4, size=(640, 360), fps=24, node_id="fixture-node")
+    with pytest.raises(ValueError, match="传输失败"):
+        video_88api.render_video(tmp_path, "unused", **args)
+    with pytest.raises(ValueError, match="核对供应商记录"):
+        video_88api.render_video(tmp_path, "unused", **args)
+    assert calls == ["/v1/videos"]
+
+
+def test_88api_retries_an_incomplete_download_without_submitting_again(tmp_path, monkeypatch):
+    from little_crew.runtime import video_88api
+
+    asset = "https://assets.88api.net/media/task-videos/example.mp4"
+    calls = []
+
+    class VideoResponse(BytesIO):
+        length = 5
+
+    def open_fixture(request, timeout):
+        calls.append((request.get_method(), request.selector))
+        if request.selector == "/v1/videos":
+            return BytesIO(b'{"id":"existing-task"}')
+        if request.selector == "/v1/videos/existing-task":
+            return BytesIO(json.dumps({"status": "completed", "url": asset}).encode())
+        return VideoResponse(b"part" if calls.count(("GET", "/media/task-videos/example.mp4")) == 1 else b"whole")
+
+    def transcode(_, args):
+        assert Path(args[args.index("-i") + 1]).read_bytes() == b"whole"
+        Path(args[-1]).write_bytes(b"video")
+
+    monkeypatch.setattr(video_88api, "_open", open_fixture)
+    monkeypatch.setattr(video_88api.time, "sleep", lambda _: None)
+    monkeypatch.setattr(video_88api, "ffmpeg_run", transcode)
+    output = video_88api.render_video(tmp_path, "unused", origin="https://api.88api.net", key="fixture",
+                                     model="doubao-seedance-2.0", prompt="镜头描述", seconds=4,
+                                     size=(640, 360), fps=24, node_id="fixture")
+    assert output.startswith("/v1/workflow-media/")
+    assert calls.count(("POST", "/v1/videos")) == 1
+    assert calls.count(("GET", "/media/task-videos/example.mp4")) == 2
+    assert not list((tmp_path / "_88api_jobs").glob("*.txt"))
+
+
+@pytest.mark.parametrize("origin,ticket_path,asset_host", [
+    ("https://api.88api.ai", "https://assets.88api.net/media/reference/input.png", "assets.88api.net"),
+    ("https://api.88api.ai", "/media/reference/input.png", "assets.88api.ai"),
+    ("https://api.88api.net", "/media/reference/input.png", "assets.88api.net"),
+    ("https://us.88api.net", "/media/reference/input.png", "assets.88api.net"),
+])
+def test_88api_upload_preserves_official_media_hosts_and_scopes_credentials(tmp_path, monkeypatch,
+                                                                            origin, ticket_path, asset_host):
+    from little_crew.models.providers_builtin import api_88_origin
+    from little_crew.runtime import video_88api
+
+    assert api_88_origin(origin + "/v1") == origin
+    assert api_88_origin("https://88api.net") == "https://api.88api.net"
+    calls = []
+    media_id = "/media/reference/input.png"
+    key, token = "fixture-bearer", "fixture-upload-token"
+    image = tmp_path / "reference.png"
+    image.write_bytes(b"fixture-image")
+
+    def mock_open(request, timeout):
+        calls.append(request.full_url)
+        if request.full_url == origin + "/v1/media/uploads":
+            assert request.get_header("Authorization") == f"Bearer {key}"
+            return BytesIO(json.dumps({
+                "upload_url": ticket_path, "url": media_id, "method": "PUT",
+                "headers": {"Content-Type": "image/png", "X-Media-Upload-Token": token},
+            }).encode())
+        assert request.get_method() == "PUT"
+        assert request.get_header("Authorization") is None
+        assert request.get_header("X-media-upload-token") == token
+        assert request.data.read() == b"fixture-image"
+        return BytesIO(json.dumps({"url": media_id}).encode())
+
+    monkeypatch.setattr(video_88api, "_open", mock_open)
+    asset = "https://" + asset_host + media_id
+    assert video_88api._upload(origin, key, image) == asset
+    assert calls == [origin + "/v1/media/uploads", asset]
+    with pytest.raises(ValueError, match="未受支持"):
+        video_88api._media_url("https://assets.88api.net.invalid" + media_id, stage="上传凭证")
+
+
+@pytest.mark.requires_ffmpeg
 def test_saved_88api_models_refresh_and_execute_video_modes(tmp_path, monkeypatch):
     from little_crew.models.custom_providers import load_custom_providers
     from little_crew.runtime import video_88api
@@ -2543,7 +2877,6 @@ def test_saved_88api_models_refresh_and_execute_video_modes(tmp_path, monkeypatc
     if not ffmpeg:
         pytest.skip("FFmpeg needed to export mocked cloud video")
     monkeypatch.setenv("LITTLE_CREW_PROVIDERS_FILE", str(tmp_path / "providers.json"))
-    monkeypatch.setenv("TEST_88API_API_KEY", "test-video-key")
     api = ApiServer()
 
     def choices():
@@ -2557,10 +2890,13 @@ def test_saved_88api_models_refresh_and_execute_video_modes(tmp_path, monkeypatc
     ]}
     status, settings = api.route("POST", "/v1/providers", {"provider": provider})
     assert status == 200, settings
+    monkeypatch.setenv("TEST_88API_API_KEY", "test-video-key")
     options = choices()
     assert len(options) == 7
     assert options["registry-video:minimax-h3"]["videoModes"] == ["video.t2v", "video.i2v"]
     assert options["registry-video:doubao-seedance-2.0"]["provider"] == "88api"
+    assert all(options["registry-video:" + name]["nativeAudio"] for name in video_88api.API_88_AUDIO_MODELS)
+    assert options["registry-video:magi-2"]["nativeAudio"] is False
     assert all(row["configured"] for key, row in options.items() if key != "h3")
 
     monkeypatch.setattr("little_crew.api.provider_settings._fetch", lambda url, headers: (
@@ -2591,11 +2927,12 @@ def test_saved_88api_models_refresh_and_execute_video_modes(tmp_path, monkeypatc
     submitted = []
     asset_root = "https://assets.88api.ai/media/"
     asset = asset_root + "result.mp4"
+    signed_asset = "https://video.tos-cn-beijing.volces.com/video/fixture.mp4?signature=fixture"
     uploads = {asset_root + path.name: path.read_bytes() for path in (image, second_image, source)}
-    fail_download_once = True
+    remaining_download_failures = 3
 
     def mock_http(request, timeout):
-        nonlocal fail_download_once
+        nonlocal remaining_download_failures
         url = request.full_url
         if url == "https://api.88api.ai/v1/media/uploads":
             assert request.get_header("Authorization") == "Bearer test-video-key"
@@ -2603,23 +2940,28 @@ def test_saved_88api_models_refresh_and_execute_video_modes(tmp_path, monkeypatc
             upload_url = next(url for url, data in uploads.items() if
                               base64.urlsafe_b64encode(sha256(data).digest()).decode().rstrip("=") == info["sha256"])
             assert info["size"] == len(uploads[upload_url])
-            return BytesIO(json.dumps({"url": upload_url, "upload_url": upload_url, "method": "PUT", "headers": {
+            relative = "/media/" + upload_url.rsplit("/", 1)[-1]
+            return BytesIO(json.dumps({"url": relative, "upload_url": relative, "method": "PUT", "headers": {
                 "X-Media-Upload-Token": "test-upload-token", "Content-Type": info["mime_type"]}}).encode())
         if url == "https://api.88api.ai/v1/videos" and request.get_method() == "POST":
             assert request.get_header("Authorization") == "Bearer test-video-key"
             submitted.append(json.loads(request.data))
             return BytesIO(b'{"id":"task-test"}')
         if url == "https://api.88api.ai/v1/videos/task-test" and request.get_method() == "GET":
-            return BytesIO(json.dumps({"status": "completed", "video_url": asset}).encode())
+            return BytesIO(json.dumps({"status": "completed", "video_url": "/media/result.mp4"}).encode())
         assert request.get_header("Authorization") is None
         if request.get_method() == "PUT":
             assert request.get_header("X-media-upload-token") == "test-upload-token"
             assert request.data.read() == uploads[url]
             assert len(uploads[url]) == int(request.get_header("Content-length"))
             return BytesIO(json.dumps({"url": url}).encode())
-        assert url == asset
-        if fail_download_once:
-            fail_download_once = False
+        if url == asset:
+            from urllib.error import HTTPError
+
+            raise HTTPError(url, 302, "fixture redirect", {"Location": signed_asset}, BytesIO())
+        assert url == signed_asset
+        if remaining_download_failures:
+            remaining_download_failures -= 1
             raise OSError("fixture download interruption")
         return BytesIO(source.read_bytes())
 
@@ -2646,12 +2988,25 @@ def test_saved_88api_models_refresh_and_execute_video_modes(tmp_path, monkeypatc
         assert clip["costCny"] is None and clip["evidence"]["model"] == "doubao-seedance-2.0（88api）"
         assert clip["value"]["fps"] == 24 and clip["value"]["seconds"] == 4
     assert len(submitted) == 4
+    assert all(call["generate_audio"] is True for call in submitted)
     assert all(call["duration"] == 4 and call["resolution"] == "480p" and "雨中跟拍" in call["prompt"] for call in submitted)
     assert "images" not in submitted[0] and "metadata" not in submitted[0] and "videos" not in submitted[0]
     assert submitted[1]["metadata"] == {"firstFrame": asset_root + image.name}
     assert submitted[2]["videos"] == [asset_root + source.name]
     assert submitted[3]["images"] == [asset_root + image.name, asset_root + second_image.name]
     assert submitted[3]["videos"] == [asset_root + source.name] and "metadata" not in submitted[3]
+    from little_crew.runtime.generation_preview import generation_preview
+    marker = dict(mode="action", startMs=7000, endMs=11000, beatMs=8500)
+    selected = {**body, "confirmModelUse": True, "edits": {target: {**edit, **mixed, "motionReference": marker}}}
+    prepared = generation_preview(selected)
+    assert "只借动作" in prepared["references"][-1] and "原片 7–11 秒" in prepared["references"][-1]
+    assert prepared["motionReference"]["targetSec"] == 1.5
+    _, workflow = engine_workflow(selected)
+    clip = execute_node_workflow(workflow, media_root=media, cache_dir=tmp_path / "cache")["nodes"][target]
+    assert clip["status"] == "ready", clip
+    assert len(submitted) == 5 and submitted[-1]["videos"] == [asset_root + source.name]
+    assert submitted[-1]["prompt"] == prepared["prompt"]
+    assert "片段 1.5 秒落点对应本镜 1.5 秒" in submitted[-1]["prompt"]
     with pytest.raises(ValueError, match="混合参考"):
         engine_workflow({**body, "edits": {target: {**edit, **mixed, "videoModel": "h3"}}})
     with pytest.raises(ValueError, match="不支持"):
@@ -2667,10 +3022,35 @@ def test_saved_88api_models_refresh_and_execute_video_modes(tmp_path, monkeypatc
                    "confirmModelUse": True, "edits": {target: {**edit, "inputMode": "linked", "referenceVideo": source.name}}}
     _, linked = engine_workflow(linked_body)
     assert any(edge["label"] == "shot.image" and edge["to"] == target for edge in linked["edges"])
+
+    text_body = {**linked_body, "edits": {target: {**edit, "inputMode": "linked", "videoInput": "text"}}}
+    preview = {}
+    _, text_workflow = engine_workflow(text_body, preview=preview)
+    assert preview["scope"] == [target]
+    assert not text_workflow["edges"]
+    result = execute_node_workflow(text_workflow, media_root=media)["nodes"][target]
+    assert result["status"] == "ready", result
+    assert "images" not in submitted[-1] and "metadata" not in submitted[-1] and "videos" not in submitted[-1]
+    with pytest.raises(ValueError, match="只接收文本"):
+        engine_workflow({**text_body, "edits": {target: {**text_body["edits"][target], "referenceImage": image.name}}})
+
+    scene_node = "scene.image:manual-location"
+    direct_request = {**request, "additions": [*request["additions"],
+                      {"artifact": "scene.image", "id": "location", "position": {"x": -400, "y": 0}}],
+                      "links": [{"from": scene_node, "to": target}]}
+    _, direct = engine_workflow({**body, "plan": direct_request,
+        "confirmedHash": build_engine_plan(direct_request)["hash"], "reuseInputs": True,
+        "confirmModelUse": True, "edits": {target: {**edit, "inputMode": "linked"},
+                                          scene_node: {"referenceImages": [image.name], "adoptReference": True}}})
+    direct_result = execute_node_workflow(direct, media_root=media, cache_dir=tmp_path / "cache")["nodes"][target]
+    assert direct_result["status"] == "ready", direct_result
+    assert submitted[-1]["images"] == [asset_root + image.name]
+    assert "metadata" not in submitted[-1]
     assert api.route("POST", "/v1/providers", {"provider": {"id": "88api"}, "remove": True})[0] == 200
     assert set(choices()) == {"h3"}
 
 
+@pytest.mark.requires_ffmpeg
 def test_h3_output_preset_exports_4k_and_keeps_audio(tmp_path, monkeypatch):
     from little_crew.runtime import video_operator
 
@@ -2710,7 +3090,7 @@ def test_engine_text_model_confirmation_applies_to_run_scope(monkeypatch):
     engine_workflow({**body, "target": "script.final:E07"})
     _, workflow = engine_workflow({**body, "confirmModelUse": True})
     assert next(node["params"] for node in workflow["nodes"] if node["id"] == target) == {
-        **body["edits"][target], "reasoningEffort": "high", "maxTokens": 16384,
+        **body["edits"][target], "reasoningEffort": "high",
     }
 
 
@@ -2725,7 +3105,7 @@ def test_engine_run_stops_before_the_next_node(tmp_path):
     assert list(result["nodes"]) == ["script.final:E10"]
 
 
-def test_engine_publishes_layout_before_previs_node_finishes(tmp_path, monkeypatch):
+def test_engine_publishes_layout_before_previs_node_finishes(blender_extension, tmp_path, monkeypatch):
     monkeypatch.setenv("LITTLE_CREW_OUT_ROOT", str(tmp_path / "outputs"))
     monkeypatch.setenv("LITTLE_CREW_RUNS_DIR", str(tmp_path / "runs"))
     second_shot = Event()
@@ -2772,6 +3152,7 @@ def test_engine_publishes_layout_before_previs_node_finishes(tmp_path, monkeypat
     assert [event["previs"]["layout"] for event in run.events if "previs" in event] == layouts
 
 
+@pytest.mark.requires_ffmpeg
 def test_engine_uploads_feed_image_and_video_execution(tmp_path, monkeypatch):
     monkeypatch.setenv("LITTLE_CREW_OUT_ROOT", str(tmp_path / "outputs"))
     monkeypatch.setenv("LITTLE_CREW_RUNS_DIR", str(tmp_path / "runs"))
@@ -3234,3 +3615,102 @@ def test_concurrent_character_and_scene_runs_with_uncached_source_script(tmp_pat
     assert d1["result"]["nodes"][cs_id]["status"] == "ready"
     assert d2["result"]["nodes"][sl_id]["status"] == "ready"
 
+
+
+@pytest.mark.parametrize("count", [2, 3, 4])
+def test_fixed_canvas_cloud_storyboard_enforces_scene_counts(tmp_path, monkeypatch, count):
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "fixture")
+    request = {"episodeId": "E01", "script": "[场1] 站台\n@林夏 抬头。她挥手。",
+               "shotCount": 3, "style": "清透手绘二维动画", "products": ["shot.list"]}
+    target = "shot.list:E01"
+    prompts = []
+
+    def reply(self, url, body, timeout):
+        prompts.append(body["messages"][-1]["content"])
+        shot = {"sceneId": "SC-E01-001", "shotSize": "medium", "cameraMovement": "static",
+                "action": "stand", "durationSec": 4, "characters": ["林夏"], "description": "林夏等车。",
+                "stylePreset": "live_action"}
+        return LLMReply(json.dumps({"shots": [shot] * count}), model="deepseek-flash")
+
+    monkeypatch.setattr(LlmClient, "_post", reply)
+    monkeypatch.setattr(LlmClient, "_stream_chat", reply)
+    _, workflow = engine_workflow({"plan": request, "confirmedHash": build_engine_plan(request)["hash"],
+                                   "target": target, "edits": {target: {"model": "deepseek-flash"}},
+                                   "confirmModelUse": True})
+    node = execute_node_workflow(workflow, media_root=tmp_path)["nodes"][target]
+    assert len(prompts) == 1 and "SC-E01-001 必须恰好 3 镜" in prompts[0]
+    assert "清透手绘二维动画" in prompts[0]
+    if count == 3:
+        assert node["status"] == "ready" and node["value"]["shotCount"] == 3
+        assert not any(shot.get("stylePreset") for shot in node["value"]["shots"])
+    else:
+        assert node["status"] == "failed" and f"实际 {count} 镜" in node["error"]
+
+
+def test_fixed_canvas_references_only_same_scene_and_respects_removed_link():
+    req = {"script": "[场1] 灯塔\n[道具] 黄铜罗盘\n@林夏 打开黄铜罗盘。\n[场2] 船舱\n@周远 看海。",
+           "episodeId": "E01", "shotCount": 4,
+           "products": ["character.anchor_set", "scene.image", "prop.image", "shot.image"]}
+    plan = build_engine_plan(req)
+    cast = {n["id"]: n["params"]["title"] for n in plan["nodes"] if n["artifact"] == "character.anchor_set"}
+    frames = [n for n in plan["nodes"] if n["artifact"] == "shot.image"]
+    assert len(frames) == 4
+    for frame in frames:
+        edges = [e for e in plan["edges"] if e["to"] == frame["id"]]
+        assert [cast[e["from"]] for e in edges if e["from"] in cast] == ["林夏" if frame["scene"] == 1 else "周远"]
+        assert any(e["label"] == "prop.image" for e in edges) == (frame["scene"] == 1)
+    edge = next(e for e in plan["edges"] if e["label"] == "character.anchor_set")
+    edited = build_engine_plan({**req, "excludedLinks": [{"from": edge["from"], "to": edge["to"]}]})
+    assert edge not in edited["edges"]
+
+
+
+def test_inline_look_precedes_random_sheet_and_changes_reference_version(tmp_path):
+    fixture = tmp_path / "render.png"
+    Image.new("RGB", (160, 90), "navy").save(fixture)
+    prompts = []
+
+    def render(request):
+        prompts.append(request["prompt"])
+        return fixture
+
+    def run(ep, hair):
+        req = {"episodeId": ep, "products": ["character.anchor_set"],
+               "script": f"[场1] 灯塔\n@林夏 身穿青绿色夹克，{hair}。林夏打开罗盘。"}
+        plan = build_engine_plan(req)
+        anchor = next(n for n in plan["nodes"] if n["artifact"] == "character.anchor_set")
+        assert anchor["seriesReference"]["change"] == f"青绿色夹克，发型：{hair}"
+        _, graph = engine_workflow({"plan": req, "confirmedHash": plan["hash"]})
+        node = execute_node_workflow(graph, media_root=tmp_path / "media", render_image=render,
+                                     series_dir=tmp_path / "shared")["nodes"][anchor["id"]]
+        assert node["status"] == "ready", node
+        return node["value"]
+
+    first = run("E01", "黑色短发")
+    assert "青绿色夹克，发型：黑色短发" in prompts[0]
+    assert first["sheet"]["appearance"] == {}
+    assert run("E02", "黑色短发")["image"] == first["image"]
+    assert run("E03", "高马尾")["image"] != first["image"]
+    assert len(prompts) == 2 and "高马尾" in prompts[1]
+
+
+def test_inline_look_stays_with_actor_and_does_not_capture_actions():
+    req = {"episodeId": "E01", "products": ["character.anchor_set", "shot.image"], "shotCount": 4,
+           "script": "[场1] 灯塔\n@林夏 身穿白衣，走向窗边。@小何 回头。\n[场2] 灯塔\n@林夏 换上雨衣，拉起兜帽。"}
+    plan = build_engine_plan(req)
+    assert not any(n["seriesReference"]["change"] for n in plan["nodes"] if n["artifact"] == "character.anchor_set")
+    assert [n["characterStates"] for n in plan["nodes"] if n["artifact"] == "shot.image"] == (
+        [{"林夏": {"服装": "白衣"}}] * 2 + [{"林夏": {"服装": "雨衣"}}] * 2)
+
+
+def test_vision_http_error_keeps_only_numeric_status(tmp_path):
+    from little_crew.runtime.node_workflow_vision import inspect_images
+
+    class Failed:
+        def chat_image(self, *args, **kwargs):
+            raise LLMError("http", "private", detail={"status": 403, "body": "private"})
+
+    path = tmp_path / "sample.png"
+    Image.new("RGB", (10, 10)).save(path)
+    with pytest.raises(ValueError, match="^首帧失败（HTTP 403）$"):
+        inspect_images(Failed(), [path], "检查", what="首帧")

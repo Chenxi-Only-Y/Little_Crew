@@ -1,4 +1,7 @@
 import base64
+import json
+import shutil
+import subprocess
 from time import monotonic, sleep
 
 import pytest
@@ -10,7 +13,8 @@ from little_crew.runtime.node_workflow_media import ffmpeg_run, media_path
 from little_crew.runtime.video import find_ffmpeg
 
 
-def test_timeline_import_and_export_through_compose_node(tmp_path, monkeypatch):
+@pytest.mark.requires_ffmpeg
+def test_timeline_import_and_export_through_compose_node(film_extension, tmp_path, monkeypatch):
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         pytest.skip("FFmpeg needed for editing and export")
@@ -52,6 +56,10 @@ def test_timeline_import_and_export_through_compose_node(tmp_path, monkeypatch):
     assert result["seconds"] == 2.5 and result["audioTracks"] == ["source", "music"]
     assert [(row["shotNumber"], row["start"], row["end"]) for row in result["timeline"]] == [(2, 0, 1), (1, 1, 2.5)]
     video = media_path(tmp_path / "_workflow_media", result["video"])
+    if ffprobe := shutil.which("ffprobe"):
+        stream, = json.loads(subprocess.check_output([ffprobe, "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=start_time,nb_frames", "-of", "json", str(video)]))["streams"]
+        assert float(stream["start_time"]) == 0 and int(stream["nb_frames"]) == 60
     frame = tmp_path / "frame.png"
     ffmpeg_run(ffmpeg, ["-ss", "0.5", "-i", str(video), "-frames:v", "1", str(frame)])
     with Image.open(frame).convert("RGB") as image:

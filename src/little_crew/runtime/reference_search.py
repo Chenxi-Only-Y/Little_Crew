@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import json
 import re
 from html import unescape
@@ -136,5 +135,5 @@ def import_image(root: Path, image: object) -> str:
         raise ValueError("请从搜索结果选用参考图。")
     data = _get(url, MAX_FRAME_BYTES)
     if not data or len(data) > MAX_FRAME_BYTES:
-        raise ValueError("参考图为空或超过 6 MB，请选择其他图片。")
-    return save_frame(root, base64.b64encode(data).decode("ascii"))
+        raise ValueError("参考图为空或超过 32 MB，请选择其他图片。")
+    return save_frame(root, data)

@@ -35,7 +35,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from little_crew.agent.messages import (
     MAX_CHARACTERS_PER_SHOT,
     MAX_SHOT_SECONDS,
-    MIN_SHOT_SECONDS,
+    shot_minimum,
     Shot,
     ShotList,
 )
@@ -290,7 +290,8 @@ def shot_to_ir(
     size_txt = _size_prompt(shot.shot_size, language=str(lang.value))
     if size_txt:
         parts.append(size_txt)
-    angle_txt = _angle_prompt(getattr(shot, "camera_angle", ""), language=str(lang.value))
+    angle_txt = _angle_prompt(getattr(shot, "camera_angle", ""), language=str(lang.value),
+                              direction=getattr(shot, "direction", None))
     if angle_txt:
         parts.append(angle_txt)
     move_txt = _move_prompt(shot.camera_movement, language=str(lang.value))
@@ -457,14 +458,15 @@ def shot_to_ir(
         "description": f"本镜产出必须为 {w}x{h}",
     })
 
-    # ② 时长必须在平台范围内（4–15 秒）；具体视频后端可能另有更小单段上限
+    # ② 验收剪辑后的镜长。通道的最短生成时长在提交前检查。
     dur = float(getattr(shot, "duration_sec", 0.0) or 0.0)
     if dur > 0:
+        minimum = shot_minimum(getattr(shot, "direction", None))
         constraints.append({
             "ref": f"cr_dur_{shot.shot_id}",
-            "assertion": {"op": "duration_within", "min": MIN_SHOT_SECONDS, "max": MAX_SHOT_SECONDS},
+            "assertion": {"op": "duration_within", "min": minimum, "max": MAX_SHOT_SECONDS},
             "enforcement": "hard",
-            "description": f"时长需在 {MIN_SHOT_SECONDS:g}~{MAX_SHOT_SECONDS:g} 秒（平台范围）",
+            "description": f"剪辑时长需在 {minimum:g}~{MAX_SHOT_SECONDS:g} 秒",
         })
 
     # ③ 同框角色数上限 —— 超过会把身份锁定能力摊薄

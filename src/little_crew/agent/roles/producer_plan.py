@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+from little_crew.agent.directing import STAGING, guide
 from little_crew.agent.llm import LLMError, LlmClient
 from little_crew.agent.protocol import Budget, CallEnvelope, CallResult
 
@@ -75,7 +76,8 @@ class DirectorLlm:
 
     def _render(self, payload: Mapping[str, Any]) -> tuple[str, str]:
         art = payload.get(self.consumes_key)
-        body = art if isinstance(art, str) else _as_text(art)
+        from little_crew.agent.scene_intent import script_notes
+        body = art if isinstance(art, str) else _as_text(art) + script_notes(art)
         _brief = payload.get("episode.brief")
         if isinstance(_brief, Mapping):
             import json as _json
@@ -95,7 +97,8 @@ class DirectorLlm:
             '             "avgTarget": "偏短|中性|偏长",\n'
             '             "allowLong": false,\n'
             '             "sceneSeconds": 24,\n'
-            '             "focus": "这场必须保住什么"}],\n'
+            '             "focus": "这场必须保住什么", "staging": "可选 action 或 performance",\n'
+            '             "sceneArc": "可选，用一句话写可见的初态 → 转折 → 情绪落点"}],\n'
             ' "motifs": ["反复出现的视觉动机"],\n'
             ' "cameraDefaults": {"focal": "35mm", "aperture": "f2.8",\n'
             '                    "body": "s35", "lens": "vintage",\n'
@@ -106,19 +109,19 @@ class DirectorLlm:
             f" {self.total_shots}** —— 但**单场不少于 2**\n"
             "    （一场只给一个镜头，等于没拍这场）\n"
             "  · `focus` 要有内容：写「少女的犹豫」而不是「情绪」\n"
-            "  · **场级节奏必须逐场不同** —— 这不是装饰：\n"
+            "  · 场级节奏依情绪与可见动作安排，保留原文的停顿。\n"
             "      `role` 决定这场是什么作用（高潮/铺垫/抒情/过场）\n"
             "      `priority` 1~5，**5 最重要**（1 是最低，别写反）\n"
             "      `avgTarget` 该场镜头偏短（碎切/紧张）还是偏长（长镜头/留白）\n"
             "      `allowLong` 是否允许明显长于该场平均值的长镜头（平台单镜 4–15 秒）\n"
             "      `sceneSeconds` 这场总时长上限（秒），**高潮/重场给大，过场给小**\n"
-            "  · ⚠️ **不许每场都一样** —— 全片场场 2 镜 12 秒等于没有节奏\n"
+            "  · 随人物关系安排景别与视点，同一动作在不同场景出现时可设计呼应。\n"
             "  · `cameraDefaults` 可选：给整集**默认机位/光学**（焦距/光圈/机身/镜头/机位），\n"
             "    必须是词表规范值（如 35mm / f2.8 / s35 / vintage / eye_level）；\n"
             "    单镜可由摄影师覆盖。**不要写景别/运镜（归分镜师）**\n"
             "  · **不要写分镜、不要改剧情**"
         )
-        return prompt, _SYSTEM
+        return prompt, _SYSTEM + "\n" + guide("producer", "direct-episode")
 
     # ---- 调用 ----------------------------------------------------------
 
@@ -237,6 +240,9 @@ def normalize_plan(data: Mapping[str, Any], *,
             secs = round(max(8.0, min(45.0, secs)), 1)
 
         scenes.append({"sceneId": sid,
+                       **({"sceneArc": s["sceneArc"].strip()[:160]}
+                          if isinstance(s.get("sceneArc"), str) and s["sceneArc"].strip() else {}),
+                       **({"staging": s["staging"]} if s.get("staging") in STAGING else {}),
                        "shotBudget": max(2, budget),
                        "role": role,
                        "priority": prio,

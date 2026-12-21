@@ -224,24 +224,12 @@ class DashScopeClient:
         last: dict = {}
         consec_err = 0
         while time.time() - t0 < timeout_s:
-            if _canc.cancelled():
-                return {**last, "output": {"task_status": "CANCELED"},
-                        "error": "任务已取消"}
-            time.sleep(min(1.0, max(0.2, float(interval_s))) if interval_s > 1.0 else float(interval_s))
-            # 分段睡眠以便更快响应取消，累计睡满 interval_s
-            waited = 1.0 if interval_s > 1.0 else float(interval_s)
-            while waited < float(interval_s) and time.time() - t0 < timeout_s:
-                if _canc.cancelled():
-                    return {**last, "output": {"task_status": "CANCELED"},
-                            "error": "任务已取消"}
-                step = min(1.0, float(interval_s) - waited)
-                time.sleep(step)
-                waited += step
-            if _canc.cancelled():
-                return {**last, "output": {"task_status": "CANCELED"},
-                        "error": "任务已取消"}
+            if not _canc.wait(max(0.0, float(interval_s))):
+                # Local interruption is not a terminal provider status. Keep the sidecar for resume.
+                return {**last, "output": {"task_status": "UNKNOWN"}, "interrupted": True,
+                        "error": "已停止等待，原任务状态待核对"}
             try:
-                st, obj = _req(f"{self.base}/tasks/{task_id}", key=self.key, timeout=60)
+                st, obj = _req(f"{self.base}/tasks/{task_id}", key=self.key, timeout=10)
                 consec_err = 0
             except Exception as exc:                              # noqa: BLE001
                 consec_err += 1
@@ -311,20 +299,7 @@ def synth(image: str | pathlib.Path, audio: str | pathlib.Path, *,
         img.parent / f"{img.stem}_lipsync.mp4")
     t0 = time.time()
     try:
-        # 1) 检测图（模型绑定检测模型）
-        if do_detect:
-            det_url = cli.upload_file(DETECT_MODEL, img)
-            det = cli.detect(det_url)
-            rep["detect"] = {"_http": det.get("_http"),
-                             "output": det.get("output")}
-            if not bool((det.get("output") or {}).get("check_pass")):
-                return {**rep, "ok": False,
-                        "error": "图片未通过 wan2.2-s2v 规范检测", "detail": det}
-        # 2) 上传生成素材（模型绑定生成模型）
-        img_url = cli.upload_file(GEN_MODEL, img)
-        aud_url = cli.upload_file(GEN_MODEL, aud)
-        rep["imageUrl"], rep["audioUrl"] = img_url, aud_url
-        # 3) 建任务（先查挂起 sidecar 续跑，避免重试重复建任务双扣费）
+        # 先恢复已提交的任务。下载重试不依赖重新上传素材。
         task_sidecar = dst.with_suffix(".task.json")
         tid = ""
         if task_sidecar.is_file():
@@ -335,11 +310,33 @@ def synth(image: str | pathlib.Path, audio: str | pathlib.Path, *,
                     and saved_task.get("taskId")
                     and saved_task.get("image") == str(img)
                     and saved_task.get("audio") == str(aud)
+                    and saved_task.get("resolution", res) == res
+                    and saved_task.get("style", style) == style
                 ):
                     tid = str(saved_task["taskId"])
             except Exception:                                 # noqa: BLE001
                 tid = ""
+        from little_crew.agent import cancellation
+        if cancellation.cancelled():
+            return {**rep, "ok": False, "interrupted": True, "taskId": tid, "error": "已停止"}
         if not tid:
+            from little_crew.models.registry import require_model_execution
+
+            require_model_execution(GEN_MODEL)
+            if do_detect:
+                require_model_execution(DETECT_MODEL)
+                det_url = cli.upload_file(DETECT_MODEL, img)
+                det = cli.detect(det_url)
+                rep["detect"] = {"_http": det.get("_http"),
+                                 "output": det.get("output")}
+                if not bool((det.get("output") or {}).get("check_pass")):
+                    return {**rep, "ok": False,
+                            "error": "图片未通过 wan2.2-s2v 规范检测", "detail": det}
+            img_url = cli.upload_file(GEN_MODEL, img)
+            aud_url = cli.upload_file(GEN_MODEL, aud)
+            rep["imageUrl"], rep["audioUrl"] = img_url, aud_url
+            if cancellation.cancelled():
+                return {**rep, "ok": False, "interrupted": True, "error": "已取消，未提交"}
             task = cli.create_task(img_url, aud_url, resolution=res, style=style)
             rep["createTaskHttp"] = task.get("_http")
             tid = str(((task.get("output") or {}).get("task_id")) or "")
@@ -349,18 +346,20 @@ def synth(image: str | pathlib.Path, audio: str | pathlib.Path, *,
             try:
                 task_sidecar.parent.mkdir(parents=True, exist_ok=True)
                 task_sidecar.write_text(
-                    json.dumps({"taskId": tid, "image": str(img), "audio": str(aud)}, ensure_ascii=False),
+                    json.dumps({"taskId": tid, "image": str(img), "audio": str(aud),
+                                "resolution": res, "style": style}, ensure_ascii=False),
                     encoding="utf-8",
                 )
             except OSError as io_err:
                 sys.stderr.write(f"[lipsync] failed to write task sidecar: {io_err}\n")
         rep["taskId"] = tid
-        # 4) 轮询
         done = cli.poll(tid, timeout_s=timeout_s, interval_s=poll_s,
                         on_progress=on_progress)
         status = str((done.get("output") or {}).get("task_status") or "").upper()
         rep["taskStatus"] = status
-        if status in ("SUCCEEDED", "FAILED", "CANCELED"):
+        if done.get("interrupted"):
+            return {**rep, "ok": False, "interrupted": True, "error": done["error"]}
+        if status in ("FAILED", "CANCELED", "CANCELLED"):
             task_sidecar.unlink(missing_ok=True)
         if status != "SUCCEEDED":
             return {**rep, "ok": False,
@@ -371,7 +370,6 @@ def synth(image: str | pathlib.Path, audio: str | pathlib.Path, *,
         if not video_url:
             return {**rep, "ok": False, "error": "结果里没有 video_url",
                     "detail": done}
-        # 5) 下载
         dl = cli.download(video_url, dst)
         if not dl.get("ok"):
             return {**rep, "ok": False, "error": "下载失败", "detail": dl}
@@ -381,6 +379,10 @@ def synth(image: str | pathlib.Path, audio: str | pathlib.Path, *,
                     "usage": usage, "videoUrl": video_url,
                     "seconds": round(time.time() - t0, 1),
                     "costCny": estimate_cost_cny(secs, res)})
+        try:
+            task_sidecar.unlink(missing_ok=True)
+        except OSError as io_err:
+            sys.stderr.write(f"[lipsync] failed to remove task sidecar: {io_err}\n")
         return rep
     except Exception as exc:                                  # noqa: BLE001
         return {**rep, "ok": False,

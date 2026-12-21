@@ -297,6 +297,7 @@ def _articulated_subject(name: str, position, height: float, color, heading: flo
         return obj
 
     root = pivot("Walk path", position)
+    root["lc_subject"] = name
     root.scale = (scale,) * 3
     root.rotation_euler.z = heading
     hips = pivot("Pelvis", (0, 0, .85), root)
@@ -424,6 +425,15 @@ def _reconstruction_set(pieces: list[dict], world, right, forward, azimuth: floa
 
 
 def _build_scene(spec: dict) -> dict:
+    steps = build_steps(spec)
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
+def build_steps(spec: dict):
     shot = spec.get("shot", {})
     subs = spec.get("subjects") or []
     fps = int(spec.get("fps", 24))
@@ -472,6 +482,7 @@ def _build_scene(spec: dict) -> dict:
     def world(x, z, elevation=0):
         return camera_plane + fwd * z + right * x + Vector((0, 0, elevation))
 
+    yield "摄影机就绪"
     placed = []
     strides = []
     for index, s in enumerate(subs):
@@ -492,6 +503,7 @@ def _build_scene(spec: dict) -> dict:
                 strides.append(stride)
             _articulated_subject(name, pos, h, color, math.radians(heading) + basis_yaw,
                                  track=track, stride=stride, frames=frames, fps=fps)
+            yield f"角色走位 · {name}"
             placed.append({"who": name, "z": z, "x": x})
             continue
         # Build around the ground pivot, then transform every part around it.
@@ -532,9 +544,11 @@ def _build_scene(spec: dict) -> dict:
             continue
         pp = world(sx, sz, float(it.get("elevation_m") or 0))
         prop = _prop(str(it.get("label") or "prop"), pp, sw, sd, sh)
+        prop[0]["lc_prop"] = len(set_out)
         prop[0].rotation_euler.z = math.radians(float(it.get("rotation_deg") or 0))
         if articulated:
             prop[0].color = (.35, .39, .42, 1)
+        yield "布景 · " + str(it.get("label") or "道具")
         set_out.append({"label": it.get("label"), "x": sx, "z": sz,
                         "w": sw, "d": sd, "h": sh})
 

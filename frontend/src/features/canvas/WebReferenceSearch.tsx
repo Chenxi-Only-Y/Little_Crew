@@ -4,6 +4,8 @@ import { Check, ExternalLink, Plus, Search } from "lucide-react";
 import { importWebReference, searchWebReferences, type WebReferenceKind, type WebReferenceResult } from "../../shared/api/client";
 import { Button, Modal } from "../../shared/ui/primitives";
 
+import { webUrl } from "../../shared/webUrl";
+
 export function WebReferenceSearch({ title, onClose, onUse, canAdd }: {
   title: string;
   onClose: () => void;
@@ -59,6 +61,8 @@ export function WebReferenceSearch({ title, onClose, onUse, canAdd }: {
         {results.data.results.length === 0 ? <p className="series-library-empty">没有找到相关资料，可以换一个关键词。</p> :
           <ul className={kind === "image" ? "series-library-grid" : "engine-web-reference-list"}>
             {results.data.results.map(result => {
+              const address = webUrl(result.url);
+              if (!address || (result.image && !webUrl(result.image))) return null;
               const used = added.includes(result.image);
               return <li className="series-library-card" key={result.image || result.url}>
                 {result.image && <a className="series-library-image" href={result.url} target="_blank" rel="noreferrer" aria-label={result.title}>
@@ -68,7 +72,7 @@ export function WebReferenceSearch({ title, onClose, onUse, canAdd }: {
                   <a href={result.url} target="_blank" rel="noreferrer" className="engine-web-reference-source">
                     {result.title}<ExternalLink size={13} aria-hidden="true" />
                   </a>
-                  <small className="series-library-hint">{new URL(result.url).hostname}</small>
+                  <small className="series-library-hint">{address.hostname}</small>
                   {result.description && <p>{result.description}</p>}
                   {result.image && <Button type="button" disabled={used || !canAdd || useImage.isPending} onClick={() => useImage.mutate(result)}>
                     {used ? <Check size={15} /> : <Plus size={15} />}

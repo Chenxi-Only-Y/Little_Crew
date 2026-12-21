@@ -70,13 +70,9 @@ def main() -> int:
     r_lp = CP.resolve(profile="custom", add=["producer"])
     check("B2 ★★★ 选制片主任 -> 自动补齐分镜师（已有）",
           "storyboard_artist" in r_lp["active"], "")
-    # 2026-11-24 职业合并：旧执行 id 不是职位 —— 编制必须拒绝，
-    # 不能让人以为"选白模预演师"还是一份独立编制（它已并入分镜师）。
     r_pv = CP.resolve(profile="custom", add=["previs"])
-    check("B3 ★★ 旧执行 id（previs）不是职位 -> 编制拒绝，核心职位仍在",
-          (not r_pv["ok"])
-          and any("未知职位" in e for e in r_pv["errors"])
-          and {"screenwriter", "storyboard_artist"} <= set(r_pv["active"]),
+    check("B3 ★★ 白模预演师可以独立加入编制",
+          r_pv["ok"] and {"screenwriter", "storyboard_artist", "previs"} <= set(r_pv["active"]),
           str(r_pv["errors"]))
     r_min = CP.resolve(profile="minimal")
     check("B4 ★★★ minimal 的闭包补齐（角色设计/场景设计）也记录在 autoAdded",
@@ -85,21 +81,19 @@ def main() -> int:
 
     print(); print("C. 三预设 + 自定义")
     f = CP.resolve(profile="full")
-    check("C1 ★★★ full = 全部 15 位且 level=full",
-          set(f["active"]) == all_ids and len(f["active"]) == 15
+    check("C1 ★★★ full 覆盖完整的默认名册",
+          set(f["active"]) == all_ids
           and f["level"] == "full"
           and not f["unverified"], f"{len(f['active'])}/{f['level']}")
     s = CP.resolve(profile="standard")
-    check("C2 ★★★ standard 带审片（场记=审片的一部分）与后期（验证级别 reduced，因为缺合规）",
-          {"review_board", "post_production"} <= set(s["active"])
-          and "continuity_supervisor" not in set(s["active"])
+    check("C2 ★★★ standard 带独立审片、场记和后期",
+          {"review_board", "post_production", "continuity_supervisor"} <= set(s["active"])
           and s["verification"] == {"reviewed": True, "qualityChecked": True,
                                     "complianceAudited": False}
           and s["level"] == "reduced", s["level"])
     check("C3 ★★★ minimal 明确是 draft 级别（未审/未质检/未合规）",
           m["level"] == "draft"
-          and {"review_board", "compliance_officer"} <= set(m["unverified"])
-          and "continuity_supervisor" not in set(m["unverified"]),
+          and {"review_board", "continuity_supervisor", "compliance_officer"} <= set(m["unverified"]),
           str(m["unverified"]))
     c1 = CP.resolve(profile="custom", add=["producer"])
     check("C4 ★★ custom = 核心 + 指定职位 + 闭包",
@@ -107,8 +101,8 @@ def main() -> int:
           str(c1["active"]))
 
     print(); print("D. 跳过 ≠ 通过（验证口径）")
-    check("D1 ★★★ 未验证项逐一列出（审片+质检=同一个职位、合规）",
-          set(m["unverified"]) == {"review_board", "compliance_officer"}
+    check("D1 ★★★ 审片、质检与合规的未验证项逐一列出",
+          set(m["unverified"]) == {"review_board", "continuity_supervisor", "compliance_officer"}
           and m["verification"] == {"reviewed": False, "qualityChecked": False,
                                     "complianceAudited": False},
           str(m["unverified"]))
@@ -122,15 +116,13 @@ def main() -> int:
     print(); print("E. 应用（裁掉未启用）")
     stubs = {"screenwriter": object(), "storyboard_artist": object(),
              "compliance_officer": object(), "gaffer": object(),
-             # 隐藏 provider：按合并后的职位裁剪（分镜在 -> previs 桩保留；
-             # 后期/审片不在 minimal -> 封面/场记桩移除）。
              "previs": object(), "cover_designer": object(),
              "continuity_supervisor": object()}
     rm = CP.apply_to_stubs(stubs, m)
-    check("E1 ★★★ apply_to_stubs 真的移除未启用职位（隐藏 provider 按合并职位裁）",
-          {"gaffer", "compliance_officer", "cover_designer",
+    check("E1 ★★★ apply_to_stubs 分别裁剪独立职位",
+          {"gaffer", "compliance_officer", "cover_designer", "previs",
            "continuity_supervisor"} <= set(rm["removed"])
-          and "previs" in stubs and "cover_designer" not in stubs,
+          and "storyboard_artist" in stubs,
           str(rm["removed"]))
     check("E2 ★★★ 功能开关与编制联动（未选审片 -> vision 功能关；旧 id 回落到合并职位）",
           CP.feature_allowed(m, "review_board") is False
@@ -141,7 +133,7 @@ def main() -> int:
     print(); print("F. 回归：服务端字符串输入 / 移除依赖生产者")
     s1 = CP.resolve(profile="custom", add="gaffer,audio_engineer")
     check("F1 ★★★ 字符串形式 crewAdd 正确解析（服务端 body 可能是字符串）",
-          {"gaffer", "audio_engineer"} <= set(s1["active"]) and s1["ok"],
+          {"gaffer", "dialogue_editor", "composer"} <= set(s1["active"]) and s1["ok"],
           str(s1["active"]))
     s2 = CP.resolve(profile="standard", remove=["scene_designer"])
     check("F2 ★★★ 移除了依赖的生产者 -> 拒绝（不许静默断契约）",

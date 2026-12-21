@@ -212,9 +212,13 @@ class RenderCheckpoint:
 
     def _load(self) -> None:
         if not self.path.is_file():
+            if any(self.root.glob("checkpoint.broken.*")):
+                self.load_error = "上次检查点已隔离，请先核对供应商任务"
             return
         try:
             blob = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(blob, dict) or not isinstance(blob.get("records"), list):
+                raise ValueError("无效的检查点记录")
         except (OSError, ValueError):
             # 账本损坏 → **不静默当空账本**。
             #
@@ -302,6 +306,20 @@ class RenderCheckpoint:
         self._flush()
         return r
 
+    def claim_http_submission(self, job_id: str, key: str, *, engine: str) -> bool:
+        """Persist an uncertain submission before sending a request that could be billed."""
+        with self._lock:
+            if self.load_error:
+                raise ValueError(self.load_error)
+            prior = self._records.get(job_id)
+            if prior and prior.idempotency_key == key and prior.state.needs_reconcile:
+                return False
+            record = self.begin(job_id, key, fingerprint=key, extra={"engine": engine, "httpSubmission": True})
+            record.channel_id = ""
+            record.artifacts = ()
+            self.mark_unknown(job_id, "HTTP 提交结果待核对")
+            return True
+
     def mark_succeeded(self, job_id: str, artifacts: Sequence[str] = ()) -> None:
         r = self._records.get(job_id)
         if r is None:
@@ -375,32 +393,34 @@ class RenderCheckpoint:
         cache: Any = None,
         catalog_hash: str = "",
         rule_version: str = "",
+        job_ids: Sequence[str] | None = None,
     ) -> dict[str, JobState]:
         """向服务端对账在途任务，并把结果落盘。
 
         返回 ``{job_id: 新状态}``。
 
-        **对账不上的在途任务判为 FAILED（可重提），不判 SUCCEEDED。**
-        理由：查不到就是"服务端没有这个任务"，重提是安全的；
-        若错判为已完成，会**静默丢掉一个镜头** —— 那比多跑一次严重得多。
+        有远端任务 ID 的记录按对账结果结算。没有 ID 的在途记录
+        可能是提交后丢失响应，保持 UNKNOWN 等待核对。
         """
-        plan = self.plan()
+        selected = set(job_ids) if job_ids is not None else None
+        records = [r for r in self.plan().reconcile if selected is None or r.job_id in selected]
         by_channel: dict[str, CheckpointRecord] = {
-            r.channel_id: r for r in plan.reconcile if r.channel_id}
+            r.channel_id: r for r in records if r.channel_id}
         out: dict[str, JobState] = {}
 
+        for r in records:
+            if not r.channel_id:
+                reason = r.error or "任务未返回供应商 ID，无法判断是否已受理，请核对供应商记录"
+                self.mark_unknown(r.job_id, reason)
+                out[r.job_id] = JobState.UNKNOWN
         if not by_channel:
-            # 没有 channel_id 的在途任务 —— 提交没成功，可以安全重提
-            for r in plan.reconcile:
-                self.mark_failed(r.job_id, "无 channel_id，视为未提交")
-                out[r.job_id] = JobState.FAILED
             return out
 
         try:
             found = channel.reconcile(list(by_channel))
         except Exception as exc:                              # noqa: BLE001
             # 对账本身失败 —— **不能猜**。保持 SUBMITTED，等下次再对。
-            for r in plan.reconcile:
+            for r in by_channel.values():
                 r.error = f"对账失败：{type(exc).__name__}: {exc}"
             self._flush()
             return out
@@ -408,8 +428,12 @@ class RenderCheckpoint:
         for cid, r in by_channel.items():
             h = found.get(cid)
             if h is None:
-                self.mark_failed(r.job_id, "服务端无此任务，视为未提交")
-                out[r.job_id] = JobState.FAILED
+                if r.extra.get("httpSubmission"):
+                    self.mark_unknown(r.job_id, "服务端未找到该任务，无法确认是否已计费，请核对供应商记录")
+                    out[r.job_id] = JobState.UNKNOWN
+                else:
+                    self.mark_failed(r.job_id, "服务端无此任务，视为未提交")
+                    out[r.job_id] = JobState.FAILED
                 continue
             status = str(getattr(getattr(h, "status", None), "value", ""))
             if status == "succeeded":
@@ -449,8 +473,8 @@ class RenderCheckpoint:
                         continue
                 self.mark_succeeded(r.job_id, arts)
                 out[r.job_id] = JobState.SUCCEEDED
-            elif status == "failed":
-                self.mark_failed(r.job_id, "服务端报告失败")
+            elif status in {"failed", "cancelled"}:
+                self.mark_failed(r.job_id, "服务端报告任务取消" if status == "cancelled" else "服务端报告失败")
                 out[r.job_id] = JobState.FAILED
             else:
                 # 还在跑 —— 保持 SUBMITTED，下次再对
@@ -458,10 +482,6 @@ class RenderCheckpoint:
                 self._flush()
                 out[r.job_id] = JobState.SUBMITTED
 
-        for r in plan.reconcile:
-            if r.job_id not in out and not r.channel_id:
-                self.mark_failed(r.job_id, "无 channel_id，视为未提交")
-                out[r.job_id] = JobState.FAILED
         return out
 
     # ---- 可观测性 ------------------------------------------------------

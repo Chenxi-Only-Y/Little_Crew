@@ -292,6 +292,52 @@ def _pick(options: Sequence[str], digest: str, slot: int) -> str:
     return options[int(chunk, 16) % len(options)]
 
 
+def explicit_appearance(name: str, text: str, cast=()) -> dict[str, str]:
+    """Read a named costume description only up to the next character or sentence."""
+    import re
+    if not name or not text:
+        return {}
+    colors = r"(?:米白|深蓝|浅蓝|墨绿|深灰|浅灰|银白|黑|白|红|蓝|米|紫|粉|橙|黄|灰|棕|绿|金|银|褐)色?"
+    hair = re.compile(rf"({colors})?((?:齐耳|齐肩|及腰|披肩|利落|微卷)?(?:短发|长发|短直发|长直发|直长发|长卷发|卷发|高马尾|低马尾|双马尾|盘发))")
+    clothes = re.compile(rf"{colors}(?:长袖|短袖|连帽|宽松|修身|牛仔|格纹|针织|棉麻|长款|短款|防水|防风)*"
+                         r"(?:外套|风衣|卫衣|大衣|毛衣|衬衫|上衣|夹克|连衣裙|围裙|长裙|短裙|长裤|短裤|裤子|球鞋|皮鞋|靴子|T恤)")
+    eyewear = re.compile(rf"(?:{colors})?(?:金丝|银丝|细边|金属|无框|半框|圆框|方框|黑框|细框|圆形|方形)*眼镜")
+    scarf = re.compile(rf"{colors}(?:针织|羊毛|格纹)?围巾")
+    adult = re.compile(r"成年(?P<gender>女[孩性子]?|男[孩性子]?)(?:[\u4e00-\u9fff]{0,6}(?:师|员|工|家|生|手|长|者|人))?$")
+    locked = {}
+    for match in re.finditer(re.escape(name) + r"[（(，,：:\s穿身留黑白红戴着]", text):
+        start = match.start() + len(name)
+        clause = re.split(r"[。；\n！？）)]", text[start:start + 96])[0]
+        for other in cast:
+            if other != name and other:
+                clause = clause.split(other, 1)[0]
+        clause = re.split(r"不穿|不要|避免|不能|并非|脱下|不是|而非|禁止", clause)[0]
+        if h := hair.search(clause):
+            if h[1]:
+                locked.setdefault("hair_color", h[1])
+            locked.setdefault("hair_style", h[2])
+        garments = list(dict.fromkeys(clothes.findall(clause)))
+        if garments:
+            locked.setdefault("outfit", "、".join(garments[:5]))
+            locked["outfit_accent"] = ""
+        if accessory := scarf.search(clause):
+            if not re.search(r"(?:不戴|未戴|没戴|摘下|取下|解下|没有|不系)$", clause[:accessory.start()]):
+                locked["outfit_accent"] = accessory[0]
+        for glasses in eyewear.finditer(clause):
+            if not re.search(r"(?:没|没有|未|不|别)(?:佩?戴|戴着|戴上)|摘下|摘掉|取下|除去", clause[:glasses.start()][-5:]):
+                locked["signature"] = glasses[0]
+                break
+        prefix = text[max(0, match.start()-12):match.start()]
+        person = adult.search(prefix)
+        if person and not any(other and other != name and other in person[0] for other in cast):
+            locked.update(age_band="成年", gender="女性" if person["gender"].startswith("女") else "男性")
+        if locked:
+            locked.setdefault("signature", "")
+            if locked.keys() - {"age_band", "gender", "signature"} or locked["signature"]:
+                break
+    return locked
+
+
 def design_appearance(name: str, *, story_seed: str = "") -> Appearance:
     """由角色名与故事种子**确定性地**导出一套外观。
 
@@ -521,7 +567,8 @@ class CharacterDesignerRules:
     overrides: Mapping[str, Mapping[str, str]] = {}
 
     def __init__(self, *, overrides: Mapping[str, Mapping[str, str]] | None = None,
-                 seed: str = "") -> None:
+                 seed: str = "", brief: str = "") -> None:
+        self.brief = brief
         self.overrides = dict(overrides or {})
         self.seed = seed
 
@@ -538,7 +585,7 @@ class CharacterDesignerRules:
         于是"同一份剧本"总是得到同一批角色，而"改过的剧本"会重新设计。
         **这正是缓存想要的行为。**
         """
-        from little_crew.agent.roles.script_rules import _characters_of, _parse_scenes
+        from little_crew.agent.roles.script_rules import _characters_of, _parse_scenes, nonvisual_label
 
         text = script_text(source)
         if not seed:
@@ -552,6 +599,8 @@ class CharacterDesignerRules:
         for sc in scenes:
             sc_id = str(sc.get("sceneId") or sc.get("id") or "")
             for nm in _characters_of(sc):
+                if nonvisual_label(nm):
+                    continue
                 found.setdefault(nm, [])
                 if sc_id and sc_id not in found[nm]:
                     found[nm].append(sc_id)
@@ -559,6 +608,9 @@ class CharacterDesignerRules:
         sheets: list[CharacterSheet] = []
         for name, scene_ids in found.items():
             appearance = design_appearance(name, story_seed=seed)
+            locked = {**explicit_appearance(name, text, found), **explicit_appearance(name, self.brief, found)}
+            if locked:
+                appearance = Appearance(**{**appearance.as_dict(), **locked})
             overridden: list[str] = []
             ov = self.overrides.get(name) or {}
             if ov:

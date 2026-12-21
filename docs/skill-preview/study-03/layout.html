@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>半边雨　｜　小剧组场面调度研究 03</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#1b2525;background:#f7f6f1;font:16px/1.8 system-ui,"Microsoft YaHei",sans-serif}main,header,footer{width:min(1110px,92%);margin:auto}
+h1,h2,h3,p,figure{margin:0}a{color:#176d66;text-underline-offset:4px}a:hover{text-decoration-thickness:2px}header,nav,.opts,footer,summary,.caption{display:flex;gap:18px;align-items:center;flex-wrap:wrap}nav{gap:24px}
+header,footer,.caption{justify-content:space-between}header{padding:22px 0;border-bottom:1px solid #c4c8c1}header a,.opts a,.caption a{text-decoration:none;color:inherit}
+nav a{font-size:14px}section{padding:44px 0;border-bottom:1px solid #ced3ca}h1{font-size:clamp(36px,5vw,65px);line-height:1.25;letter-spacing:-.04em}h2{font-size:clamp(26px,3vw,37px);line-height:1.44;letter-spacing:-.03em}
+h3{margin:28px 0 6px;font-size:19px}.sub{color:#435653;max-width:780px;margin:12px 0 24px}.k{font:600 13px/2 ui-monospace,Consolas,monospace;color:#246c63;letter-spacing:.07em;margin-bottom:10px}small,footer{font-size:14px;color:#53635f}
+video{width:100%;aspect-ratio:2;display:block;background:#13262d;border-radius:10px}button,.stage label{font:inherit;cursor:pointer;border:0;color:inherit;background:#e5e8e2;border-radius:32px;padding:6px 17px}
+button[aria-pressed=true],.stage input:checked+label{background:#184941;color:#fff}.caption{margin:16px 0 28px}.opts{gap:6px}.opts button{font-size:15px;font-weight:600}#sync{margin-left:10px;font:inherit;background:transparent;color:#185851;border:1px solid #abbab4}
+.opts a{margin-left:10px;font-size:14px}article{padding:0 0 26px;max-width:900px;overflow-x:auto}article p,article ul,article ol{margin:10px 0 16px}article h2{font-size:22px;margin:30px 0 10px}article h3{font-size:18px}article li{margin-bottom:8px}
+details{border-top:1px solid #cdd1ca}summary{font-size:18px;font-weight:600;cursor:pointer;list-style:none;padding:16px 0;justify-content:space-between;flex-wrap:nowrap}summary::-webkit-details-marker{display:none}summary:after{content:"＋";color:#206159}details[open]>summary:after{content:"−"}
+table{border-collapse:collapse;font-size:15px;min-width:650px}th,td{padding:12px;text-align:left;border-bottom:1px solid #cbd1ca;vertical-align:top}th{background:#e6eae3}td:first-child{width:20%}
+.grid,.doors,.compare,.pair{display:grid;gap:18px}.grid{grid-template-columns:1.15fr 1fr;gap:40px;align-items:center}.doors{grid-template-columns:3.15fr repeat(3,1fr);margin:24px 0}.compare{grid-template-columns:repeat(3,1fr);margin:25px 0}.pair{grid-template-columns:repeat(2,1fr);display:none;margin-top:12px}.pair figure p{font-size:14px;margin:10px 0}.pair svg,.doors svg{display:block;width:100%;border-radius:7px}.pair svg{margin-top:8px}
+img{width:100%;border-radius:6px;display:block}figcaption{margin-top:7px;font-weight:600}.stage{position:relative}.stage input{position:absolute;opacity:0;width:1px;height:1px}.stage label{display:inline-block;font:15px/1.6 monospace;margin:3px 3px 3px 0}.stage input:focus-visible+label{outline:3px solid #b07632}
+#f0:checked~.frame0,#f1:checked~.frame1,#f2:checked~.frame2,#f3:checked~.frame3,#f4:checked~.frame4{display:grid}
+.note{font-size:15px;color:#485955}.grid p+p{margin-top:14px}footer{padding:22px 0 44px}code{word-break:break-all}#film{max-width:950px;margin:auto}
+@media(max-width:850px){.grid{grid-template-columns:1fr}.doors{grid-template-columns:repeat(3,1fr)}.doors figure:first-child{grid-column:1/-1}.caption{margin:12px 0}.compare{grid-template-columns:1fr}.doors, .pair{gap:10px}}
+@media(max-width:540px){nav{gap:12px}section{padding:28px 0}summary{font-size:16px}.stage label{padding:5px 10px;font-size:13px}.opts button{padding:5px 13px}.pair figure p{font-size:13px}#sync{margin-left:3px}.doors small{font-size:13px}}
+</style>
+<header><strong>小剧组　/　场面调度</strong><nav><a href="#watch">试剪</a><a href="#stage">站位</a><a href="#door">画幅</a><a href="#read">研究</a><a href="#draft">技能</a></nav></header>
+<main>
+<section id="watch">
+<div class="k">03　/　导演研究　　审阅稿</div>
+<h1>半边雨</h1>
+<p class="sub">同一场告别，四种处理。先挑一版看完，再想想，同行人走后，她做了什么？</p>
+<div id="film">
+<video controls playsinline preload="metadata" poster="B24.jpg" src="B.mp4" aria-label="半边雨 B 版，有环境声和两音提示，无对白"></video>
+<div class="caption"><div class="opts" role="group" aria-label="选择试剪版本">
+<button type="button" aria-pressed="false" data-key="A">A</button>
+<button type="button" aria-pressed="true" data-key="B">B</button>
+<button type="button" aria-pressed="false" data-key="C">C</button>
+<button type="button" aria-pressed="false" data-key="D">D</button>
+<button id="sync" type="button">看第 6 秒</button>
+</div><small aria-live="polite" id="current">B　/　12 秒　·　24 fps　·　原创动态分镜</small></div></div>
+<details><summary>看完再展开　·　每版只动了一处</summary><article>
+<p>以 B 为参照，每次只拿一个版本与它比较。所有片段均使用本地绘制的同一场景和合成声轨，无对白。这里测试的是观众能读到什么，尚未进行观众盲测。</p>
+<div class="compare"><figure><img src="A144.jpg" alt="第六秒近景"><figcaption>A　此刻看脸</figcaption></figure><figure><img src="B144.jpg" alt="第六秒仍向空处倾斜的伞"><figcaption>B　此刻看空位</figcaption></figure><figure><img src="D144.jpg" alt="第六秒伞已向自己收回"><figcaption>D　此刻看伞</figcaption></figure></div>
+<p><b>A 与 B　切点。</b> A 在 5 秒切近景，B 在 7 秒切。哪一版让你更早注意到伞还为另一个人留着位置？切得早能看见脸，也可能错过一次仍在继续的照顾。</p>
+<p><b>B 与 C　听觉。</b> 同一段画面，提示音从 7.50 秒移到 8.75 秒。她在约 8 秒抬眼。你听成了她在回应声音，还是先有期待？关掉声音复看，画面逐帧一致。</p>
+<p><b>B 与 D　身体。</b> 伞往自己一侧收回的动作在 B 从 9.4 秒开始，D 提前到 3.85 秒开始。人物的表情节拍没变。留意哪一版里手的动作先于脸作出选择。</p>
+<p>可单独打开 <a href="A.mp4">A 版</a>　<a href="B.mp4">B 版</a>　<a href="C.mp4">C 版</a>　<a href="D.mp4">D 版</a>。切换版本时保留当前时间并暂停。播放完毕再切换会回到开头。</p></article></details>
+</section>
+<section class="grid" id="stage">
+<div><div class="k">01　/　地面走位</div><h2>同一根柱子，谁先看到谁？</h2>
+<p class="sub">《雨廊》交锋前的两秒练习。人物路线固定，分别从两个机位看过去。选择时间，比较机位到贺川的橙线和两人之间的浅色虚线。</p>
+<p>在 0.5 秒，A 机位已能望见贺川，沈青还被柱子挡着。B 机位与沈青的视线在 0.75 秒同时与柱相切，之后才通。两个构图中沈青始终在左。</p>
+<p class="note">每格 1 米。扇面表示水平视角。模型只检查地面点位，未给人物假定视线方向或辨认能力。脚步声也可能先传来。</p></div>
+<div class="stage" role="group" aria-label="切换雨廊时刻">FLOOR_PANELS</div>
+</section>
+<section id="door">
+<div class="k">02　/　机位与画幅</div><h2>眼睛在画框里，也可能被门挡住</h2>
+<p class="sub">《门边》递信前。青色人物靠近摄影机，红色人物站在门内。五个标记点分别是两人的眼睛、手和信封中心。看右侧门框与远处人物的关系。</p>
+<div class="doors">DOOR_PANELS</div>
+<p class="note">横屏 16∶9，后三幅 9∶16。站位和建筑尺寸固定。机位直退后视线穿过门洞前沿，却碰到有厚度的右框。改机位可保住关键点，同时允许外肘和脚被自然遮住。人体轮廓仅为示意，标记点数只用来排查几何问题。</p></section>
+<section id="read"><div class="k">03　/　导演手记</div><h2>先排一场戏</h2><p class="sub">从空间、表演、声音到整集节奏。例子是试拍选择，展开可查阅依据与适用条件。</p>READINGS</section>
+<section id="draft"><div class="k">04　/　审阅</div><h2>十三份创作技能</h2><p class="sub">仅展示拟议分工，尚未分配。保留原文的自由创作跳过这组技能。涉及已有素材、真实收费与交付的操作，继续遵守原有授权边界。</p>SKILLS_HERE</section>
+</main>
+<footer>Little Crew　·　2026.12.17　/　离线研究<a href="#watch">回到试剪</a></footer>
+<script>
+const v=document.querySelector('video'), buttons=document.querySelectorAll('[data-key]');
+let seekTo=0;
+const seek=t=>{seekTo=t;if(v.readyState>=1)v.currentTime=t};
+v.addEventListener('loadedmetadata',()=>{if(seekTo>0)v.currentTime=seekTo});
+document.querySelector('#sync').onclick=()=>{v.pause();seek(6)};
+buttons.forEach(btn=>btn.onclick=()=>{
+ if(btn.getAttribute('aria-pressed')==='true')return;
+ seekTo=v.ended?0:(v.readyState?v.currentTime:seekTo);
+ v.pause();
+ const key=btn.dataset.key;
+ buttons.forEach(el=>el.setAttribute('aria-pressed',el===btn?'true':'false'));
+ v.setAttribute('aria-label','半边雨 '+key+' 版，有环境声和两音提示，无对白');
+ document.querySelector('#current').textContent=key+'　/　12 秒　·　24 fps　·　原创动态分镜';
+ v.src=key+'.mp4';
+ v.load();
+});
+</script>
+</html>

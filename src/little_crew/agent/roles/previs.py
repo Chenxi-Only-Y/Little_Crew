@@ -5,8 +5,8 @@
 | 参数 | 谁定 |
 |---|---|
 | `shot_size` / `duration_sec` / `camera_movement` | **分镜师**（已有），这里只搬 |
-| `lens_mm` | **查表**（景别→镜头，摄影常识，不需要判断） |
-| **`azimuth_deg` / `angle_deg`** | **本职位判断** —— 在哪一侧、多高 |
+| `lens_mm` | 沿用分镜焦距，缺失时按景别查表 |
+| **`azimuth_deg` / `angle_deg`** | 依据分镜视点与俯仰安排方位和高度 |
 | **`subjects` 的 `x` / `z`** | **本职位判断** —— 谁在左、谁更近 |
 | **`reason`** | **本职位必须给** —— 一句可被人反驳的空间理由 |
 
@@ -35,15 +35,18 @@ from __future__ import annotations
 import math
 from typing import Any, Callable, Mapping, Sequence
 
-from little_crew.agent.llm import LLMError, LlmClient
+from little_crew.agent.llm import LLMError, LlmClient, role_output
 from little_crew.agent.protocol import Budget, CallEnvelope, CallResult
 from little_crew.agent.previs_layout import (
     SHOT_COVER,
     Verdict,
     validate_layout,
 )
-from little_crew.agent.crew_spec import AgentSpec, Department, ExecutionKind, Stage
+from little_crew.agent.previs_slot import SPEC
+from little_crew.agent.previs_motion import MotionValidator
 from little_crew.agent.shot_direction import PREVIS_RULES
+from little_crew.agent.shot_staging import opening_cue
+from little_crew.ir.shot_lexicon import angle_prompt, camera_pitch
 
 __all__ = [
     "LENS_BY_SIZE",
@@ -60,8 +63,23 @@ LENS_BY_SIZE: dict[str, int] = {
 _SYSTEM = (
     "你是一位预演师，负责把分镜的**空间关系**定下来，供白模渲染。"
     "景别、运镜、时长已由分镜师决定，你**不改它们**。"
-    "你决定的是：机位从哪个方位、多高看过去，人物站在画面的左右与远近。"
+    "沿用分镜已指定的焦距和俯仰，补充未定的方位与站位。"
 )
+
+
+def _optics(shot, size):
+    lens = _f(shot.get("lensMm") or shot.get("lens_mm"), 0)
+    if not 8 <= lens <= 300:
+        lens = LENS_BY_SIZE.get(size, 50)
+    angle = shot.get("cameraAngle") or shot.get("camera_angle")
+    direction = shot.get("direction")
+    pitch = camera_pitch(angle, direction)
+    degrees = _f(shot.get("angleDeg"), 0)
+    # Storyboard angles are magnitudes. The editable previs uses signed tilt up to 80°.
+    magnitude = min(80, degrees) if degrees > 0 else 20
+    tilt = {"high_angle": magnitude, "low_angle": -magnitude, "bird_eye": 80,
+            "worm_eye": -60, "eye_level": 0}.get(pitch)
+    return lens, angle_prompt(angle, "zh", direction=direction), tilt
 
 
 class PrevisAgentLlm:
@@ -90,13 +108,13 @@ class PrevisAgentLlm:
     def _render(self, shot: Mapping[str, Any], *,
                 fixes: Sequence[str] = ()) -> tuple[str, str]:
         size = str(shot.get("shot_size") or shot.get("shotSize") or "medium")
-        lens = LENS_BY_SIZE.get(size, 50)
+        lens, view, tilt = _optics(shot, size)
         cast = "、".join(str(c) for c in (shot.get("characters") or ())) or "（未标）"
-        desc = str(shot.get("action") or shot.get("description") or "")[:200]
+        desc = str(shot.get("description") or shot.get("action") or "")[:200]
         prompt = (
             f"## 镜头\n"
             f"  shotId: {shot.get('shot_id') or shot.get('shotId')}\n"
-            f"  景别: {size}（焦距已定 **{lens}mm**，不要改）\n"
+            f"  景别: {size}（焦距已定 **{lens:g}mm**，不要改）\n"
             f"  运镜: {shot.get('camera_movement') or shot.get('cameraMovement')}\n"
             f"  时长: {shot.get('duration_sec') or shot.get('durationSec')} 秒\n"
             f"  出场人物: {cast}\n"
@@ -124,8 +142,14 @@ class PrevisAgentLlm:
             "**不要凭空添家具**；没有就留空数组\n"
             "  · **不要改景别、不要改运镜、不要改时长**"
         )
+        if view:
+            prompt += f"\n分镜视点：{view}"
+        if tilt is not None:
+            prompt += f"\n白模俯仰沿用分镜 angle_deg={tilt:g}"
         if start_state := (shot.get("direction") or {}).get("startState"):
             prompt += f"\n\n已确定的镜头起始状态：{start_state}"
+        if blocking := opening_cue({**shot, "shotSize": size}):
+            prompt += f"\n分镜开场调度（按相机画面投影，沿用已有主体）：{blocking}"
         if fixes:
             prompt += ("\n## ⚠️ 上一次没通过校验，必须修正\n"
                        + "\n".join(f"  - {f}" for f in fixes) + "\n")
@@ -141,7 +165,7 @@ class PrevisAgentLlm:
             prompt, system = self._render(shot, fixes=fixes)
             try:
                 data = self.client.chat_json(prompt, system=system,
-                                             what="空间布局")
+                                             what="空间布局", **role_output(self.client, 16384))
             except LLMError as e:
                 return {"shotId": shot.get("shot_id") or shot.get("shotId"),
                         "verdict": Verdict.ESCALATE.value,
@@ -203,9 +227,10 @@ def normalize_layout(shot: Mapping[str, Any],
     """把模型输出拼成校验器要的形状。
 
     **景别/运镜/时长从分镜搬，不从模型拿** —— 那是分镜师的职权；
-    `lens_mm` 按景别查表，不让模型猜。
+    沿用分镜焦距与俯仰，未指定的机位由预演师补充。
     """
     size = str(shot.get("shot_size") or shot.get("shotSize") or "medium")
+    lens, _, tilt = _optics(shot, size)
     subs: list[dict[str, Any]] = []
     for s in (data.get("subjects") or ()):
         if not isinstance(s, Mapping):
@@ -221,9 +246,9 @@ def normalize_layout(shot: Mapping[str, Any],
         "shotId": str(shot.get("shot_id") or shot.get("shotId") or ""),
         "shot": {
             "shot_size": size,
-            "lens_mm": float(LENS_BY_SIZE.get(size, 50)),
+            "lens_mm": float(lens),
             "azimuth_deg": _f(data.get("azimuth_deg"), 0.0),
-            "angle_deg": _f(data.get("angle_deg"), 0.0),
+            "angle_deg": float(tilt) if tilt is not None else _f(data.get("angle_deg"), 0.0),
             "duration_sec": _f(shot.get("duration_sec")
                                or shot.get("durationSec"), 3.0),
             "camera_movement": str(shot.get("camera_movement")
@@ -265,10 +290,9 @@ def _f(v: Any, default: float) -> float:
         return default
 
 
-class PrevisReconstructionAgent:
+class PrevisReconstructionAgent(MotionValidator):
     """Convert time-stamped screen observations into an editable previs layout."""
 
-    _actions = {"stand", "walk", "run"}
     _colors = ((0.09, 0.28, 0.65), (0.66, 0.13, 0.10), (0.21, 0.46, 0.29),
                (0.34, 0.40, 0.47), (0.39, 0.43, 0.48))
 
@@ -326,100 +350,5 @@ class PrevisReconstructionAgent:
         if "aimHeight" in observed:
             layout["motion"]["aimHeight"] = cls._number(observed["aimHeight"], .2, 5, "机位瞄准高度")
         return layout
-
-    @classmethod
-    def _pieces(cls, pieces: Sequence[Mapping[str, Any]]) -> list[dict]:
-        if not isinstance(pieces, (tuple, list)) or len(pieces) > 24:
-            raise ValueError("布景构件须为至多 24 项的列表")
-        result = []
-        for entry in pieces:
-            if not isinstance(entry, Mapping):
-                raise ValueError("布景构件须为对象")
-            kind = entry["kind"]
-            if kind not in {"rail", "doorway", "skyline"}:
-                raise ValueError(f"不支持的布景构件 {kind!r}")
-            x, z = cls._position([entry["x"], entry["z"]])
-            item = {"kind": kind, "x": x, "z": z}
-            if kind in {"rail", "doorway"}:
-                item["width"] = cls._number(entry["width"], 2 if kind == "doorway" else .25, 40, "布景宽度")
-            if kind == "rail":
-                axis = entry.get("axis", "width")
-                if axis not in {"width", "depth"}:
-                    raise ValueError("栏杆方向无效")
-                item["axis"] = axis
-            if kind == "doorway":
-                item["opening"] = cls._number(entry.get("opening", 0), 0, 130, "开门角度")
-                item["startsOpen"] = bool(entry.get("startsOpen"))
-            result.append(item)
-        return result
-
-    @staticmethod
-    def _number(value: Any, low: float, high: float, label: str) -> float:
-        number = float(value)
-        if not low <= number <= high:
-            raise ValueError(f"{label}须在 {low:g}–{high:g} 之间")
-        return number
-
-    @staticmethod
-    def _position(value: Sequence[float]) -> tuple[float, float]:
-        if not isinstance(value, (list, tuple)) or len(value) != 2:
-            raise ValueError("人物位置须为一对坐标")
-        x, z = map(float, value)
-        if not -60 <= x <= 60 or not 0.1 <= z <= 120:
-            raise ValueError("人物走位超出白模坐标范围")
-        return x, z
-
-    @classmethod
-    def normalize_motion(cls, motion: Any, subjects: Sequence[Mapping[str, Any]]) -> dict:
-        """Validate motion from a saved or edited layout before sending it to Blender."""
-        if not isinstance(motion, Mapping):
-            raise ValueError("白模动作参数须为对象")
-        tracks = motion.get("tracks", [])
-        if not isinstance(tracks, list) or len(tracks) > 32:
-            raise ValueError("每镜最多支持 32 条角色动作轨迹")
-        names = {subject["who"] for subject in subjects}
-        result: dict[str, Any] = {"tracks": [], "follow": bool(motion.get("follow"))}
-        seen = set()
-        try:
-            for track in tracks:
-                if not isinstance(track, Mapping) or not isinstance(track.get("who"), str):
-                    raise ValueError("角色动作轨迹须填写角色名")
-                who = track["who"]
-                if who not in names:
-                    continue
-                action, reach = track.get("action", "stand"), track.get("reach")
-                if action not in cls._actions or reach not in {None, "left", "right"} or who in seen:
-                    raise ValueError(f"{who} 的动作、伸手方向或轨迹数量无效")
-                end_x, end_z = cls._position([track["endX"], track["endZ"]])
-                normalized = {"who": who, "action": action, "reach": reach, "endX": end_x, "endZ": end_z,
-                              "heading": cls._number(track.get("heading", 180), -360, 360, "角色朝向"),
-                              "turn": cls._number(track.get("turn", 0), -180, 180, "角色转幅"),
-                              "delay": cls._number(track.get("delay", 0), 0, 30, "走位延迟")}
-                if "color" in track:
-                    color = track["color"]
-                    if not isinstance(color, (tuple, list)) or len(color) != 3:
-                        raise ValueError("角色颜色须提供三个通道")
-                    normalized["color"] = [cls._number(channel, 0, 1, "角色颜色") for channel in color]
-                seen.add(who)
-                result["tracks"].append(normalized)
-            result["setPieces"] = cls._pieces(motion.get("setPieces", []))
-            if "aimHeight" in motion:
-                result["aimHeight"] = cls._number(motion["aimHeight"], .2, 5, "机位瞄准高度")
-        except (KeyError, TypeError) as exc:
-            raise ValueError("白模动作或布景参数无效") from exc
-        return result
-
-
-SPEC = AgentSpec(
-    agent_id="previs",
-    crew_title="白模预演师",
-    crew_title_en="Previs Artist",
-    department=Department.CAMERA,
-    stage=Stage.SCRIPT,
-    execution=ExecutionKind.TEXT_LLM,
-    capabilities=("previs.layouts",),
-    produces=("previs.layouts",),
-    requires=("shot.list", "script.final"),
-)
 
 IMPLEMENTATIONS = {"llm": PrevisAgentLlm, "reconstruct": PrevisReconstructionAgent}

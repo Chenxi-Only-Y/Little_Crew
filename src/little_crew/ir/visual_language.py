@@ -37,6 +37,7 @@ COLOR_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 STYLE_PRESETS: dict[str, dict[str, str]] = {
+    "guoman_3d": {"label": "3D 半写实国漫", "prompt": "3D 半写实国漫，东方人物造型，细腻皮肤与织物质感，电影级立体光影"},
     "game_cg": {"label": "次世代游戏CG", "prompt": "next-gen game CG, high-poly 3D, realistic fabric, cinematic lighting, 8K"},
     "anime_3d": {"label": "二次元三维漫剧", "prompt": "3D anime render, soft cartoon materials, stylized hair, rim light"},
     "live_action": {"label": "影视真人写实", "prompt": "photorealistic live action, natural skin texture, realistic lens"},

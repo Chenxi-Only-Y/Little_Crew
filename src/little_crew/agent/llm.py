@@ -131,6 +131,20 @@ def collect_episode_usage():
         _RUN_USAGE.reset(token)
 
 
+@contextmanager
+def collect_node_usage():
+    """Keep parallel canvas calls separate; retain an enclosing episode ledger."""
+    parent = _RUN_USAGE.get()
+    rows = []
+    token = _RUN_USAGE.set(rows)
+    try:
+        yield rows
+    finally:
+        _RUN_USAGE.reset(token)
+        if parent is not None:
+            parent.extend(rows)
+
+
 def map_with_usage(executor, function, items):
     """让每个工作线程继承当前任务的用量账本。"""
     futures = [executor.submit(copy_context().run, function, item) for item in items]
@@ -150,6 +164,11 @@ def note_usage(model: str, usage: Mapping[str, Any], kind: str = "llm") -> None:
             "cached": int(usage.get("prompt_cache_hit_tokens")
                           or usage.get("cached_tokens") or 0),
         }
+        amount = usage.get("cost_cny", usage.get("costCny"))
+        if amount is None and usage.get("currency") in ("CNY", "RMB"):
+            amount = usage.get("cost")
+        if type(amount) in (int, float) and 0 <= amount < float("inf"):
+            row["costCny"] = amount
         scope = _RUN_USAGE.get()
         if scope is not None:
             scope.append(row)
@@ -338,6 +357,11 @@ def extract_json(text: str, *, what: str = "输出") -> dict[str, Any]:
 MAX_OUTPUT_TOKENS = 8192
 
 
+def role_output(client: Any, tokens: int) -> dict[str, int]:
+    """Pass per-call defaults without mutating a shared client or requiring custom clients to support them."""
+    return {"output_tokens": tokens} if isinstance(client, LlmClient) else {}
+
+
 class LlmClient:
     """按注册表条目调用 LLM。**同步、无重试、零依赖**。
 
@@ -417,12 +441,27 @@ class LlmClient:
 
     # ---- 调用 ----------------------------------------------------------
 
+    def require_license(self, *, vision: bool = False) -> None:
+        from little_crew.models.routing import ModelRouteError, route_execution
+        from little_crew.models.spec import BackendKind, TaskKind
+
+        if (not self.spec.backends or self.spec.backends[0].kind is not BackendKind.HTTP
+                or self.spec.task.domain not in {"text", "vlm"}):
+            raise LLMError("no-backend", f"{self.model_id} 没有可用的对话通道")
+        try:
+            must = {"supports_reference_image": True} if vision and self.spec.task != TaskKind.VLM_JUDGE else {}
+            route_execution(self.spec, self.spec.backends[0], self.spec.task, must=must)
+        except ModelRouteError as exc:
+            kind = "license-denied" if exc.stage == "license" else "model-route"
+            raise LLMError(kind, str(exc)) from exc
+
     def chat(self, prompt: str, *, system: str = "",
              temperature: float | None = None,
              top_p: float | None = None,
              timeout_s: int | None = None,
              json_mode: bool = False,
-             reasoning_effort: str | None = None) -> LLMReply:
+             reasoning_effort: str | None = None,
+             output_tokens: int | None = None) -> LLMReply:
         """发一次 chat completion。
 
         `json_mode=True` 时启用厂商的严格 JSON 模式（若该模型声明了
@@ -441,6 +480,7 @@ class LlmClient:
                 f"（进程环境 / 项目外秘密文件 / config/.env）",
             )
 
+        self.require_license()
         backend = self.spec.backends[0]
         # 复用模板渲染 —— 它已处理引号感知、转义、容器序列化，
         # 以及**未替换占位符必须报错**（那个检查救过一次静默失败）。
@@ -468,7 +508,7 @@ class LlmClient:
             "top_p": (1.0 if resolved_top_p is None else resolved_top_p),
             # 输出上限：不设就吃服务商默认值，而默认值会截断长输出
             # （实测：分镜一次写 6~8 场时 JSON 不闭合 / 后几场 0 镜）
-            "max_tokens": self.model_parameters.get("maxTokens", MAX_OUTPUT_TOKENS),
+            "max_tokens": self.model_parameters.get("maxTokens", output_tokens or MAX_OUTPUT_TOKENS),
             "model_name": self.model_id,
         }
 
@@ -491,9 +531,11 @@ class LlmClient:
         except Exception as e:                                  # noqa: BLE001
             raise LLMError("template", f"请求体模板渲染失败: {e}") from e
 
-        self._apply_model_parameters(body, backend.path, reasoning_effort=reasoning_effort)
+        self._apply_model_parameters(body, backend.path, reasoning_effort=reasoning_effort,
+                                     output_tokens=output_tokens)
         url = backend.endpoint.rstrip("/") + backend.path
-        if cancellation.current() is not None:
+        from little_crew.agent.native_text import STRUCTURED
+        if cancellation.current() is not None and getattr(backend, "wire_protocol", "") not in STRUCTURED:
             # P1（2026-12-06）：有取消上下文时改走流式请求 —— 每收到一个
             # chunk 检查一次，取消后立即断开，而不是等整段生成完。
             try:
@@ -539,17 +581,35 @@ class LlmClient:
 
         return reply
 
-    def _apply_model_parameters(self, body: dict, path: str, *, reasoning_effort: str | None = None) -> None:
+    def _apply_model_parameters(self, body: dict, path: str, *, reasoning_effort: str | None = None,
+                                output_tokens: int | None = None) -> None:
         """Apply workbench settings using the selected model's API dialect."""
-        if not path.endswith("/chat/completions"):
+        from little_crew.agent.native_text import STRUCTURED
+        if not path.endswith("/chat/completions") and getattr(self.spec.backends[0], "wire_protocol", "") not in STRUCTURED:
             return
         model = str(body.get("model") or self.model_id).lower()
-        limit = self.model_parameters.get("maxTokens")
+        limit = self.model_parameters.get("maxTokens", output_tokens)
+        if limit is None:
+            limit = body.get("max_completion_tokens", body.get("max_tokens"))
         effort = self.model_parameters.get("reasoningEffort")
         mimo = model == "mimo-v2.6-flash"
         uses_thinking = model in {"deepseek-flash", "deepseek-v4-pro"} or mimo
         uses_enable_thinking = "enable_thinking" in body or model.startswith(("qwen3-vl", "qwen3-max"))
         if limit is not None:
+            capability = getattr(getattr(self, "spec", None), "capability", None)
+            if maximum := getattr(capability, "max_output_tokens", None):
+                limit = min(limit, maximum)
+            if context := getattr(capability, "context_tokens", None):
+                # Reserve input space for short-context models. Do not count embedded media as text.
+                input_bytes = sum(len(m["content"].encode("utf-8")) for m in body.get("messages", ())
+                                  if isinstance(m, dict) and isinstance(m.get("content"), str))
+                if getattr(self,"director_mode",None):
+                    from little_crew.models.token_budget import request_tokens
+                    input_bytes = request_tokens(body.get("messages",[]))
+                available = context - input_bytes - 256
+                if available < min(512, limit):
+                    raise LLMError("context-limit", "按保守估算，当前模型上下文不足，请分批提交或缩短输入。")
+                limit = min(limit, available)
             token_key = "max_completion_tokens" if mimo or "max_completion_tokens" in body else "max_tokens"
             if token_key == "max_completion_tokens":
                 body.pop("max_tokens", None)
@@ -693,6 +753,7 @@ class LlmClient:
                 f"模型 {self.model_id!r} 需要密钥 {envn}，但三处都取不到"
                 f"（进程环境 / 项目外秘密文件 / config/.env）",
             )
+        self.require_license(vision=True)
         backend = (getattr(self.spec, "backends", None) or [None])[0]
         if backend is None:
             raise LLMError("no-backend", f"模型 {self.model_id!r} 没有后端")
@@ -756,23 +817,30 @@ class LlmClient:
                        request=prompt + "|" + image_b64[:64])
         except Exception:                                       # noqa: BLE001
             pass
-        text = str(getattr(reply, "text", "") or "")
-        if not text.strip() and not (json_mode and self.model_parameters):
-            # ⚠️ 实测：`deepseek-flash` 看图时 `content` 可能为空，
-            # 真正的内容在 `reasoning_content` 里（2026-11-08 踩到：
-            # 6 镜里 5 镜报"模型没给 JSON"，其实答案在另一个字段）。
-            try:
-                raw = getattr(reply, "raw", {}) or {}
-                msg = (raw.get("choices") or [{}])[0].get("message") or {}
-                text = str(msg.get("reasoning_content") or "")
-            except Exception:                                   # noqa: BLE001
-                text = ""
-        return text
+        # Only the public answer may supply a verdict. Some gateways split it into text blocks.
+        raw = getattr(reply, "raw", None)
+        choices = raw.get("choices") if isinstance(raw, dict) else None
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            choice = choices[0]
+            message = choice.get("message")
+            if isinstance(message, dict):
+                if json_mode and (message.get("refusal") or choice.get("finish_reason") in ("content_filter", "refusal")):
+                    raise LLMError("content-blocked", "视觉模型未提供审片内容")
+                if json_mode and choice.get("finish_reason") == "length":
+                    raise LLMError("output-limit", "视觉模型回复超过输出上限")
+                blocks = message.get("content")
+                if isinstance(blocks, list):
+                    if any(not isinstance(part, dict) or part.get("type") not in ("text", "output_text")
+                           or not isinstance(part.get("text"), str) for part in blocks):
+                        raise LLMError("bad-response", "无法识别视觉模型的正文格式")
+                    return "".join(part["text"] for part in blocks)
+        return str(getattr(reply, "text", "") or "")
 
     def chat_json(self, prompt: str, *, system: str = "",
                   temperature: float | None = None,
                   what: str = "输出",
                   reasoning_effort: str | None = None,
+                  output_tokens: int | None = None,
                   retry: bool = True) -> dict[str, Any]:
         """`chat` + `extract_json`。**启用严格 JSON 模式**。
 
@@ -783,10 +851,10 @@ class LlmClient:
         """
         hint = "" if "json" in prompt.lower() else "\n\n请以 JSON 格式输出。"
         from little_crew.models.template import extract_path
-        options = {"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}
-
         def once(text: str, *, effort: str | None, temperature: float | None) -> dict[str, Any]:
             extra = {"reasoning_effort": effort} if effort is not None else {}
+            if output_tokens is not None:
+                extra["output_tokens"] = output_tokens
             reply = self.chat(text, system=system, temperature=temperature, json_mode=True, **extra)
             stop = extract_path(reply.raw, "choices.0.finish_reason") or reply.raw.get("stop_reason")
             if stop in ("content_filter", "refusal") or extract_path(reply.raw, "choices.0.message.refusal"):
@@ -822,6 +890,8 @@ class LlmClient:
     def _stream_chat(self, url: str, body: Mapping[str, Any], timeout_s: int) -> LLMReply:
         """SSE 流式请求；每个 chunk 检查取消上下文。"""
         payload = json.dumps({**body, "stream": True}, ensure_ascii=False).encode("utf-8")
+        requested = body.get("max_completion_tokens") or body.get("max_tokens") or MAX_OUTPUT_TOKENS
+        byte_limit = 8 * min(65536, max(MAX_OUTPUT_TOKENS, int(requested)))
         backend = self.spec.backends[0]
         headers = self._auth_headers(backend, accept="text/event-stream")
         insecure = bool(getattr(backend, "insecure_tls", False))
@@ -833,6 +903,7 @@ class LlmClient:
                 raise LLMError("cancelled", "模型调用已被用户取消", retryable=False)
             started = time.perf_counter()
             text = ""
+            received_bytes = 0
             finish = ""
             refusal = ""
             resp_id = ""
@@ -840,6 +911,7 @@ class LlmClient:
             served = ""
             try:
                 req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+                req.native_service = bool(getattr(backend, "wire_protocol", ""))
                 with backend_slot(backend, model):
                     with _net.urlopen(req, timeout=timeout_s, insecure=insecure) as resp:
                         for raw in resp:
@@ -866,15 +938,16 @@ class LlmClient:
                             for choice in packet.get("choices") or []:
                                 delta = choice.get("delta") or {}
                                 part = delta.get("content")
+                                ref_part = delta.get("refusal")
+                                received_bytes += sum(len(s.encode("utf-8")) for s in (part, ref_part) if isinstance(s, str))
+                                if received_bytes > byte_limit:
+                                    raise LLMError("output-limit", "流式模型输出超过允许长度", retryable=False)
                                 if isinstance(part, str):
                                     text += part
-                                ref_part = delta.get("refusal")
                                 if isinstance(ref_part, str):
                                     refusal += ref_part
                                 if choice.get("finish_reason"):
                                     finish = str(choice["finish_reason"])
-                                if text and len(text.encode("utf-8")) > MAX_OUTPUT_TOKENS * 8:
-                                    raise LLMError("output-limit", "流式模型输出超过允许长度", retryable=False)
                 break
             except LLMError as exc:
                 if not exc.retryable or text or attempt >= self.max_retries:
@@ -955,18 +1028,29 @@ class LlmClient:
 
     def _post(self, url: str, body: Mapping[str, Any],
               timeout_s: int) -> LLMReply:
-        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        from little_crew.agent import native_text
         backend = self.spec.backends[0] if getattr(self.spec, "backends", None) else None
-        headers = self._auth_headers(backend, accept="application/json")
+        wire = getattr(backend, "wire_protocol", "")
+        if wire in native_text.STRUCTURED:
+            body = native_text.encode(wire, body, backend.request_model)
+            headers = {"Content-Type": "application/json", "Accept": "application/json",
+                       **native_text.headers(wire, self.api_key)}
+        else:
+            headers = self._auth_headers(backend, accept="application/json")
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=data, headers=headers,
                                      method="POST")
+        req.native_service = bool(wire)
         # 证书：只对**显式声明 insecure_tls 的供应商**关闭校验
         # （2026-11-14：智谱 GLM 端点证书链缺中间证书，实测间歇 CERTIFICATE_VERIFY_FAILED）
         _insecure = bool(getattr(backend, "insecure_tls", False)) if backend else False
         t0 = time.perf_counter()
         try:
             with _net.urlopen(req, timeout=timeout_s, insecure=_insecure) as resp:
-                payload = resp.read().decode("utf-8", errors="replace")
+                raw_payload = resp.read(16 * 1024**2 + 1) if wire else resp.read()
+                if len(raw_payload) > 16 * 1024**2:
+                    raise LLMError("bad-response", "模型返回的正文超过接收上限")
+                payload = raw_payload.decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
             raw = ""
             try:
@@ -999,6 +1083,11 @@ class LlmClient:
             raise LLMError("bad-response", f"响应不是合法 JSON: {e}",
                            detail={"body": payload[:400]}) from e
 
+        if wire in native_text.STRUCTURED:
+            try:
+                obj = native_text.decode(wire, obj)
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                raise LLMError("bad-response", "原生模型响应不完整或输出已截断") from exc
         # 取内容 —— 用 `extract_path`，路径来自注册表（同层，不跨层）
         from little_crew.models.template import extract_path
 

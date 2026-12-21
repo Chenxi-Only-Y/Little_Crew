@@ -106,10 +106,10 @@ DEFAULT_ROSTER: tuple[AgentSpec, ...] = tuple(get_registry().default_roster())
 
 
 def positions() -> tuple[AgentSpec, ...]:
-    """运行时注册表的**全量职位**（默认 15；加载 showrunner 后 16）。
+    """运行时注册表的全量职位，含当前启用的插件职位。
 
     与 `DEFAULT_ROSTER` 的区别：
-      · `DEFAULT_ROSTER` 是默认单集名册的**快照**（15，不含插件专属职位）
+      · `DEFAULT_ROSTER` 是默认单集名册的快照
       · `positions()` 是**当前注册表**的全量声明（含插件专属职位），
         无限画布/依赖图用它 —— 加载插件后画布自动多节点。
 

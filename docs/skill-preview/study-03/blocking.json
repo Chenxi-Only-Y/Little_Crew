@@ -1,0 +1,297 @@
+{
+  "title": "雨廊 · 红柱前的视线",
+  "units": "m",
+  "axis": "+x 右，+y 上，地面俯视",
+  "aspect": "16:9",
+  "bounds": [
+    -4.5,
+    -7,
+    4.5,
+    3
+  ],
+  "column": {
+    "xy": [
+      0.0,
+      0.0
+    ],
+    "radius": 0.45
+  },
+  "cameras": {
+    "A": {
+      "xy": [
+        2.5,
+        -6.0
+      ],
+      "target": [
+        -0.85,
+        0.0
+      ],
+      "hfovDeg": 56
+    },
+    "B": {
+      "xy": [
+        0.0,
+        -6.0
+      ],
+      "target": [
+        -0.85,
+        0.0
+      ],
+      "hfovDeg": 56
+    }
+  },
+  "samples": [
+    {
+      "t": 0.0,
+      "shen": [
+        -1.3891407936207714,
+        -2.125
+      ],
+      "he": [
+        0.31658873688438766,
+        1.5
+      ],
+      "shenSeesHe": false,
+      "A": {
+        "shen": {
+          "inFrame": true,
+          "clear": true,
+          "visible": true,
+          "u": 0.231629
+        },
+        "he": {
+          "inFrame": true,
+          "clear": true,
+          "visible": true,
+          "u": 0.716144
+        },
+        "order": [
+          "shen",
+          "he"
+        ]
+      },
+      "B": {
+        "shen": {
+          "inFrame": true,
+          "clear": true,
+          "visible": true,
+          "u": 0.305964
+        },
+        "he": {
+          "inFrame": true,
+          "clear": false,
+          "visible": false,
+          "u": 0.673953
+        },
+        "order": [
+          "shen",
+          "he"
+        ]
+      }
+    },
+    {
+      "t": 0.5,
+      "shen": [
+        -1.3391407936207713,
+        -1.375
+      ],
+      "he": [
+        0.48158873688438764,
+        1.5
+      ],
+      "shenSeesHe": false,
+      "A": {
+        "shen": {
+          "inFrame": true,
+          "clear": true,
+          "visible": true,
+          "u": 0.325384
+        },
+        "he": {
+          "inFrame": true,
+          "clear": true,
+          "visible": true,
+          "u": 0.736437
+        },
+        "order": [
+          "shen",
+          "he"
+        ]
+      },
+      "B": {
+        "shen": {
+          "inFrame": true,
+          "clear": true,
+          "visible": true,
+          "u": 0.366421
+        },
+        "he": {
+          "inFrame": true,
+          "clear": false,
+          "visible": false,
+          "u": 0.695378
+        },
+        "order": [
+          "shen",
+          "he"
+        ]
+      }
+    },
+    {
+      "t": 1.0,
+      "shen": [
+        -1.2891407936207715,
+        -0.625
+      ],
+      "he": [
+        0.6465887368843877,
+        1.5
+      ],
+      "shenSeesHe": true,
+      "A": {
+        "shen": {
+          "inFrame": true,
+          "clear": true,
+          "visible": true,
+          "u": 0.401063
+        },
+        "he": {
+          "inFrame": true,
+          "clear": true,
+          "visible": true,
+          "u": 0.757169
+        },
+        "order": [
+          "shen",
+          "he"
+        ]
+      },
+      "B": {
+        "shen": {
+          "inFrame": true,
+          "clear": true,
+          "visible": true,
+          "u": 0.410715
+        },
+        "he": {
+          "inFrame": true,
+          "clear": true,
+          "visible": true,
+          "u": 0.716938
+        },
+        "order": [
+          "shen",
+          "he"
+        ]
+      }
+    },
+    {
+      "t": 1.5,
+      "shen": [
+        -1.2391407936207715,
+        0.125
+      ],
+      "he": [
+        0.8115887368843877,
+        1.5
+      ],
+      "shenSeesHe": true,
+      "A": {
+        "shen": {
+          "inFrame": true,
+          "clear": true,
+          "visible": true,
+          "u": 0.463434
+        },
+        "he": {
+          "inFrame": true,
+          "clear": true,
+          "visible": true,
+          "u": 0.778353
+        },
+        "order": [
+          "shen",
+          "he"
+        ]
+      },
+      "B": {
+        "shen": {
+          "inFrame": true,
+          "clear": true,
+          "visible": true,
+          "u": 0.444563
+        },
+        "he": {
+          "inFrame": true,
+          "clear": true,
+          "visible": true,
+          "u": 0.738635
+        },
+        "order": [
+          "shen",
+          "he"
+        ]
+      }
+    },
+    {
+      "t": 2.0,
+      "shen": [
+        -1.1891407936207714,
+        0.875
+      ],
+      "he": [
+        0.9765887368843877,
+        1.5
+      ],
+      "shenSeesHe": true,
+      "A": {
+        "shen": {
+          "inFrame": true,
+          "clear": true,
+          "visible": true,
+          "u": 0.515724
+        },
+        "he": {
+          "inFrame": true,
+          "clear": true,
+          "visible": true,
+          "u": 0.800005
+        },
+        "order": [
+          "shen",
+          "he"
+        ]
+      },
+      "B": {
+        "shen": {
+          "inFrame": true,
+          "clear": true,
+          "visible": true,
+          "u": 0.471271
+        },
+        "he": {
+          "inFrame": true,
+          "clear": true,
+          "visible": true,
+          "u": 0.760469
+        },
+        "order": [
+          "shen",
+          "he"
+        ]
+      }
+    }
+  ],
+  "firstVisible": {
+    "A": 0.0,
+    "B": 1.0,
+    "shen": 1.0
+  },
+  "transitionSec": 0.75,
+  "limitations": [
+    "平面点位只验证几何通视机会。未模拟视线朝向、人体体积、面部细节、光照与认出熟人的时间。",
+    "只考虑红柱，切线接触算遮挡。镜头仅核对水平视角，未判垂直构图或景深。",
+    "u 从左 0 到右 1。order 按入画投影点排序，含被挡点。时间单位为秒。",
+    "firstVisible 为首个可见采样时刻。transitionSec 为相切时刻，经过此时刻才露出。"
+  ]
+}

@@ -37,6 +37,7 @@
 from __future__ import annotations
 
 from little_crew import net as _net
+from little_crew.agent import cancellation
 
 import hashlib
 import time
@@ -275,6 +276,8 @@ class CachingRenderer:
         t0 = time.perf_counter()
         gid = str(ir.get("graphId", ""))
 
+        if cancellation.cancelled():
+            return CacheOutcome(graph_id=gid, ok=False, failure=FailureKind.CANCELLED, reason="已取消渲染")
         if not self.enabled:
             return self._render_and_store(ir, gid, t0, store=False, **kw)
 
@@ -543,7 +546,19 @@ class CachingRenderer:
 
     def render_batch(self, irs: Sequence[Mapping[str, Any]],
                      **kw: Any) -> CachedBatch:
-        return CachedBatch(outcomes=tuple(self.render(ir, **kw) for ir in irs))
+        return self._batch(irs, lambda ir: self.render(ir, **kw))
+
+    @staticmethod
+    def _batch(items, render_one) -> CachedBatch:
+        outcomes = []
+        for item in items:
+            if cancellation.cancelled():
+                break
+            outcome = render_one(item)
+            outcomes.append(outcome)
+            if outcome.failure == FailureKind.CANCELLED:
+                break
+        return CachedBatch(outcomes=tuple(outcomes))
 
     # ---- HTTP 路径的缓存（不编译，直接走请求）--------------------------
 
@@ -562,6 +577,8 @@ class CachingRenderer:
         """
         t0 = time.perf_counter()
 
+        if cancellation.cancelled():
+            return CacheOutcome(graph_id=job_id, ok=False, failure=FailureKind.CANCELLED, reason="已取消渲染")
         if not self.enabled:
             return self._http_and_store(values, backend, job_id, t0,
                                         store=False, key="",
@@ -608,20 +625,40 @@ class CachingRenderer:
     def _http_and_store(self, values: Mapping[str, Any], backend: Any,
                         job_id: str, t0: float, *, store: bool, key: str,
                         provenance: Mapping[str, Any] | None) -> CacheOutcome:
-        # ---- 提交前记意图（续跑的地基）----
-        self._ck_begin(job_id, idempotency_key=key, fingerprint=key,
-                       engine=getattr(backend, "endpoint", ""))
+        sess_b = self.session.with_backend(backend)
+        fetcher = self._custom_fetcher or artifact_fetcher_for(sess_b.channel)
+        if self.checkpoint is not None and job_id:
+            try:
+                claimed = self.checkpoint.claim_http_submission(job_id, key, engine=getattr(backend, "endpoint", ""))
+            except (OSError, ValueError) as exc:
+                return CacheOutcome(graph_id=job_id, ok=False, failure=FailureKind.NEEDS_RECONCILE,
+                                    reason=f"提交前无法保存检查点：{exc}", seconds=time.perf_counter() - t0)
+            if not claimed:
+                record = self.checkpoint.get(job_id)
+                if record and record.channel_id:
+                    from little_crew.runtime.checkpoint import JobState
+
+                    status = self.checkpoint.reconcile_now(sess_b.channel, fetcher=fetcher, cache=self.cache,
+                                                           job_ids=(job_id,)).get(job_id)
+                    if status is JobState.SUCCEEDED:
+                        hit = self.cache.lookup(ir_hash=key, catalog_hash="", rule_version="", allow_t2=True)
+                        if hit.hit:
+                            artifacts = self.cache.read_artifacts(hit)
+                            return CacheOutcome(graph_id=job_id, ok=True, from_cache=True, tier=hit.tier,
+                                                artifacts=artifacts, reason="已取回供应商产物",
+                                                seconds=time.perf_counter() - t0)
+                return CacheOutcome(graph_id=job_id, ok=False, failure=FailureKind.NEEDS_RECONCILE,
+                                    reason="该镜头已有受理状态未确定的任务，请先核对供应商记录",
+                                    seconds=time.perf_counter() - t0)
 
         # ⚠️ **换成配这个后端的会话**（2026-10-18 真机事故）。
         # `HttpChannel` 构造时锁死了 `backend`，不换会话就会出现
         # "用图像通道请求视频接口" —— 报 `response_path='data.0.url'`。
         # 用 `with_backend` 整份换，避免"提交换对了、轮询没换"的半对状态。
-        sess_b = self.session.with_backend(backend)
         out = sess_b.render_http(
             values, backend=backend, job_id=job_id, provenance=provenance,
             on_submitted=lambda h: self._ck_submitted(job_id, h),
         )
-        fetcher = self._custom_fetcher or artifact_fetcher_for(sess_b.channel)
         dt = time.perf_counter() - t0
 
         # ---- 落账：**先判"是否可能还在跑"，再决定记什么**（审计 H-11）----
@@ -688,8 +725,7 @@ class CachingRenderer:
                           backend: Any,
                           **kw: Any) -> CachedBatch:
         """``items`` 是 ``[(values, job_id), ...]``。"""
-        return CachedBatch(outcomes=tuple(
-            self.render_http(v, backend, job_id=j, **kw) for v, j in items))
+        return self._batch(items, lambda item: self.render_http(item[0], backend, job_id=item[1], **kw))
 
     # ---- 失效 ----------------------------------------------------------
 

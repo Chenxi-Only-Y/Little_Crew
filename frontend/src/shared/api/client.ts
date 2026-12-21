@@ -1,16 +1,21 @@
 export type RoleLlmSettings = { model?: string; prompt?: string; temperature?: number; timeout?: number; retries?: number };
-export type CanvasModelChoice = { id: string; title: string; provider?: string; menuTitle?: string; configured?: boolean; videoModes?: string[];
+export type CanvasModelChoice = { id: string; title: string; provider?: string; menuTitle?: string; configured?: boolean; videoModes?: string[]; nativeAudio?: boolean;
+  inputModes?: string[]; maxImages?: number; layoutReferences?: number; width?: number; height?: number;
+  layoutTrial?: { study: string; strength: number; reviewer: string; seed: string; results: {
+    references: number; samples: number; single: number; solo: number; identity: number; place: number; framing: number; action: number;
+  }[] };
   directorDefaults?: string[] };
-export type ImageServiceChoice = CanvasModelChoice & { id: `http-image:${string}` };
-export type CanvasImageChoice = CanvasModelChoice & { roles?: string[]; sceneReferenceEdits?: boolean };
+export type ImageServiceChoice = CanvasModelChoice & { id: `http-image:${string}` | `comfyui:${string}` };
+export type CanvasImageChoice = CanvasModelChoice & { roles?: string[]; sceneReferenceEdits?: boolean; multipartReferenceEdits?: boolean };
 export type CanvasMediaModels = Partial<Record<"videoModel" | "voiceModel" | "musicModel", CanvasModelChoice[]>>;
 export const modelCatalogRevisionKey = "lc-model-catalog-revision";
-export type CanvasVisionModels = Partial<Record<"referencePrompt" | "sceneReferencePrompt" | "propReferencePrompt" | "review" | "verdict" | "previs", CanvasModelChoice[]>>;
+export type CanvasVisionModels = Partial<Record<"referencePrompt" | "sceneReferencePrompt" | "propReferencePrompt" | "review" | "verdict" | "previs" | "editor", CanvasModelChoice[]>>;
 
-export type RunState = "pending" | "running" | "succeeded" | "failed" | "unknown";
+export type RunState = "pending" | "running" | "succeeded" | "failed" | "unknown" | "interrupted";
 
 export interface Run {
   runId: string;
+  kind?: string;
   state: RunState;
   stage?: string;
   error?: string;
@@ -293,6 +298,8 @@ export type PrevisEdit = {
 };
 export type PrevisLayout = {
   referenceLayout?: { model: string; summary: string; objectCount: number };
+  sceneBinding?: { id: string; occurrenceId: string; location: string; version: number; time: string; weather: string };
+  sharedObjectCount?: number;
   shotId: string; shot: PrevisCamera; subjects: PrevisSubject[]; reason?: string;
   referenceImage?: string;
   set?: PrevisProp[];
@@ -306,8 +313,43 @@ export type NodeWorkflowRequest = {
   edges: Array<{ from: string; to: string }>;
 };
 
+type HandoffSource = {
+  shotHashes?: Record<string,string>;
+  nodeId: string; artifact: string; name: string; status: string; version?: string; contentHash?: string;
+  assets?: { seriesAssetId?: string; seriesReferenceIds?: string[];
+    sceneBinding?: { id?: string; location?: string; version?: number; time?: string; weather?: string } };
+};
+type CutObservation = { hand?: string; support?: string };
+export type NodeHandoff = HandoffSource & {
+  storyWarning?: string;
+  story?: { input?: string; documents?: {source:string;location:string}[]; fields: string[]; style?: string; voices: string[] };
+  motion?: { observedEnd?: Record<string, CutObservation> };
+  coordination?: Array<{ code: string; nodeId: string; reviewer: string; name: string; role: string;
+    sceneId?: string; shotId?: string; reason: string; action: string; needsDecision: boolean }>;
+  selfCheck?: { status: "checked" | "attention" | "blocked"; detail: string };
+  productionFit?: { facts: string[]; advice: string[];
+    recommendation?: { kind: "verify" | "preserve" | "coordinate" | "adjust"; basis: string; action: string } };
+  runId: string; shotId?: string; inputs: HandoffSource[];
+  mode: "execute" | "reuse" | "revision" | "upload";
+  decision: "produced" | "needs_revision" | "verify_review" | "waiting_input" | "check_node";
+  job?: { taskId?: string; workflow?: string; model?: string; requestHash?: string; output?: string };
+  reviews: { kind: string; model?: string; verdict: string; fingerprint: string }[];
+};
+export type ShotExecutionPlan = {
+  cut?: { previousId: string; inherited: string[]; conflicts: string[]; tailCompatible: boolean;
+    expected?: Record<string, CutObservation>; openingState?: string };
+  shotId: string; purpose?: string; cutReason?: string; fromShotId?: string;
+  framing?: string; axis?: string; opening?: string[]; ending?: string[];
+  accent?: { kind: string; startSec: number; endSec: number; action: string };
+  soundLeadSec?: number; choices?: string[]; warnings?: string[];
+};
+
+export type VideoGuidance = {
+  route: "note" | "inspect" | "retake" | "storyboard" | "reference" | "audio" | "compare" | "edit";
+  index?: number; label: string; startSec?: number; endSec?: number; action: string; instruction?: string;
+};
 export type NodeWorkflowResult = {
-  nodes: Record<string, { status: "ready" | "failed" | "blocked" | "awaiting_confirmation"; type?: string; value?: unknown; error?: string }>;
+  nodes: Record<string, { status: "ready" | "failed" | "blocked" | "awaiting_confirmation"; type?: string; value?: unknown; error?: string; contentHash?: string; handoff?: NodeHandoff; executionPlans?: ShotExecutionPlan[]; shotHashes?: Record<string,string>; tailFrame?: string; videoGuidance?: VideoGuidance[] }>;
 };
 
 export type AssetSource = { seriesKey: string; episode: string };
@@ -316,6 +358,13 @@ export const runNodeWorkflow = (workflow: NodeWorkflowRequest, target?: string, 
   source?: { boardId: string; episode: string; seriesKey?: string }) => readJson<NodeWorkflowResult>("/v1/workflow", {
   method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...workflow, ...source, target, downstream }),
 });
+
+export function sharedSceneGeometry(source: AssetSource, binding: NonNullable<PrevisLayout["sceneBinding"]>, layout?: PrevisLayout) {
+  return readJson<{ geometry: { set: PrevisProp[]; placement: PrevisPlacement } | null }>("/v1/previs/scene-geometry", {
+    method: "POST", headers: { "Content-Type": "application/json", "X-Little-Crew-Previs": "1" },
+    body: JSON.stringify({ ...source, binding, layout }),
+  });
+}
 
 export function renderPrevisPreview(layout: PrevisLayout, source?: AssetSource) {
   return readJson<PrevisMedia>("/v1/previs/preview", {
@@ -331,21 +380,27 @@ export function createPrevisProject(layouts: PrevisLayout[], source?: AssetSourc
   });
 }
 
-function workflowUploadData(file: File) {
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(",", 2)[1]);
-    reader.onerror = () => reject(new Error("无法读取素材。"));
-    reader.readAsDataURL(file);
-  });
+export const mediaImportMB = { image: 32, video: 256, audio: 96 } as const;
+const mediaLabels = { image: "图片", video: "视频", audio: "音频" } as const;
+
+export function mediaSizeError(file: Pick<File, "size">, kind: keyof typeof mediaImportMB) {
+  if (!file.size) return `${mediaLabels[kind]}为空，请重新选择文件`;
+  const size = file.size / 1024 ** 2;
+  const limit = mediaImportMB[kind];
+  return size > limit ? `${mediaLabels[kind]}为 ${Math.ceil(size * 10) / 10} MB，单个文件最多支持 ${limit} MB` : "";
+}
+
+function uploadMedia<T>(file: File, kind: keyof typeof mediaImportMB, options?: { timeline: true } | { motionReference: MotionReference }) {
+  const error = mediaSizeError(file, kind);
+  if (error) throw new Error(error);
+  const headers: Record<string, string> = { "Content-Type": "application/octet-stream" };
+  if (options) headers["X-Little-Crew-Upload"] = JSON.stringify(options);
+  const endpoint = { image: "frames", video: "videos", audio: "audio" }[kind];
+  return readJson<T>(`/v1/workflow-${endpoint}`, { method: "POST", headers, body: file });
 }
 
 export async function uploadWorkflowFrame(file: File) {
-  if (!file.size || file.size > 6 * 1024 * 1024) throw new Error("请选择不超过 6 MB 的图片。");
-  const image = await workflowUploadData(file);
-  return readJson<{ frame: string }>("/v1/workflow-frames", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ image }),
-  });
+  return uploadMedia<{ frame: string }>(file, "image");
 }
 
 export type WebReferenceResult = { title: string; url: string; image: string; description: string };
@@ -375,7 +430,7 @@ export type CharacterReference = {
   sheet: { name: string; characterId?: string; aliases?: string[]; appearance?: Record<string, string>; promptFragment?: string };
 };
 export type SeriesCharacter = CharacterReference & {
-  id: string; episode: string; label: string; version: number; preferred: boolean;
+  id: string; episode: string; label: string; version: number; preferred: boolean; favorite?: boolean;
 };
 
 export function listSeriesCharacters(seriesKey: string, includeRemoved = false) {
@@ -383,32 +438,58 @@ export function listSeriesCharacters(seriesKey: string, includeRemoved = false) 
 }
 
 export type AssetKind = "image" | "video" | "audio" | "document";
+export type SeriesProfile = {
+  id: string; kind: "voice" | "style"; name: string; revision: number;
+  values: { voice?: string; voiceModel?: string; instruction?: string; seed?: number;
+    stylePreset?: string; lighting?: string; colorPreset?: string };
+};
+export function saveSeriesProfile(seriesKey: string, saveProfile: Omit<SeriesProfile, "id" | "revision">) {
+  return readJson<{ profile: SeriesProfile }>("/v1/series-assets", { method: "POST",
+    headers: { "Content-Type": "application/json", "X-Little-Crew-Assets": "1" },
+    body: JSON.stringify({ seriesKey, saveProfile }) });
+}
 export type SeriesAsset = {
+  clip?: { start: number; end: number; seconds: number };
   id: string; kind: AssetKind; title: string; type: string; episode: string; createdAt: number;
   url?: string; poster?: string; format?: "blend";
+  favorite?: boolean; familyId?: string; revision?: number; variant?: string; sourceAssetId?: string;
+  sceneId?: string; sceneVersion?: number;
 };
 export type AssetEntry = Pick<SeriesAsset, "type" | "title"> & { value: unknown };
 export const seriesAssetsKey = (key: string) => ["series-assets", key];
 export const seriesCharactersKey = (key: string) => ["series-characters", key];
 export const seriesAssetsUrl = (key: string) => "/v1/series-assets/" + encodeURIComponent(key);
 
-export function listSeriesAssets(key: string) {
-  return readJson<{ assets: SeriesAsset[]; characters: SeriesCharacter[] }>(seriesAssetsUrl(key));
+export function listSharedMedia(key: string) {
+  return readJson<{ assets: SeriesAsset[] }>(seriesAssetsUrl(key) + "/shared");
 }
 
-export function updateSeriesAssets(body: { seriesKey: string; removeId: string } | { seriesKey: string; renameId: string; title: string } | (AssetSource & { entries: AssetEntry[] })) {
-  return readJson<{ ok: boolean }>("/v1/series-assets", {
+export function listSeriesAssets(key: string) {
+  return readJson<{ assets: SeriesAsset[]; characters: SeriesCharacter[]; profiles?: SeriesProfile[]; sceneVersions?: Record<string, number> }>(seriesAssetsUrl(key));
+}
+
+export type CatalogUpdate = { seriesKey: string } & (
+  { favoriteId: string; favorite: boolean } | { removeId: string } | { renameId: string; title: string }
+  | { media: string; title: string; episode: string }
+  | { clipId: string; start: number; end: number; episode: string; title: string }
+  | { shareId: string } | { removeSharedId: string } | { takeId: string; episode: string }
+  | { episode: string; entries: AssetEntry[] }
+);
+export function updateSeriesAssets(body: CatalogUpdate) {
+  return readJson<{ ok: boolean; duplicate?: boolean }>("/v1/series-assets", {
     method: "POST", headers: { "Content-Type": "application/json", "X-Little-Crew-Assets": "1" }, body: JSON.stringify(body),
   });
 }
 
-export function prepareWorkspace(body: { root: string; season: string; episode?: string }) {
-  return readJson<{ season: string; episode?: string; folders?: string[] }>("/v1/workspaces/prepare", {
+type EpisodeFolder = { season: string; episode: string; boardId: string };
+export function prepareWorkspace(body: { root: string; season: string; episode?: string } |
+    { root: string; workId: string; episodes: EpisodeFolder[] }) {
+  return readJson<{ root?: string; shared?: string; episodes?: string[]; season?: string; episode?: string }>("/v1/workspaces/prepare", {
     method: "POST", headers: { "Content-Type": "application/json", "X-Little-Crew-Workspace": "1" }, body: JSON.stringify(body),
   });
 }
 
-export function collectWorkspace(body: { root: string; season: string; episode: string;
+export function collectWorkspace(body: { root: string; season: string; episode: string; workId?: string; boardId?: string;
   entries: Array<{ type: string; title?: string; value: unknown }> }) {
   return readJson<{ files: string[] }>("/v1/workspaces/collect", {
     method: "POST", headers: { "Content-Type": "application/json", "X-Little-Crew-Workspace": "1" }, body: JSON.stringify(body),
@@ -416,14 +497,14 @@ export function collectWorkspace(body: { root: string; season: string; episode: 
 }
 
 export function renameWorkspace(body: { root: string; oldSeason: string; newSeason: string;
-  oldEpisode?: string; newEpisode?: string }) {
+  oldEpisode?: string; newEpisode?: string } | (EpisodeFolder & { root: string; workId: string; newEpisode: string })) {
   return readJson<{ season: string; episode?: string }>("/v1/workspaces/rename", {
     method: "POST", headers: { "Content-Type": "application/json", "X-Little-Crew-Workspace": "1" }, body: JSON.stringify(body),
   });
 }
 
 export function readTextFile(path: string) {
-  return readJson<{ path: string; text: string }>("/v1/script-file/read", {
+  return readJson<{ path:string } & import("./documents").DocumentText>("/v1/script-file/read", {
     method: "POST", headers: { "Content-Type": "application/json", "X-Little-Crew-Workspace": "1" }, body: JSON.stringify({ path }),
   });
 }
@@ -440,36 +521,52 @@ export function preferSeriesCharacter(seriesKey: string, preferredId: string) {
   });
 }
 
-export async function uploadWorkflowVideo(file: File) {
-  if (!file.size || file.size > 24 * 1024 * 1024) throw new Error("请选择不超过 24 MB 的视频。");
-  const video = await workflowUploadData(file);
-  return readJson<{ video: string }>("/v1/workflow-videos", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ video }),
+export async function importSeriesMedia(source: AssetSource, file: File, versionOf?: string) {
+  // Library videos retain audio. Ordinary visual references are muted.
+  const media = file.type.startsWith("video/") ? (await uploadTimelineMedia(file, "video")).video
+    : file.type.startsWith("audio/") ? (await uploadTimelineMedia(file, "audio")).audio
+    : (await uploadWorkflowFrame(file)).frame;
+  if (!media) throw new Error("上传未返回媒体文件。");
+  return readJson<{ id: string; revision: number; duplicate: boolean }>("/v1/series-assets", {
+    method: "POST", headers: { "Content-Type": "application/json", "X-Little-Crew-Assets": "1" },
+    body: JSON.stringify({ ...source, media, title: file.name.slice(0, 240), versionOf }),
   });
+}
+
+export type MotionReference = {
+  startMs: number; endMs: number; beatMs?: number;
+  mode: "action" | "performance" | "timing";
+};
+
+export async function uploadWorkflowVideo(file: File, motionReference?: MotionReference) {
+  return uploadMedia<{ video: string }>(file, "video", motionReference ? { motionReference } : undefined);
 }
 
 export async function uploadWorkflowAudio(file: File) {
-  if (!file.size || file.size > 16 * 1024 * 1024) throw new Error("请选择不超过 16 MB 的 WAV 音频。");
-  const audio = await workflowUploadData(file);
-  return readJson<{ audio: string }>("/v1/workflow-audio", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ audio }),
-  });
+  return uploadMedia<{ audio: string }>(file, "audio");
 }
 
+export function uploadTimelineMedia(file: File, kind: "video"): Promise<{ video: string; seconds: number }>;
+export function uploadTimelineMedia(file: File, kind: "audio"): Promise<{ audio: string; seconds: number }>;
+export function uploadTimelineMedia(file: File, kind: "video" | "audio"): Promise<{ video?: string; audio?: string; seconds: number }>;
 export async function uploadTimelineMedia(file: File, kind: "video" | "audio") {
-  const limit = kind === "video" ? 24 : 16;
-  if (!file.size || file.size > limit * 1024 * 1024) throw new Error(`请选择不超过 ${limit} MB 的素材。`);
-  const data = await workflowUploadData(file);
-  return readJson<{ video?: string; audio?: string; seconds: number }>(kind === "video" ? "/v1/workflow-videos" : "/v1/workflow-audio", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ [kind]: data, timeline: true }),
-  });
+  return uploadMedia<{ video?: string; audio?: string; seconds: number }>(file, kind, { timeline: true });
+}
+
+export class ApiRequestError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+    this.name = "ApiRequestError";
+  }
 }
 
 export async function readJson<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, init);
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
-    throw new Error(typeof error.error === "string" ? error.error : `请求失败（HTTP ${response.status}）`);
+    throw new ApiRequestError(response.status, typeof error.error === "string" ? error.error : `请求失败（HTTP ${response.status}）`);
   }
   return response.json() as Promise<T>;
 }

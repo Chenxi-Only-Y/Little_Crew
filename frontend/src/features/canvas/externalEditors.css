@@ -1,0 +1,65 @@
+.external-editor {
+  position: fixed; z-index: 35; top: 82px; right: 20px; width: min(328px, calc(100vw - 40px));
+  padding: 16px; border-radius: 16px; background: #1c1e24; color: #fafafa;
+  box-shadow: 0 10px 32px #0003; font-size: 13px; display: grid; gap: 12px;
+  max-height: calc(100dvh - 108px); overflow: auto; overscroll-behavior: contain;
+}
+.external-editor > header, .external-editor > div { display:flex; align-items:center; justify-content:space-between; gap:8px }
+.external-editor strong { font-size: 15px }
+.external-editor p { margin: 0; color:#bdc1cb; line-height: 1.65; overflow-wrap:anywhere }
+.external-editor [role=alert] { color:#ffafa7 }
+.external-editor button, .external-editor select {
+  padding: 7px 11px; color: inherit; background:#30333a; border:0; border-radius:9px;
+  display:inline-flex; align-items:center; gap:6px; font:inherit; cursor:pointer
+}
+.external-editor button.primary { background: #fafafa; color: #17191e }
+.external-editor button:disabled { opacity:.5; cursor:default }
+.external-editor button:enabled:hover { opacity:.85 }
+.external-editor header button { background:transparent; padding:4px }
+.external-editor video { width:100%; max-height:30vh }
+.external-editor .jy-brief { width:100%; padding:10px; border-radius:10px; border:1px solid #ffffff20; background:#0002; color:inherit; font:inherit; resize:vertical; }
+.external-editor .jy-plan { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; line-height:1.6; user-select:text; }
+.external-editor > * { min-width:0; }
+.external-editor .blender-monitor { position:relative; width:100%; top:6px; padding:0; box-shadow:none; border:none }
+.external-editor div:has(> .blender-link) { flex-wrap:wrap }
+.external-editor .blender-link:has(.blender-monitor) { width:100% }
+
+.external-editor .film-controls { display:grid; gap:12px; min-width:0 }
+.film-controls :is(header, footer) { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap }
+.external-editor > details summary { cursor:pointer; color:#c9ccd4; font-size:13px }
+.external-editor > details label { display:grid; gap:5px; min-width:0; color:#c9ccd4; font-size:12px }
+.external-editor > details input { min-width:0; border:0; border-radius:6px; padding:8px; color:#fff; background:#121318 }
+.film-controls video { display:block; width:100%; max-height:32vh }
+.film-controls summary { cursor:pointer; color:#d9dbe1 }
+.film-controls select { margin:10px 0; width:100% }
+.film-controls form { display:grid; grid-template-columns:1fr 1fr; gap:10px }
+.film-controls label { display:grid; gap:4px; color:#bdc1cb; font-size:12px; min-width:0 }
+.film-controls input { width:100%; min-width:0; padding:6px 8px; color:#fff; background:#121318; border:0; border-radius:6px; font-variant-numeric:tabular-nums }
+.film-controls form button { grid-column:1/-1; justify-content:center }
+.film-controls video { border-radius:8px; background:black }
+
+.film-agent-body, .film-agent-list { display:grid; gap:10px; min-width:0; overflow-wrap:anywhere }
+.film-agent-body { margin-top:12px; font-variant-numeric:tabular-nums }
+.film-agent-body select { margin:0; min-width:0 }
+.film-agent-list { max-height:24vh; overflow:auto; scrollbar-width:thin; overscroll-behavior:contain }
+.film-agent-body > button { justify-content:center }
+.film-agent-body strong { font-size:13px }
+
+.film-mode, .film-options, .film-choices { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:8px }
+.film-mode { background:#131419; padding:3px; border-radius:10px; gap:2px }
+.film-mode button, .film-options button { justify-content:center; color:#afb3be; background:none; font-size:12px; padding:7px 3px }
+.film-mode button[aria-pressed=true] { background:#35373e; color:#fff }
+.film-options button { justify-content:space-between; color:#e4e5e9 }
+.film-options button::after { content:""; width:26px; height:16px; border-radius:12px;
+  background:radial-gradient(circle at 8px 50%, #fff 5px, transparent 6px) #56585f }
+.film-options button[aria-checked=true]::after { background:radial-gradient(circle at 18px 50%, #fff 5px, transparent 6px) #3978de }
+
+.film-options.film-repair { grid-template-columns:1fr; gap:4px }
+
+.external-editor[data-film=true] { width:min(420px, calc(100vw - 40px)); scrollbar-width:thin }
+.external-editor[data-film=true] > div { flex-wrap:wrap }
+.external-editor[data-folded=true] > :not(header) { display:none }
+.external-editor[data-folded=true] strong { white-space:nowrap }
+.film-process { display:flex; gap:4px; margin:4px 0 }
+.film-process span { flex:1; color:#a9adb7; font-size:12px; border-top:3px solid #41454d; padding-top:6px }
+.film-process span[data-done=true] { color:#fff; border-color:#91d7bd }

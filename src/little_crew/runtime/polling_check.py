@@ -35,7 +35,7 @@ while ...:
 
 | 断言 | 守什么 |
 |---|---|
-| P1 | `poll` 之前**必须有 `sleep`**（源码顺序检查） |
+| P1 | `poll` 之前**必须有 `sleep`**（模拟通道检查调用顺序） |
 | P2 | 用的是 `self.poll_interval_s`，不是硬编码数字 |
 | P3 | `poll_interval_s` 默认值合理（≥ 0.2s） |
 """
@@ -82,15 +82,26 @@ def _throttle() -> None:
     if not src:
         return
     print(f"       （轮询循环在 `{where}` 里）")
-    i_poll = src.find("self.channel.poll(")
-    i_sleep = src.rfind("time.sleep(", 0, i_poll) if i_poll > 0 else -1
+    # Exercise the real loop. A helper can implement the delay without inline sleep.
+    import time
+    from unittest.mock import Mock, patch
+    from little_crew.agent import cancellation
+    from little_crew.runtime.channels.base import JobHandle, JobStatus
 
-    check("P1 ★★ `poll` 之前有 `sleep`（否则会打光临时端口）",
-          i_poll > 0 and 0 < i_sleep < i_poll,
-          f"poll@{i_poll} sleep@{i_sleep}")
-    check("P2 ★ 用的是 `self.poll_interval_s`（不是硬编码数字，可配置）",
-          0 <= i_sleep and "self.poll_interval_s" in src[i_sleep:i_sleep + 60],
-          (src[i_sleep:i_sleep + 60] if i_sleep >= 0 else "没有 sleep"))
+    calls = []
+    handle = JobHandle(job_id="throttle", channel_id="remote", status=JobStatus.RUNNING)
+    def poll(job):
+        calls.append(("poll", None))
+        job.status = JobStatus.FAILED
+        return job
+
+    channel = Mock()
+    channel.poll.side_effect = poll
+    session = RenderSession(channel, Mock(), poll_interval_s=1.25)
+    with cancellation.scope(None), patch.object(time, "sleep", side_effect=lambda n: calls.append(("sleep", n))):
+        session._await(handle, None, "throttle", False, time.perf_counter(), None)
+    check("P1 ★★ 先等待再轮询", [name for name, _ in calls] == ["sleep", "poll"], str(calls))
+    check("P2 ★ 轮询间隔按配置生效", bool(calls) and calls[0] == ("sleep", 1.25), str(calls))
 
     # 默认值必须够大 —— 1.0s 意味着 340 秒的任务只轮询 ~340 次。
     # 若默认是 0.01，即使"有 sleep"也照样打光端口。

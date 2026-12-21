@@ -121,7 +121,11 @@ def command(key: str, program: Program, port: int) -> tuple[Path, list[str]] | N
     args = [arg.replace("{port}", str(port)) for arg in program.args]
     suffix = path.suffix.lower()
     if suffix == ".py":
-        return path.parent, [str(_venv(path.parent) or sys.executable), str(path), *args]
+        from little_crew.config import executable_on_path
+        python = _venv(path.parent) or (executable_on_path("python") if getattr(sys, "frozen", False) else sys.executable)
+        if not python:
+            raise ValueError("请为本地服务配置 Python 或安装虚拟环境。")
+        return path.parent, [str(python), str(path), *args]
     if suffix == ".ps1" and os.name == "nt":
         powershell = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
         return path.parent, [powershell, "-NoProfile", "-NonInteractive", "-File", str(path), *args]
@@ -254,6 +258,33 @@ def running_service(key: str) -> RunningService | None:
     return _RUNNING.get(key)
 
 
+# A manually opened editor may hold unsaved work. Never register it for service shutdown.
+_editor_windows: dict[str, subprocess.Popen] = {}
+
+
+def open_editor(name: str, path: Path) -> bool:
+    with _LOCK:
+        previous = _editor_windows.get(name)
+        if previous is not None and previous.poll() is None:
+            return False
+        if (name not in {"Blender", "OpenFilm"} or not path.is_absolute()
+                or str(path).startswith(("//", chr(92) * 2)) or not path.is_file()
+                or path.name.casefold() not in {name.lower(), name.lower() + ".exe"}):
+            raise ValueError(f"请检查 {name} 程序路径。")
+        env = {k: v for k, v in os.environ.items() if k.upper() in {
+            "PATH", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA",
+            "PROGRAMFILES", "PROGRAMFILES(X86)", "TEMP", "TMP", "LANG", "DISPLAY", "COMSPEC", "PATHEXT",
+            "USERNAME", "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "PROGRAMDATA", "PROGRAMW6432"}}
+        try:
+            _editor_windows[name] = subprocess.Popen(
+                [str(path)], cwd=path.parent, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except OSError as exc:
+            raise ValueError(f"无法启动 {name}，请检查路径和执行权限。") from exc
+        return True
+
+
 def launch(key: str, program: Program, out: Path) -> RunningService:
     with _LOCK:
         existing = _RUNNING.get(key)
@@ -277,7 +308,8 @@ def launch(key: str, program: Program, out: Path) -> RunningService:
         if path.is_symlink():
             raise ValueError("服务日志路径无效。")
         options = {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
-        env = {**os.environ, "PORT": str(port), "HOST": "127.0.0.1", "LITTLE_CREW_SERVICE_PORT": str(port)}
+        from little_crew.config import external_environment
+        env = {**external_environment(), "PORT": str(port), "HOST": "127.0.0.1", "LITTLE_CREW_SERVICE_PORT": str(port)}
         try:
             with path.open("ab") as log:
                 process = subprocess.Popen(argv, cwd=directory, stdin=subprocess.DEVNULL, stdout=log,

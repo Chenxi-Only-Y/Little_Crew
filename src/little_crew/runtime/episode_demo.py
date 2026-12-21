@@ -428,10 +428,9 @@ def main(argv: list[str] | None = None) -> int:
     from little_crew.runtime import crew_profile as _cp
 
     _crew = _cp.resolve(
-        # 2026-11-24 职业合并：feature_roles 用**合并后的职位**——
-        # 白模预演归分镜师、封面归后期统筹（旧 id 不是职位，传进来会报未知职位）。
         feature_roles=[role for enabled, role in (
-            (args.voice, "audio_engineer"), (args.llm_previs, "storyboard_artist")) if enabled],
+            (args.voice, "dialogue_editor"), (args.llm_previs, "previs"),
+            (getattr(args, "cover", False), "cover_designer")) if enabled],
         profile=str(getattr(args, "crew_profile", "standard") or "standard"),
         add=[x for x in str(getattr(args, "crew_add", "") or "").split(",")
              if x.strip()],
@@ -451,15 +450,15 @@ def main(argv: list[str] | None = None) -> int:
     if not _cp.feature_allowed(_crew, "character_designer"):
         args.char_sheets = False
     # 2026-11-24 合并：封面归后期统筹（标准编制已含它，--cover 才真正可用）
-    if not _cp.feature_allowed(_crew, "post_production"):
+    if not _cp.feature_allowed(_crew, "cover_designer"):
         args.cover = False
-    if args.voice and not _cp.feature_allowed(_crew, "audio_engineer"):
+    if args.voice and not _cp.feature_allowed(_crew, "dialogue_editor"):
         print("运行选项无效：--voice 需要启用 dialogue_editor", file=sys.stderr)
         return 3
     if not _cp.feature_allowed(_crew, "camera_operator"):
         args.video_mode = False
     # 2026-11-24 合并：白模预演归分镜师（分镜是核心职位，始终在编制里）
-    if not _cp.feature_allowed(_crew, "storyboard_artist"):
+    if not _cp.feature_allowed(_crew, "previs"):
         args.llm_previs = False
 
     from little_crew.runtime.run_options import apply_media_options, media_options
@@ -581,7 +580,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         from little_crew.runtime.music_bed import resolve
 
-        stubs["audio_engineer"] = role_implementation("audio_engineer", "rules")(
+        stubs["composer"] = role_implementation("composer", "rules")(
             resolve_music=resolve,
             ffmpeg=getattr(args, "ffmpeg", "") or "ffmpeg")
         print("  配乐：composer 已绑定（素材优先，程序垫音兜底）")
@@ -606,7 +605,7 @@ def main(argv: list[str] | None = None) -> int:
     # **不调模型** —— 断句与停顿是可数的事，让模型重写只会引入抖动。
     if getattr(args, "voice", False):
         try:
-            stubs["audio_engineer"] = role_implementation("audio_engineer", "rules")()
+            stubs["dialogue_editor"] = role_implementation("dialogue_editor", "rules")()
             print("  对白编辑：dialogue_editor 已绑定（确定性，不调模型）")
         except Exception as _e_de:                              # noqa: BLE001
             print(f"  ⚠️ dialogue_editor 绑定失败：{type(_e_de).__name__}: {_e_de}")
@@ -717,7 +716,14 @@ def main(argv: list[str] | None = None) -> int:
             pick_backend as _pick_backend,
         )
 
-        be = _pick_backend(spec, args.backend)
+        from little_crew.compiler.router import route_execution
+        from little_crew.models.spec import TaskKind
+
+        try:
+            be = route_execution(spec, _pick_backend(spec, args.backend), TaskKind.IMAGE_T2I)
+        except ValueError as exc:
+            print(f"  ❌ {exc}")
+            return 1
         print(f"  后端 {args.backend} -> {_describe_backend(be)}")
         ch = _make_channel(be, timeout_s=1800)
         # 云端后端：根路径通常 401/404，探活必假 —— **不探，直接信配置**（与角色设计师一致）

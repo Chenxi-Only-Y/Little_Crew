@@ -93,7 +93,10 @@ def h3_backend(registry: Any = None) -> Any:
         return None
     for b in spec.backends:
         if getattr(b, "is_local_by_default", False) and b.async_task:
-            return b
+            from little_crew.compiler.router import route_execution
+            from little_crew.models.spec import TaskKind
+
+            return route_execution(spec, b, TaskKind.VIDEO_I2V, channel="local")
     return None
 
 

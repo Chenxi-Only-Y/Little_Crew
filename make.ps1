@@ -19,7 +19,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot   # 不管从哪里调用，都按仓库根解析相对路径
-$PY = "D:\Python\python.exe"
+$PY = if ($env:LITTLE_CREW_PYTHON) { $env:LITTLE_CREW_PYTHON } else { (Get-Command python -CommandType Application | Select-Object -First 1).Source }
 $env:PYTHONPATH = "$PSScriptRoot\src"
 $env:PYTHONIOENCODING = "utf-8"
 $wd = "outputs/_$Ep"
@@ -40,7 +40,7 @@ function Show-Help {
 switch ($Task) {
   "help"    { Show-Help }
   "doctor"  { & $PY -m little_crew.cli doctor }
-  "test"    { & $PY tests/run_all.py }
+  "test"    { & $PY tests/run_all.py; exit $LASTEXITCODE }
   "serve"   { & $PY -m little_crew.cli serve --port $Port }
   "lib"     { & $PY -m little_crew.cli library }
   "report"  { & $PY -m little_crew.cli report $wd }

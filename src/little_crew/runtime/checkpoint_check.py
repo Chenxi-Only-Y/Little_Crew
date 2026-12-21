@@ -331,13 +331,13 @@ def _reconcile(tmp: Path) -> None:
     check("E2 没有在途任务时不再访问服务端",
           len(svc.queries) == 1, f"{len(svc.queries)} 次查询")
 
-    # 无 channel_id 的在途任务：提交没成功，可安全重提
+    # 无 channel_id 的在途任务可能已提交，但响应丢失。
     ck2 = RenderCheckpoint(tmp / "e2")
     ck2.begin("SHX", "kx")
     ck2._records["SHX"].state = JobState.SUBMITTED      # noqa: SLF001 手工造状态
     out = ck2.reconcile_now(svc)
-    check("E3 在途但**没有 channel_id** → 判失败（提交没成功，重提安全）",
-          out.get("SHX") is JobState.FAILED, str(out.get("SHX")))
+    check("E3 在途但没有 channel_id → 保持 UNKNOWN",
+          out.get("SHX") is JobState.UNKNOWN, str(out.get("SHX")))
 
 
 # ---------- F. 账本损坏 ----------
@@ -412,7 +412,7 @@ def _resume_end_to_end(tmp: Path) -> None:
           len(plan.done) == 3 and len(plan.todo) == 1 and plan.fresh == ("SH05",),
           plan.as_dict())
 
-    # 对账（本例在途那个没有 channel_id，会判失败 → 可重提）
+    # 本例只记录了意图，还没有领取提交资格，可以继续执行。
     ck2.reconcile_now(svc)
     plan2 = ck2.plan(expected=jobs)
     need_run = [r.job_id for r in plan2.todo] + list(plan2.fresh)

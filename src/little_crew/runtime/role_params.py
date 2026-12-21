@@ -29,8 +29,12 @@ PARAM_KINDS = ("episode.body", "workflow.params", "node.field", "ir",
 
 
 def _contracts_path() -> Path:
-    # src/little_crew/runtime/role_params.py -> 仓库根/contracts/role_params.json
-    return Path(__file__).resolve().parents[3] / "contracts" / "role_params.json"
+    packaged = Path(__file__).with_name("role_params.json")
+    if packaged.is_file():
+        return packaged
+    from little_crew.config import repo_root
+
+    return repo_root() / "contracts" / "role_params.json"
 
 
 def schema() -> dict[str, Any]:

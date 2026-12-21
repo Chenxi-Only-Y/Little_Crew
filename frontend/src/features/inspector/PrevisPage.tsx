@@ -3,7 +3,6 @@ import { Box, ChevronDown, ChevronUp, Clapperboard, Play, Plus, SlidersHorizonta
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPrevisProject, seriesAssetsKey, type AssetSource, type PrevisLayout } from "../../shared/api/client";
 import { Button } from "../../shared/ui/primitives";
-import { StudioHeading } from "../../shared/ui/WorkspaceHeading";
 import type { PrevisSession } from "../canvas/graphDraft";
 import { applyPrevisEdit } from "../canvas/nodeWorkflow";
 import { NavigationAction } from "../../app/NavigationAction";
@@ -24,10 +23,10 @@ function LiveLayoutViewer({ live, stage, previous, pinned, onPin }: {
   const progress = live ? `正在生成白模布局 · ${live.completed} / ${live.total} 镜` : stage || "正在准备镜头表…";
   if (!layout) return <section className="previs-page-empty" role="status">
     <Clapperboard size={26} aria-hidden="true" /><h2>{progress}</h2>
-    <p>首个镜头的机位和角色站位生成后，会直接显示在三维视口。</p>
+    <p>等待首镜机位和角色站位。</p>
   </section>;
   return <section className="previs-editor previs-live" aria-label="白模实时预览">
-    <div className="previs-topbar studio-glass">
+    <div className="previs-topbar">
       <label className="previs-shot-control">实时查看
         <select value={pinned} onChange={event => { onPin(event.target.value); setSelection(undefined); }}>
           <option value="">跟随最新镜头</option>
@@ -45,10 +44,10 @@ function LiveLayoutViewer({ live, stage, previous, pinned, onPin }: {
   </section>;
 }
 
-export function PrevisPage({ title, code, node, nodes, nodeId, initialShot, onSelectNode, backHref, onBack, basis, layouts, session,
+export function PrevisPage({ heading, node, nodes, nodeId, initialShot, onSelectNode, basis, layouts, session,
   shotOptions, running, hasShotInput, inputs, modelPickers, modelParameters, error, onGenerate, updateSession, onAddNode, adding, generating, live, stage,
   assetSource, workspaceId, series, references }: {
-  title: string; code: string; node?: string; backHref: string; onBack: () => void;
+  heading: ReactNode; node?: string;
   nodes?: { id: string; title: string }[]; nodeId?: string; initialShot?: string; onSelectNode?: (id: string) => void;
   basis: string; layouts: PrevisLayout[]; session?: PrevisSession;
   shotOptions?: { shotId?: string; description?: string }[]; running: boolean; hasShotInput: boolean;
@@ -86,7 +85,7 @@ export function PrevisPage({ title, code, node, nodes, nodeId, initialShot, onSe
     mutationFn: (layouts: PrevisLayout[]) => createPrevisProject(layouts, assetSource),
     onSuccess: () => { if (assetSource) void client.invalidateQueries({ queryKey: seriesAssetsKey(assetSource.seriesKey) }); },
   });
-  const activeSession = session ?? (!layouts.length && standalone ? { ...standalone, basis } : undefined);
+  const activeSession = session ?? (!node && !layouts.length && standalone ? { ...standalone, basis } : undefined);
   const currentLayouts = activeSession?.layouts ?? layouts;
   const ready = currentLayouts.length > 0;
   const busy = running || project.isPending;
@@ -131,7 +130,8 @@ export function PrevisPage({ title, code, node, nodes, nodeId, initialShot, onSe
   </section>;
   return <main className="previs-page">
     <header className="workspace-header">
-      <StudioHeading name="白模预演台" title={title} code={code} backHref={backHref} onBack={onBack} />
+      <h1 className="studio-page-title">白模预演台</h1>
+      {heading}
     </header>
     {generating && <NavigationAction><Button type="button" variant="primary" className="app-nav-primary" disabled>
       <Clapperboard size={14} aria-hidden="true" />渲染

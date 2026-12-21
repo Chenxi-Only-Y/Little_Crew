@@ -179,7 +179,10 @@ def cross_shot_audit(shots, images, *, client, max_pairs: int = CROSS_PAIR_MAX,
             if state := (shot.get("direction") or {}).get(field):
                 desc += f"\n{label}：{state}"
         try:
-            reply = client.chat_image(_CROSS_PROMPT.format(desc=desc) + "\n" + CROSS_SHOT_RULES,
+            from little_crew.agent.directing import guide
+            match = guide("continuity_supervisor", "match-action") if (
+                (right.get("direction") or {}).get("continuesPrevious") is True) else ""
+            reply = client.chat_image(_CROSS_PROMPT.format(desc=desc) + "\n" + CROSS_SHOT_RULES + match,
                                      data, what="跨镜一致性审计",
                                      max_tokens=400)
             text = reply if isinstance(reply, str) else getattr(reply, "text", "")

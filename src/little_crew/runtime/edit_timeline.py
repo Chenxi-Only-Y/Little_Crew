@@ -2,31 +2,43 @@
 
 from __future__ import annotations
 
-from little_crew.runtime import process_runner
-
-import base64
-import binascii
 import math
 import re
-import subprocess
 from pathlib import Path
 from sys import platform
 from tempfile import TemporaryDirectory
 from typing import Any
 
 from little_crew.runtime.node_workflow_media import (
-    MAX_REFERENCE_AUDIO_BYTES, MAX_REFERENCE_VIDEO_BYTES, ffmpeg_run, media_path, publish_media,
+    MAX_AUDIO_IMPORT_BYTES, MAX_VIDEO_IMPORT_BYTES, ffmpeg_run, media_path, publish_media, upload_source,
+    probe_media as _probe,
 )
 
+# Timelines without a preset retain their historical dimensions on re-export.
 SIZES = {"16:9": (1280, 720), "9:16": (720, 1280), "1:1": (960, 960)}
+EXPORT_SIZES = {"720p": SIZES, **{
+    preset: {"16:9": (w, h), "9:16": (h, w), "1:1": (h, h)}
+    for preset, w, h in (("1080p", 1920, 1080), ("1440p", 2560, 1440), ("2160p", 3840, 2160))
+}}
+EXPORT_FPS = (24, 25, 30, 50, 60)
+
+
+def export_size(timeline: dict) -> tuple[int, int]:
+    return EXPORT_SIZES[timeline.get("resolution", "720p")][timeline["ratio"]]
+
+
 MEDIA_URL = re.compile(r"/v1/workflow-media/[a-f0-9]{32}\.(mp4|wav)")
 MAX_SECONDS = 1800
-MAX_CLIPS = 64
+MAX_CLIPS = 256
+MAX_AUDIO_CLIPS = 96
+MAX_CAPTIONS = 600
 MIN_SPAN = 1 / 24
 
 
 def validate_timeline(value: Any) -> None:
-    if (not isinstance(value, dict) or set(value) != {"ratio", "clips", "audio", "captions"}
+    if (not isinstance(value, dict) or set(value) - {"resolution", "fps"} != {"ratio", "clips", "audio", "captions"}
+            or not isinstance(value.get("resolution", "720p"), str) or value.get("resolution", "720p") not in EXPORT_SIZES
+            or type(value.get("fps", 24)) is not int or value.get("fps", 24) not in EXPORT_FPS
             or not isinstance(value["ratio"], str) or value["ratio"] not in SIZES):
         raise ValueError("剪辑时间线格式无效")
 
@@ -37,10 +49,10 @@ def validate_timeline(value: Any) -> None:
     common = {"id", "start", "end"}
     media = {"source", "label", "volume"}
     fields = {"clips": common | media | {"fade"}, "audio": common | media | {"track", "at"}, "captions": common | {"text"}}
-    shot_fields = {"shotId", "sceneId", "shotNumber"}
+    shot_fields = {"shotId", "sceneId", "shotNumber", "cutOnAction"}
     for track, required in fields.items():
         rows = value[track]
-        if not isinstance(rows, list) or len(rows) > (160 if track == "captions" else MAX_CLIPS):
+        if not isinstance(rows, list) or len(rows) > {"clips": MAX_CLIPS, "audio": MAX_AUDIO_CLIPS, "captions": MAX_CAPTIONS}[track]:
             raise ValueError("时间线片段过多，请分集处理")
         for row in rows:
             if not isinstance(row, dict) or not required <= row.keys() or row.keys() - required - (shot_fields if track == "clips" else set()):
@@ -66,6 +78,8 @@ def validate_timeline(value: Any) -> None:
                 if row["track"] not in ("voice", "music") or not number(row["at"], 0, MAX_SECONDS):
                     raise ValueError("音轨或起点无效")
                 continue
+            if type(row.get("cutOnAction", False)) is not bool:
+                raise ValueError("动作切点设置无效")
             if type(row["fade"]) is not bool:
                 raise ValueError("淡入淡出设置无效")
             if any(not isinstance(row[key], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", row[key])
@@ -77,44 +91,25 @@ def validate_timeline(value: Any) -> None:
         raise ValueError("剪辑台单次剪辑最多 30 分钟")
 
 
-def _probe(ffmpeg: str, path: Path, *, formats: str) -> tuple[float, bool, bool]:
-    result = process_runner.run([ffmpeg, "-hide_banner", "-nostdin", "-format_whitelist", formats, "-i", str(path)],
-                            capture_output=True, text=True, errors="replace", timeout=12, check=False)
-    details = result.stderr
-    match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", details)
-    if not match:
-        raise ValueError("无法读取剪辑素材时长")
-    hours, minutes, seconds = map(float, match.groups())
-    return hours * 3600 + minutes * 60 + seconds, bool(re.search(r"Stream .*?: Video:", details)), bool(re.search(r"Stream .*?: Audio:", details))
-
-
-def save_timeline_media(root: Path, encoded: object, ffmpeg: str | None, *, kind: str) -> dict:
+def save_timeline_media(root: Path, encoded: object, ffmpeg: str | None, *, kind: str, mute: bool = False) -> dict:
     if not ffmpeg:
         raise ValueError("导入剪辑素材需要本地 FFmpeg")
     video = kind == "video"
-    limit = MAX_REFERENCE_VIDEO_BYTES if video else MAX_REFERENCE_AUDIO_BYTES
-    if not isinstance(encoded, str) or len(encoded) > (limit + 2) // 3 * 4:
-        raise ValueError("上传素材超过大小限制")
-    try:
-        data = base64.b64decode(encoded, validate=True)
-    except binascii.Error as exc:
-        raise ValueError("无法读取上传的素材") from exc
-    if not data or len(data) > limit:
-        raise ValueError("上传素材为空或超过大小限制")
+    limit = MAX_VIDEO_IMPORT_BYTES if video else MAX_AUDIO_IMPORT_BYTES
     formats = "mov,mp4,m4a,3gp,3g2,mj2" if video else "wav,mp3,mov,mp4,m4a,3gp,3g2,mj2,aac,flac,ogg"
     suffix = ".mp4" if video else ".wav"
     root.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=root) as directory:
-        source = Path(directory) / "upload"
-        source.write_bytes(data)
+        source = upload_source(encoded, Path(directory), limit, "视频" if video else "音频")
         seconds, has_video, has_audio = _probe(ffmpeg, source, formats=formats)
         if not MIN_SPAN <= seconds <= MAX_SECONDS or not (has_video if video else has_audio):
             raise ValueError("素材轨道无效或时长超过 30 分钟")
-        destination = source.with_suffix(suffix)
-        options = ["-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast", "-threads", "2",
-                   "-vf", "scale=1280:1280:force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p",
-                   "-c:a", "aac", "-movflags", "+faststart"] if video else ["-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]
-        ffmpeg_run(ffmpeg, ["-format_whitelist", formats, "-i", str(source), *options, str(destination)])
+        destination = Path(directory) / ("normalized" + suffix)
+        audio_mapping = ["-an"] if mute else ["-map", "0:a:0?", "-c:a", "aac"]
+        options = ["-map", "0:V:0", *audio_mapping, "-c:v", "libx264", "-preset", "veryfast", "-threads", "2",
+                   "-vf", "scale=min(iw\\,4096):min(ih\\,4096):force_original_aspect_ratio=decrease:force_divisible_by=2,format=yuv420p",
+                   "-map_metadata", "-1", "-movflags", "+faststart"] if video else ["-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2"]
+        ffmpeg_run(ffmpeg, ["-protocol_whitelist", "file", "-format_whitelist", formats, "-i", str(source), *options, str(destination)])
         return {kind: publish_media(root, destination, suffix).rsplit("/", 1)[1], "seconds": seconds}
 
 
@@ -155,10 +150,11 @@ def render_timeline(root: Path, ffmpeg: str, value: dict) -> dict:
         raise ValueError("请先向剪辑台的视频轨添加片段")
     timeline = []
     seconds = 0.0
-    sizes = SIZES[value["ratio"]]
+    sizes = export_size(value)
+    fps = value.get("fps", 24)
     width, height = sizes
     geometry = (f"scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=24,format=yuv420p")
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p")
     probes = {}
 
     def check(row, *, video):
@@ -176,7 +172,9 @@ def render_timeline(root: Path, ffmpeg: str, value: dict) -> dict:
         for index, row in enumerate(value["clips"]):
             source, has_audio = check(row, video=True)
             duration = round(row["end"] - row["start"], 6)
-            name = f"clip-{index:03}.mp4"
+            # Keep an exact zero-based clock through concatenation. AAC priming in each
+            # intermediate file can otherwise push the first picture forward a frame.
+            name = f"clip-{index:03}.mov"
             visual = geometry
             audio = f"aresample=48000,aformat=channel_layouts=stereo,volume={row['volume']},apad,atrim=duration={duration}"
             if row["fade"]:
@@ -187,7 +185,7 @@ def render_timeline(root: Path, ffmpeg: str, value: dict) -> dict:
             silence = [] if has_audio else ["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
             ffmpeg_run(ffmpeg, ["-ss", str(row["start"]), "-i", str(source), *silence, "-map", "0:v:0",
                               "-map", "0:a:0" if has_audio else "1:a:0", "-t", str(duration), "-vf", visual, "-af", audio,
-                              "-c:v", "libx264", "-preset", "veryfast", "-threads", "2", "-c:a", "aac", str(directory / name)])
+                              "-c:v", "libx264", "-preset", "veryfast", "-threads", "2", "-c:a", "pcm_s16le", str(directory / name)])
             manifest.extend((f"file '{name}'", f"duration {duration}"))
             end = round(seconds + duration, 6)
             timeline.append({**{key: row[key] for key in ("shotId", "shotNumber", "sceneId") if key in row},
@@ -213,12 +211,12 @@ def render_timeline(root: Path, ffmpeg: str, value: dict) -> dict:
             args.extend(["-map", "0:v:0", "-map", "0:a:0"])
         if value["captions"]:
             _subtitles(directory / "timeline.ass", value["captions"], sizes, seconds)
-            args.extend(["-vf", "ass=timeline.ass", "-c:v", "libx264", "-preset", "veryfast", "-threads", "2"])
+            args.extend(["-vf", "setpts=PTS-STARTPTS,ass=timeline.ass", "-c:v", "libx264", "-preset", "veryfast", "-threads", "2"])
         else:
             args.extend(["-c:v", "copy"])
         output = directory / "episode.mp4"
         ffmpeg_run(ffmpeg, [*args, "-t", str(seconds), "-c:a", "aac", "-movflags", "+faststart", str(output)], cwd=directory)
-        return {"video": publish_media(root, output, ".mp4"), "fps": 24, "seconds": seconds,
+        return {"video": publish_media(root, output, ".mp4"), "fps": fps, "seconds": seconds, "width": width, "height": height,
                 "clipCount": len(timeline), "timeline": timeline, "ratio": value["ratio"],
                 "audioTracks": ["source", *sorted(audio_tracks)]}
 

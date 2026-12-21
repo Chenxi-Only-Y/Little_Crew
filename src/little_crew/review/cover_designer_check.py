@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -129,7 +128,8 @@ def main() -> int:
             assert "prompt" in fields and "image" in files
             return fake
 
-        with patch.dict(os.environ, {"SUDORELAY_API_KEY": "fixture-only-image-key"}), \
+        from little_crew.models.image_test_profile import image_test_profile
+        with image_test_profile(), \
                 patch.object(_net, "post_multipart", fake_post):
             rep_g = CD.generate_cover([ok[0][1]], d / "g2", character="测试角色")
         check("D2 ★★★ 生成模式落盘 cover_generated.png",

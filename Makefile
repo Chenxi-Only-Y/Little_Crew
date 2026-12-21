@@ -5,7 +5,7 @@
 #
 # Windows 没装 make 时用 `.\make.ps1 xxx`（内容一一对应）。
 
-PY ?= D:/Python/python.exe
+PY ?= python
 PORT ?= 8787
 RENDER_PATH ?= cloud
 STORY ?= research/episodes/最后一班/b2_dialogue.txt
@@ -18,7 +18,7 @@ IMAGE ?= little-crew:rc
 
 help:
 	@echo "make doctor    环境自检（平台本体阻塞；外置服务不阻塞）"
-	@echo "make test      全量测试（2920+ 项 + 架构守卫）"
+	@echo "make test      全量测试（核心自检、pytest、前端与架构守卫）"
 	@echo "make serve     起对外 API（端口 $(PORT)）"
 	@echo "make episode   跑一集（EP=$(EP)，目录 $(WD)）"
 	@echo "make lib       列出跑过的每一集"

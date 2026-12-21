@@ -30,13 +30,15 @@ from __future__ import annotations
 
 import base64
 import json
+import shutil
 import time
+from io import BytesIO
 import uuid
 from pathlib import Path
 from typing import Sequence
 
 from little_crew import net
-from little_crew.config import env_value
+from little_crew.models.http_image import openai_image_backend, openai_image_key
 
 #: 图生图默认模型（2.6 的 edits 已可用；2.5 保留作回退）
 DEFAULT_EDIT_MODEL = "gpt-image-2.6-sunburst"
@@ -52,25 +54,18 @@ REFINE_PROMPT = (
     "高精度 3D 半写实国漫 CG 质感，柔和棚光，无文字无水印。"
 )
 
-_BASE = "https://api.sudorelay.com"
+MULTIPART_EDIT_HOSTS = frozenset({"api.sudorelay.com", "api.sudocode.chat"})
 
 
 def available() -> tuple[bool, str]:
     """是否具备调用条件（有 key）。**不发网络请求**。"""
-    key = str(env_value("SUDORELAY_API_KEY", "") or "")
-    if not key:
-        return False, "缺少 SUDORELAY_API_KEY（config/.env）"
+    try:
+        backend = openai_image_backend(DEFAULT_EDIT_MODEL)
+    except ValueError as exc:
+        return False, str(exc)
+    if not openai_image_key(backend):
+        return False, f"缺少 {backend.api_key_env}"
     return True, ""
-
-
-def character_edit_key() -> str:
-    key = env_value("SUDORELAY_API_KEY", "").strip()
-    if key:
-        return key
-    base = env_value("SHENGTU_API_BASE_URL", "").strip().rstrip("/")
-    if base in ("", _BASE, f"{_BASE}/v1"):
-        return env_value("SHENGTU_API_KEY", "").strip()
-    return ""
 
 
 def edit_image(ref_path: str | Path | Sequence[Path], prompt: str, *,
@@ -81,9 +76,13 @@ def edit_image(ref_path: str | Path | Sequence[Path], prompt: str, *,
 
     **不抛异常**：调用方（角色设计师）要能把失败记进报告而不是拖垮整集。
     """
-    key = env_value("SUDORELAY_API_KEY", "") if api_key is None else api_key
+    try:
+        backend = openai_image_backend(model)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    key = openai_image_key(backend) if api_key is None else api_key
     if not key:
-        return {"ok": False, "error": "缺少 SUDORELAY_API_KEY"}
+        return {"ok": False, "error": f"缺少 {backend.api_key_env}"}
     refs = [Path(ref_path)] if isinstance(ref_path, (str, Path)) else list(ref_path)
     if not refs or any(not ref.is_file() for ref in refs):
         return {"ok": False, "error": "参考图已不存在"}
@@ -93,21 +92,23 @@ def edit_image(ref_path: str | Path | Sequence[Path], prompt: str, *,
         return (f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
                 f'{value}\r\n').encode("utf-8")
 
-    body = b""
-    for k, v in (("model", model), ("prompt", prompt), ("size", size), ("n", "1")):
-        body += part(k, v)
+    body = BytesIO()
+    for k, v in (("model", backend.request_model or model), ("prompt", prompt), ("size", size), ("n", "1")):
+        body.write(part(k, v))
     field = "image[]" if len(refs) > 1 else "image"
     for index, ref in enumerate(refs, 1):
-        data = ref.read_bytes()
-        ctype = "image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
-        ext = ctype.split("/")[-1]
-        body += (f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; '
-                 f'filename="ref-{index}.{ext}"\r\nContent-Type: {ctype}\r\n\r\n').encode("utf-8")
-        body += data + b"\r\n"
-    body += f"--{boundary}--\r\n".encode("utf-8")
+        with ref.open("rb") as stream:
+            ctype = "image/png" if stream.read(8) == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+            stream.seek(0)
+            ext = ctype.split("/")[-1]
+            body.write((f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; '
+                        f'filename="ref-{index}.{ext}"\r\nContent-Type: {ctype}\r\n\r\n').encode("utf-8"))
+            shutil.copyfileobj(stream, body, length=65536)
+        body.write(b"\r\n")
+    body.write(f"--{boundary}--\r\n".encode("utf-8"))
 
     req = net.urllib.request.Request(
-        f"{_BASE}/v1/images/edits", data=body, method="POST",
+        f"{backend.endpoint}{backend.path.removesuffix('/generations')}/edits", data=body.getvalue(), method="POST",
         headers={"Authorization": f"Bearer {key}",
                  "Content-Type": f"multipart/form-data; boundary={boundary}",
                  "User-Agent": "OpenAI/Python 1.0"})

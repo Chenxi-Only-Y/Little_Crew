@@ -184,7 +184,7 @@ def _source_order() -> None:
     # 空 dict 与「白模跑了但没产出」在报告里无法区分 ——
     # 于是「没绑实现」被误读成「白模失败」，而白模失败不阻断，
     # 最终一集「跑通」了、控制图一张没进画面。
-    src_ep = (Path(__file__).parent / "episode.py").read_text(encoding="utf-8")
+    src_ep = (Path(__file__).parent / "episode_previs.py").read_text(encoding="utf-8")
     i_pre = src_ep.find("def _run_previs(")
     seg = src_ep[i_pre:i_pre + 1200]
     check("E9 ★★★ 无 previs 实现时给 reason，不返回空 dict",

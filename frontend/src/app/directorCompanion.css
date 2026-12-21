@@ -15,6 +15,9 @@
   border-radius: 50%;
   background: transparent;
   cursor: pointer;
+  touch-action: none;
+  user-select: none;
+  -webkit-app-region: no-drag;
   transition: inset-inline-start .28s cubic-bezier(.22, .75, .25, 1), bottom .28s cubic-bezier(.22, .75, .25, 1), translate .28s cubic-bezier(.22, .75, .25, 1);
 }
 .director-companion:not([data-awake]):is(:hover, :focus-visible) { bottom: -30px; }
@@ -23,6 +26,7 @@
   bottom: var(--director-compact-bottom);
   translate: -100% 0;
 }
+.director-companion[data-dragging] { cursor: grabbing; }
 .director-companion:focus-visible { outline: 2px solid #f1cf84; outline-offset: -6px; }
 .director-companion-mark {
   position: absolute;
@@ -60,8 +64,20 @@
     --director-compact-bottom: max(10px, env(safe-area-inset-bottom));
   }
   .workspace-director-dock[data-view="compact"] { inset-inline: auto 9px; translate: none; }
-  .director-companion[data-awake] { inset-inline-start: 3px; width: 51px; height: 58px; translate: none; }
+  .director-companion[data-awake] { inset-inline-start: 3px; width: 52px; height: 52px; translate: none; }
   .director-companion[data-awake] .director-companion-mark { scale: .54; transform-origin: bottom left; }
 }
 
+/* Move the compact pair together when it would overlap the canvas controls. */
+@media (max-width: 1620px) {
+  #root:has(.canvas-controls) {
+    --director-compact-bottom: max(72px, calc(env(safe-area-inset-bottom) + 58px));
+  }
+}
 @media (prefers-reduced-motion: reduce) { .director-companion { transition: none; } }
+
+/* The idle companion leaves the subtitle track and the viewport shortcuts accessible. */
+#root:has(.timeline-workspace, .previs-page) .director-companion:not([data-awake]) {
+  scale: .72;
+  transform-origin: center;
+}

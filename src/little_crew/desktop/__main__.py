@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import json
 import logging
 import sys
 import webbrowser
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from little_crew.desktop.session import configure, open_service, read_local, resolve_paths
+from little_crew.desktop.session import configure, open_service, resolve_paths, verify_desktop
+from little_crew.version import VERSION, desktop_build_id
 
 TITLE = "小剧组 · Little Crew"
 log = logging.getLogger(__name__)
@@ -32,55 +32,45 @@ def _open_window(service, profile: Path, icon: Path) -> None:
 
     def window_action(action: str) -> bool | str:
         if action == "state":
-            return bool(window.native.is_fullscreen)
+            return str(window.native.WindowState) == "Maximized"
         if action == "choose-folder":
             import webview
             result = window.create_file_dialog(webview.FOLDER_DIALOG)
             return result[0] if result else ""
         if action == "choose-script-file":
             import webview
+            from little_crew.runtime.document_import import EXTENSIONS
+            pattern=";".join("*"+suffix for suffix in EXTENSIONS)
             result = window.create_file_dialog(webview.OPEN_DIALOG,
-                                               file_types=("Text files (*.txt;*.md;*.text)", "All files (*.*)"))
+                                               file_types=(f"Documents ({pattern})", "All files (*.*)"))
             return result[0] if result else ""
         if action == "minimize":
             window.minimize()
-        elif action == "fullscreen":
-            window.toggle_fullscreen()
+        elif action == "maximize":
+            if str(window.native.WindowState) == "Maximized":
+                window.restore()
+            else:
+                window.maximize()
+            return str(window.native.WindowState) == "Maximized"
         elif action == "close":
             window.destroy()
         else:
             raise ValueError("不支持的窗口操作")
-        return bool(window.native.is_fullscreen) if action == "fullscreen" else False
+        return False
 
-    window.expose(window_action)
+    def drag_window(x: float, y: float, anchor: float, offset: float) -> None:
+        if (not all(type(v) in (float, int) and -100000 <= v <= 100000
+                    for v in (x, y, anchor, offset)) or not 0 <= anchor <= 1 or not 0 <= offset <= 160):
+            raise ValueError("窗口拖动位置无效")
+        if str(window.native.WindowState) == "Minimized":
+            return
+        if str(window.native.WindowState) == "Maximized":
+            window.restore()
+        # Keep the same horizontal grab fraction when dragging out of maximized mode.
+        # pywebview converts from logical coordinates to the current monitor's DPI.
+        window.move(round(x - anchor * window.width), round(y - offset))
 
-    def move_window(dx: int | float, dy: int | float) -> bool:
-        """由前端导航栏拖动区调用，直接移动原生窗口。"""
-        if type(dx) not in (int, float) or type(dy) not in (int, float):
-            raise ValueError("窗口位移无效")
-        dx, dy = max(-4000, min(4000, int(dx))), max(-4000, min(4000, int(dy)))
-        from ctypes import wintypes
-
-        user32 = ctypes.windll.user32
-        user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-        user32.FindWindowW.restype = wintypes.HWND
-        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
-        user32.SetWindowPos.argtypes = [
-            wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
-            ctypes.c_int, ctypes.c_int, ctypes.c_uint,
-        ]
-        hwnd = user32.FindWindowW(None, TITLE)
-        if not hwnd:
-            return False
-        rect = wintypes.RECT()
-        user32.GetWindowRect(hwnd, ctypes.byref(rect))
-        if rect.left == -32000:  # minimized
-            return False
-        user32.SetWindowPos(hwnd, None, rect.left + dx, rect.top + dy, 0, 0,
-                            0x0001 | 0x0004 | 0x0010)  # NOSIZE|NOZORDER|NOACTIVATE
-        return True
-
-    window.expose(move_window)
+    window.expose(window_action, drag_window)
 
     def guard_navigation(_sender, args):
         target = str(args.Uri)
@@ -99,33 +89,31 @@ def _open_window(service, profile: Path, icon: Path) -> None:
                 control.NavigationStarting += guard_navigation
                 break
 
-    def enable_taskbar_minimize():
-        """无边框窗口补回最小化样式，Windows 任务栏再次点击才会收起。"""
-        try:
-            from ctypes import wintypes
+    def configure_frame():
+        from System.Drawing import Rectangle
+        from System.Windows.Forms import Screen
 
-            user32 = ctypes.windll.user32
-            user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
-            user32.FindWindowW.restype = wintypes.HWND
-            user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
-            user32.GetWindowLongW.restype = ctypes.c_long
-            user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
-            user32.SetWindowLongW.restype = ctypes.c_long
-            user32.SetWindowPos.argtypes = [
-                wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
-                ctypes.c_int, ctypes.c_int, ctypes.c_uint,
-            ]
-            user32.SetWindowPos.restype = wintypes.BOOL
-            hwnd = user32.FindWindowW(None, TITLE)
-            if not hwnd:
-                return
-            style = user32.GetWindowLongW(hwnd, -16)
-            user32.SetWindowLongW(hwnd, -16, style | 0x00020000)  # WS_MINIMIZEBOX
-            user32.SetWindowPos(hwnd, None, 0, 0, 0, 0,
-                                0x0001 | 0x0002 | 0x0004 | 0x0020)  # NOSIZE|NOMOVE|NOZORDER|FRAMECHANGED
-            log.info("已启用任务栏最小化（风格 %#x → %#x）", style, style | 0x00020000)
-        except Exception:
-            log.exception("启用任务栏最小化失败")
+        form = window.native
+
+        def update_bounds(*_args):
+            # WinForms expects offsets relative to the current monitor, including
+            # a left/top taskbar. Preserve the normal bounds for Restore.
+            screen = Screen.FromControl(form)
+            area, bounds = screen.WorkingArea, screen.Bounds
+            form.MaximizedBounds = Rectangle(area.X - bounds.X, area.Y - bounds.Y, area.Width, area.Height)
+
+        update_bounds()
+        form.LocationChanged += update_bounds
+
+        # Use a private DLL handle. Mutating ctypes.windll.user32.SetWindowPos
+        # signatures globally breaks pywebview's own DPI-aware drag handler.
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32")
+        hwnd = wintypes.HWND(form.Handle.ToInt64())
+        style = user32.GetWindowLongW(hwnd, -16)
+        user32.SetWindowLongW(hwnd, -16, style | 0x00020000 | 0x00010000)  # MINIMIZEBOX | MAXIMIZEBOX
+        user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020)
 
     def check_close():
         if service.is_busy():
@@ -134,10 +122,7 @@ def _open_window(service, profile: Path, icon: Path) -> None:
         return True
 
     window.events.before_show += protect_window
-    try:
-        window.events.shown += enable_taskbar_minimize
-    except AttributeError:
-        log.warning("当前 pywebview 不支持 shown 事件，跳过任务栏最小化设置")
+    window.events.before_show += configure_frame
     window.events.closing += check_close
     webview.start(gui="edgechromium", private_mode=False, storage_path=str(profile),
                   icon=str(icon) if icon.is_file() else None)
@@ -167,12 +152,10 @@ def main(argv: list[str] | None = None) -> int:
         logs = paths.data / "logs"
         logs.mkdir(exist_ok=True)
         logging.basicConfig(filename=logs / "desktop.log", encoding="utf-8", level=logging.INFO)
+        log.info("Little Crew %s build %s", VERSION, desktop_build_id() or "source")
         with open_service(paths) as service:
             if args.smoke_test:
-                status, health = read_local(service.port, "/healthz")
-                page_status, page = read_local(service.port, "/")
-                if status != 200 or not json.loads(health)["ok"] or page_status != 200 or b'type="module"' not in page:
-                    raise ValueError("桌面服务自检未通过。")
+                verify_desktop(service.port, paths.web)
                 log.info("Desktop smoke test passed on port %s", service.port)
             else:
                 profile = paths.data / "outputs" / ".desktop-profile" / str(service.port)

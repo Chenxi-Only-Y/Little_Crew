@@ -69,7 +69,7 @@ from little_crew.models.spec import (
     TaskProfile,
 )
 
-__all__ = ["build_default_registry", "DEFAULT_TASK_PROFILES", "profile_for",
+__all__ = ["build_default_registry", "DEFAULT_TASK_PROFILES", "profile_for", "require_model_execution",
            "resolve_endpoint"]
 
 
@@ -153,7 +153,8 @@ def _text_models() -> list[ModelSpec]:
                 response_path="choices.0.message.content",
             ),),
             capability=Capability(
-                context_tokens=128_000,
+                context_tokens=1_000_000,
+                max_output_tokens=384_000,
                 supports_negative_prompt=False,
                 supports_reference_image=True,
                 supports_multi_reference=True,
@@ -187,7 +188,7 @@ def _text_models() -> list[ModelSpec]:
                 ),
                 response_path="choices.0.message.content",
             ),),
-            capability=Capability(context_tokens=1_000_000,
+            capability=Capability(context_tokens=1_000_000, max_output_tokens=128_000,
                                   structured_output_score=0.88),
             cost=CostProfile(kind="metered", cny_per_1k_tokens=0.002),
             license_id="qwen3-max",
@@ -771,7 +772,7 @@ def _warn_line(message: str) -> None:
 def build_default_registry(*, with_custom: bool = True) -> ModelRegistry:
     """构建模型目录：**内置 + 自定义供应商**（2026-11-13）。
 
-    自定义供应商来自 `config/providers.custom.json`（见 `models/custom_providers.py`）。
+    自定义供应商来自用户配置或初始配置（见 `models/custom_providers.py`）。
     **冲突不覆盖**：自定义 id 与内置同名 -> 跳过并告警，绝不静默覆盖内置定义
     （内置定义经过授权核验与实测，被配置悄悄替换是最危险的一种"可配置"）。
     """
@@ -788,17 +789,34 @@ def build_default_registry(*, with_custom: bool = True) -> ModelRegistry:
                 custom, problems = load_custom_providers()
                 builtin_ids = {s.model_id for s in specs}
                 for s in custom:
+                    if s.model_id == "minimax-h3" and s.task.domain == "video" and s.backends:
+                        from dataclasses import replace
+                        from little_crew.models.providers_builtin import api_88_origin
+                        if api_88_origin(s.backends[0].endpoint):
+                            # The adapter uses the provider's original request_model; the catalog needs a unique ID.
+                            s = replace(s, model_id="88api-minimax-h3", license_id="minimax-h3")
                     if s.model_id in builtin_ids:
                         problems.append(
                             f"{s.model_id}：与内置模型同名，已跳过（不覆盖内置定义）")
                         continue
                     specs.append(s)
+                    builtin_ids.add(s.model_id)
                 for msg in problems:
                     _warn_line(f"  ⚠️ 自定义供应商：{msg}")
         except Exception as exc:                              # noqa: BLE001
             # 配置坏了不该让整个平台起不来 —— 但要让人看见
             _warn_line(f"  ⚠️ 自定义供应商加载失败（已忽略）：{type(exc).__name__}: {exc}")
     return ModelRegistry(specs)
+
+
+def require_model_execution(model_id: str, *, spec: ModelSpec | None = None) -> None:
+    """Check the declared model before an execution adapter invokes a provider."""
+    from little_crew.governance.license import LicenseGate
+
+    if spec is None:
+        spec = build_default_registry().get(model_id)
+    LicenseGate().require(model_id, spec.license_id if spec else "",
+                          verified=spec.license_verified if spec else None)
 
 
 #: 任务档案：把"某个任务需要什么"表达成可求解的约束。

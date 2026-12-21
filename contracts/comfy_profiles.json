@@ -1,0 +1,113 @@
+{
+  "study": "p31-station-01",
+  "reviewer": "deepseek-flash",
+  "shots": [
+    "wide",
+    "medium",
+    "close"
+  ],
+  "seed": "20261216",
+  "input": "layout",
+  "strength": 28,
+  "metrics": [
+    "single",
+    "solo",
+    "identity",
+    "place",
+    "framing",
+    "action"
+  ],
+  "workflows": {
+    "comfyui:wf-b67a19444ce463f740a9192cb625eee627abc527e7f02dc5b3cc961eb0360a5d": {
+      "scenePortrait": [
+        {
+          "sha256": "646240e7cf7b2869cf1ec0ba42587358af3a845acc4be50619686f3d35e4b0dd",
+          "single": "no",
+          "solo": "no",
+          "identity": "yes",
+          "place": "yes",
+          "framing": "no",
+          "action": "no"
+        },
+        {
+          "sha256": "615f25ad85b66d5a3615053437d43315e33d28240523bd3389a3b876825f34de",
+          "single": "yes",
+          "solo": "no",
+          "identity": "yes",
+          "place": "yes",
+          "framing": "yes",
+          "action": "yes"
+        },
+        {
+          "sha256": "0fe6eaba8422996546e02397d40fa68fc6c965c8fbebb4a0a08585c2e8f2b6d7",
+          "single": "yes",
+          "solo": "no",
+          "identity": "yes",
+          "place": "yes",
+          "framing": "yes",
+          "action": "no"
+        }
+      ],
+      "portrait": [
+        {
+          "sha256": "60168fe68336eb150fe1ed06f61c2e45679517beb623fffbb84945df11622e84",
+          "single": "yes",
+          "solo": "no",
+          "identity": "yes",
+          "place": "yes",
+          "framing": "yes",
+          "action": "yes"
+        },
+        {
+          "sha256": "4bb199297d6ecff45bbf8934e061f906a94f0898121d294209dde894f3086415",
+          "single": "yes",
+          "solo": "no",
+          "identity": "yes",
+          "place": "unknown",
+          "framing": "yes",
+          "action": "no"
+        },
+        {
+          "sha256": "c8320d9206a57a2c13f1fcc50cfede222ac0f2233ad39617190402a9eefe67a2",
+          "single": "yes",
+          "solo": "no",
+          "identity": "yes",
+          "place": "yes",
+          "framing": "yes",
+          "action": "no"
+        }
+      ]
+    },
+    "comfyui:wf-4b849373e82d717b1b16f697c8fc67102a29ec94eef686c274ee3c89af9cc9a1": {
+      "scenePortrait": [
+        {
+          "sha256": "d99a9d3f310145eb17256bc01b50ff47370b224094f8be06032d6aa4797f3b89",
+          "single": "no",
+          "solo": "no",
+          "identity": "yes",
+          "place": "yes",
+          "framing": "yes",
+          "action": "no"
+        },
+        {
+          "sha256": "28545bd11d6474db892d828b98ef91551be5762cc5a6e153fb786af74f12c780",
+          "single": "no",
+          "solo": "no",
+          "identity": "yes",
+          "place": "yes",
+          "framing": "yes",
+          "action": "yes"
+        },
+        {
+          "sha256": "c7377a10beeb8fc60d5d75adf8fc0f62fd9084190536692a379377a94a903509",
+          "single": "yes",
+          "solo": "no",
+          "identity": "yes",
+          "place": "yes",
+          "framing": "yes",
+          "action": "no"
+        }
+      ]
+    }
+  }
+}

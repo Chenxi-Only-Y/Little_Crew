@@ -64,20 +64,19 @@ def main() -> int:
           gate.check("flux2-klein-9b", local).allowed,
           "非商用场景下 9B 可用作研究与对照")
 
-    # ---------- L3 地区排除 ----------
+    # ---------- L3 地区资料供审计使用 ----------
     v_cn = gate.check("minimax-h3", smb)
     v_us = gate.check("minimax-h3", us)
     v_eu = gate.check("minimax-h3", eu)
-    check("L3 MiniMax H3 在中国大陆允许", v_cn.allowed, v_cn.reason)
-    check("L3 MiniMax H3 在美国被拒绝（地区排除）",
-          v_us.verdict is Verdict.DENY and v_us.triggered_rule == "REGION_EXCLUDED",
+    check("L3 MiniMax H3 在中国大陆通过本机门禁", v_cn.allowed, v_cn.reason)
+    check("L3 MiniMax H3 在美国通过本机门禁",
+          v_us.allowed and v_us.triggered_rule == "OK",
           v_us.reason)
-    check("L3 MiniMax H3 在欧盟被拒绝", v_eu.verdict is Verdict.DENY, v_eu.reason)
-    check("L3 地区判定大小写不敏感",
-          gate.check("minimax-h3", DeploymentContext(region="us")).verdict
-          is Verdict.DENY, "")
-    check("L3 HunyuanVideo 1.5 在欧盟被拒绝",
-          gate.check("hunyuanvideo-1.5", eu).verdict is Verdict.DENY,
+    check("L3 MiniMax H3 在欧盟通过本机门禁", v_eu.allowed, v_eu.reason)
+    check("L3 MiniMax H3 保留供应商排除地区供审计",
+          "US" in gate.info("minimax-h3").as_dict()["excludedRegions"], "")
+    check("L3 HunyuanVideo 1.5 在欧盟通过本机门禁",
+          gate.check("hunyuanvideo-1.5", eu).allowed,
           gate.check("hunyuanvideo-1.5", eu).reason)
 
     # ---------- L4 营收门槛 ----------
@@ -130,20 +129,19 @@ def main() -> int:
           gate2.check("my-custom-model", local).allowed, "")
 
     # ---------- B) 降级链每一跳都要过授权 ----------
-    # 场景：H3 在欧美被排除 -> 降级目标里混入了一个禁商用模型
+    # 场景：降级链包含允许商用和禁止商用的模型
     chain = ["minimax-h3", "wan2.2-14b", "flux2-klein-9b", "yue2-3b", "ltx-video-2b"]
     allowed_us, verdicts = gate.check_degradation_chain(chain, us)
-    check("B 降级链被整体过滤（欧美场景）",
-          allowed_us == ["wan2.2-14b", "ltx-video-2b"],
+    check("B 降级链保留符合本机门禁的模型",
+          allowed_us == ["minimax-h3", "wan2.2-14b", "ltx-video-2b"],
           f"allowed={allowed_us}")
     denied = {v.model_id: v.triggered_rule for v in verdicts if not v.allowed}
     check("B 降级链中被剔除的模型理由正确",
-          denied.get("minimax-h3") == "REGION_EXCLUDED"
-          and denied.get("flux2-klein-9b") == "NONCOMMERCIAL_IN_COMMERCIAL_CTX"
+          denied.get("flux2-klein-9b") == "NONCOMMERCIAL_IN_COMMERCIAL_CTX"
           and denied.get("yue2-3b") == "NONCOMMERCIAL_IN_COMMERCIAL_CTX",
           str(denied))
-    check("B 相同降级链在中国场景下保留 H3",
-          "minimax-h3" in gate.check_degradation_chain(chain, smb)[0],
+    check("B 仅切换部署地区时降级链保留相同模型",
+          gate.check_degradation_chain(chain, smb)[0] == allowed_us,
           str(gate.check_degradation_chain(chain, smb)[0]))
 
     # ---------- C) 归属标注自动注入 ----------

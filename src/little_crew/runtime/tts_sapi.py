@@ -28,15 +28,20 @@ from pathlib import Path
 #: 单次合成的超时（秒）。SAPI 很快，10 秒足够；卡住就是坏了。
 TIMEOUT_S = 10.0
 
-_PS = r"""
+# Read Python's UTF-8 pipe directly, independently of the Windows console code page.
+_READ_UTF8 = r"""
+$reader = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
+try { $lineText = $reader.ReadToEnd() } finally { $reader.Dispose() }
+"""
+
+_PS = "$ErrorActionPreference = 'Stop'\n" + _READ_UTF8 + r"""
 Add-Type -AssemblyName System.Speech
 $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
 $v = $env:LC_SAPI_VOICE
 if ($v) { try { $s.SelectVoice($v) } catch { Write-Error "voice-missing:$v"; exit 3 } }
 $s.Rate = [int]$env:LC_SAPI_RATE
 $s.SetOutputToWaveFile($env:LC_SAPI_OUT)
-$s.Speak([Console]::In.ReadToEnd())
-$s.Dispose()
+try { $s.Speak($lineText) } finally { $s.Dispose() }
 """
 
 

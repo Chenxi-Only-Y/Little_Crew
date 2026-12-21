@@ -31,7 +31,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Sequence
 
-from little_crew.agent.llm import LLMError, LlmClient, extract_json
+from little_crew.agent.llm import LLMError, LlmClient, extract_json, role_output
 from little_crew.agent.messages import (
     Dimension,
     IssueLocation,
@@ -223,7 +223,7 @@ class CriticLlm:
 
         try:
             data = self.client.chat_json(prompt, system=system,
-                                         what=f"{self.agent_id} 的审查意见")
+                                         what=f"{self.agent_id} 的审查意见", **role_output(self.client, 16384))
         except LLMError as e:
             return CallResult.fail(
                 f"F-LLM-{e.kind}", f"{self.agent_id} 调用失败: {e}",

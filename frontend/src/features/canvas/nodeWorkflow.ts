@@ -4,6 +4,7 @@ import type { PrevisSession } from "./graphDraft";
 export function workflowClip(result?: NodeWorkflowResult["nodes"][string]) {
   return result?.type === "shot.video" || result?.type === "episode.master"
     ? result.value as { video: string; seconds: number; fps: number; shotId?: string; sceneId?: string; shotNumber?: number; previsReference?: { shotId: string; movement: string };
+      cutOnAction?: boolean; soundPlan?: import("./voicePlacement").SoundPlan;
       timeline?: Array<{ shotId?: string; shotNumber?: number; sceneId?: string; start: number; end: number }> } : undefined;
 }
 

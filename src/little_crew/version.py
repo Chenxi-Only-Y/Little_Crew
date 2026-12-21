@@ -27,6 +27,20 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+
+def desktop_build_id() -> str:
+    """Portable builds carry a unique stamp independent of the product version."""
+    resources = getattr(sys, "_MEIPASS", None)
+    if resources:
+        stamp = Path(resources) / "desktop-build.txt"
+        if stamp.is_file():
+            return stamp.read_text(encoding="ascii").strip()
+    return ""
+
+
 __all__ = [
     "PROJECT_NAME",
     "PROJECT_SLUG",
@@ -49,18 +63,13 @@ PROJECT_SLUG = "little-crew"
 PACKAGE_NAME = "little_crew"
 
 #: 应用版本。发行时同步 Python 和前端的包元数据。
-VERSION = "0.9.1"
+VERSION = "1.0.0-rc1"
 
-#: 版本阶段。用于运行时行为分支（如 alpha 阶段打印更激进的告警）
-#:
-#: 2026-11-12 由 alpha 提升为 beta：CHANGELOG 的 beta 判据是
-#: 「能跑通一集漫剧 + 接口冻结」，两条都已满足（20 集/85% 交付；
-#: `/v1/*` 与 IR/编译规则版本已冻结）。仍差 rc 的「全量实验矩阵 + 文档齐备」。
-VERSION_STAGE = "beta"
+#: 当前为首个 1.0 发布候选版。外部服务验证范围见 CHANGELOG。
+VERSION_STAGE = "rc"
 
-#: PEP 440 规范化后的版本。规范用连字符（alpha.1），
-#: 而 Python 打包体系要求用点（a1）；两者指向同一版本。
-PEP440_VERSION = "0.9.1"
+#: Python 分发使用规范化的 PEP 440 版本，如 1.0.0rc1。
+PEP440_VERSION = "1.0.0rc1"
 
 #: 兼容惯例：与本模块 VERSION 保持同步
 __version__ = VERSION

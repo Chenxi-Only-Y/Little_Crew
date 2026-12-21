@@ -157,6 +157,13 @@ def main() -> int:
         r_dl = LS.synth(img, aud, out_path=d / "c.mp4",
                         client=FakeClient(video_ok=False), poll_s=0.0, timeout_s=1)
         check("C3 ★★★ 下载失败 -> ok=False", r_dl.get("ok") is False, "")
+        recovered = FakeClient(fail_upload=True)
+        recovered_result = LS.synth(img, aud, out_path=d / "c.mp4",
+                                    client=recovered, poll_s=0.0, timeout_s=1)
+        check("C3b 下载失败后复用供应商任务，不重复上传和计费",
+              recovered_result.get("ok") is True and recovered.calls == [
+                  ("poll", "T1"), ("download", "https://fake/v.mp4"),
+              ] and not (d / "c.task.json").exists(), str(recovered.calls))
         r_up = LS.synth(img, aud, out_path=d / "d.mp4",
                         client=FakeClient(fail_upload=True), poll_s=0.0, timeout_s=1)
         check("C4 ★★★ 上传异常 -> ok=False 且带异常类型",

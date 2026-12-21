@@ -1,0 +1,65 @@
+.director-drawer.season-view { display: block; animation: none; }
+.director-drawer.season-view[data-view="compact"] { height: min(560px, 65dvh); overflow: hidden; }
+.director-heading .director-top-actions > .button[aria-label="整季统筹"] {
+  width: auto; padding-inline: 8px; border-radius: 16px; font-size: 13px; white-space: nowrap;
+}
+.director-season {
+  display: grid; grid-template-rows: auto minmax(0, 1fr) auto; height: 100%;
+  font-size: 14px; line-height: 1.55; font-variant-numeric: tabular-nums;
+}
+.director-season button, .director-season select {
+  display: inline-flex; align-items: center; gap: 4px; padding: 8px;
+  border: 0; border-radius: 12px; background: transparent; color: inherit; font: inherit;
+  cursor: pointer; text-align: start;
+}
+.director-season button:enabled:hover, .director-season select:hover { background: var(--director-inset); }
+.director-season :disabled { opacity: .5; cursor: default; }
+.director-season header, .director-season footer {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 12px 16px; border-bottom: 1px solid var(--director-rule);
+}
+.director-season header strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; }
+.director-season footer { border: none; border-top: 1px solid var(--director-rule); }
+.director-season footer select { min-width: 0; max-width: 60%; }
+.director-season .season-primary { padding: 9px 16px; background: #191a1c; color: white; border-radius: 22px; }
+.director-season .season-primary:enabled:hover { background: #35373a; }
+.season-scroll { overflow: auto; overscroll-behavior: contain; padding: 8px 20px 20px; overflow-wrap: anywhere; }
+.season-scroll p, .season-scroll small, .season-description > span, .season-count {
+  display: block; color: var(--director-muted); font-size: 13px; margin: 4px 0;
+}
+.season-summary { padding: 16px 0; }
+.season-summary strong { font-size: 16px; font-weight: 550; }
+.season-summary details { margin-block: 12px; }
+.season-summary summary { cursor: pointer; }
+.season-summary button { background: var(--director-inset); padding: 6px 12px; margin-top: 8px; font-size: 13px; }
+.season-scroll article { border-top: 1px solid var(--director-rule); padding-block: 12px; }
+.season-scroll .season-estimate {
+  margin-block: 12px; padding: 12px 16px; border-radius: 12px;
+  background: var(--director-inset); font-variant-numeric: tabular-nums;
+}
+.season-scroll .season-estimate strong { font-size: 16px; font-weight: 550; }
+.season-scroll .season-estimate p { margin: 6px 0 0; }
+.season-scroll .season-estimate small { display: block; margin-top: 8px; }
+.season-scroll .season-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+  margin: 4px -10px; padding: 0 4px 0 0; border: 0; border-radius: 12px;
+  transition: background-color .15s ease;
+}
+.season-row .season-pick {
+  display: flex; justify-content: space-between; gap: 12px; padding: 11px 10px; min-width: 0;
+}
+.season-description { min-width: 0; }
+.season-description > span, .season-count { margin: 0; }
+.season-count { flex: none; }
+.season-row strong { font-weight: 550; }
+.season-row .season-chat { color: var(--director-muted); padding: 10px; }
+.season-row:has(.season-pick:enabled:hover) { background: var(--director-inset); }
+.season-scroll .season-row[data-selected="true"] { background: #eaf1ff; }
+.season-row[data-selected="true"] :is(strong, .season-count) { color: #204c99; font-weight: 650; }
+.season-row .season-pick:enabled:hover { background: transparent; }
+.season-row .season-chat:enabled:hover { background: #171b2410; color: var(--director-ink); }
+.season-row button:focus-visible { outline: 2px solid #4266a3; outline-offset: -2px; }
+
+.season-assets { grid-column: 1 / -1; padding: 0 10px 10px; color: var(--director-muted); font-size: 12px; }
+.season-assets summary { cursor: pointer; }
+.season-assets p { padding: 2px 0 0 12px; font-size: 12px; }

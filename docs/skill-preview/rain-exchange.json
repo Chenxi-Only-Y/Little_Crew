@@ -1,0 +1,27 @@
+{
+  "shotId": "rain-exchange-02",
+  "sceneId": "S01",
+  "durationSec": 5,
+  "characters": ["沈青", "贺川"],
+  "shotSize": "two_shot",
+  "cameraAngle": "low_angle",
+  "cameraMovement": "steadicam",
+  "action": "stand",
+  "transition": "cut",
+  "description": "雨后木廊，石板映着廊柱。左侧沈青深蓝短褂，右侧贺川米白练功服，两名成年武术演员近身对练。斜侧面起幅，先看清双脚。",
+  "direction": {
+    "actionIntent": "contact",
+    "stage": {"duel": ["贺川", "沈青"]},
+    "startState": "两人已在一步之内。贺川前肩微沉，沈青重心偏前。",
+    "beats": [
+      {"startSec": 0, "endSec": 0.55, "phase": "prepare", "exchange": ["左肩虚晃，脚尖探进半步", "眼神跟着肩走，前手微抬"], "frameOn": "pair"},
+      {"startSec": 0.55, "endSec": 1.15, "phase": "prepare", "exchange": ["左脚斜踏实，右胯开始送出", "重心撤到右脚"], "acting": ["沈青", "目光落到对方腰胯，眉头一紧"]},
+      {"startSec": 1.15, "endSec": 1.65, "phase": "commit", "exchange": ["左脚掌碾转，右腿从侧面划弧横扫", "左膝外提，小腿斜迎来势"]},
+      {"startSec": 1.65, "endSec": 1.95, "phase": "commit", "keyAction": true, "exchange": ["右腿扫到", "左腿挡住"], "impact": "两人小腿短碰，沈青支撑膝一屈，髋部向后让开", "frameOn": "exchange"},
+      {"startSec": 1.95, "endSec": 2.55, "phase": "react", "exchange": ["顺反弹屈膝收腿", "左脚随势落下，鞋底挤开一线积水"], "acting": ["贺川", "咬肌绷紧，短促吐气"]},
+      {"startSec": 2.55, "endSec": 3.55, "phase": "react", "exchange": ["右脚落回身后，抬臂护住身前", "借落步压回半步，前手逼近贺川护臂"], "frameOn": "沈青"},
+      {"startSec": 3.55, "endSec": 5, "phase": "settle", "exchange": ["后脚抵住石缝，肩头随喘息下沉", "手停在护臂前，视线抬回对方眼睛"], "acting": ["贺川", "眼神从对手的手移回脸上，嘴角收紧"], "frameOn": "贺川"}
+    ],
+    "endState": "沈青抢回半步，贺川守住，左右未换。"
+  }
+}

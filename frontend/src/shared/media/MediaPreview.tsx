@@ -37,18 +37,20 @@ function InlinePlayer({ media, onError }: { media: Media; onError: () => void })
   </>;
 }
 
-export function MediaPreview({ media, compact = false, eager = false, inlineControls = false }: {
-  media: Media; compact?: boolean; eager?: boolean; inlineControls?: boolean;
+export function MediaPreview({ media, compact = false, eager = false, inlineControls = false, fitContent = false }: {
+  media: Media; compact?: boolean; eager?: boolean; inlineControls?: boolean; fitContent?: boolean;
 }) {
   const [playing, setPlaying] = useState(false);
   const [failed, setFailed] = useState(false);
   const fail = () => { setFailed(true); setPlaying(false); };
-  return <div className={`media-preview nodrag nopan ${compact || media.video ? "media-preview--compact" : ""}${inlineControls ? " media-preview--inline-controls" : ""}`}>
+  return <div className={`media-preview nodrag nopan ${compact || media.video ? "media-preview--compact" : ""}${inlineControls ? " media-preview--inline-controls" : ""}${fitContent ? " media-preview--fit-content" : ""}`}>
     {media.video && playing ? inlineControls ? <InlinePlayer media={media} onError={fail} />
       : <video src={media.video} poster={media.image} controls autoPlay playsInline preload="metadata"
           onError={fail} aria-label={media.alt} /> : (
       <>
         {media.image ? <img src={media.image} alt={media.alt} loading={eager ? "eager" : "lazy"} draggable={false} />
+          : fitContent && media.video && !failed ? <video src={media.video} preload="metadata" playsInline
+            aria-label={media.alt} onError={fail} />
           : <div className="media-empty">{media.video ? <Film size={25} /> : <ImageIcon size={25} />}</div>}
         {media.video && !failed &&
           <button type="button" className="media-play" onClick={event => { event.stopPropagation(); setPlaying(true); }}

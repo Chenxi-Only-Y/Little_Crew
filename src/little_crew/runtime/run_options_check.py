@@ -35,7 +35,8 @@ def main() -> int:
     from little_crew.runtime import run_options as RO
 
     print(); print("A. 角色锚点解析")
-    with tempfile.TemporaryDirectory() as td:
+    from little_crew.models.image_test_profile import image_test_profile
+    with image_test_profile(), tempfile.TemporaryDirectory() as td:
         d = Path(td)
         png = d / "sheet.png"
         png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
@@ -121,7 +122,8 @@ def main() -> int:
     except ValueError:
         bad_path = True
     check("E3 ★★★ 非法路径 -> 报错（不被当成云端）", bad_path, "")
-    spec_c, be_c = RO.pick_main_spec("", "cloud")
+    with image_test_profile():
+        spec_c, be_c = RO.pick_main_spec("", "cloud")
     check("E4 ★★ 云端路径默认模型是 gpt-image-2.6-sunburst",
           spec_c.model_id == "gpt-image-2.6-sunburst", spec_c.model_id)
 

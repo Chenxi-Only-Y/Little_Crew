@@ -1,9 +1,9 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import * as Slider from "@radix-ui/react-slider";
-import { ArrowLeft, Check, ChevronDown, ChevronRight, RotateCcw } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, ChevronRight, RotateCcw, Search } from "lucide-react";
 import type { CanvasModelChoice } from "../../shared/api/client";
-import catalog from "../../../../contracts/engines.json";
+import catalog from "../../../../contracts/engines.json" with { type: "json" };
 
 export type Effort = "none" | "low" | "medium" | "high" | "max";
 export type Tuning = { temperature?: number; effort?: Effort; maxTokens?: number };
@@ -56,6 +56,7 @@ export function ModelMenu({ label, model, choices, disabled, onChange, reasoning
   const popup = useRef<HTMLDivElement>(null);
   const heightBeforeChange = useRef<number | undefined>(undefined);
   const resizeAnimation = useRef<Animation | undefined>(undefined);
+  const [query, setQuery] = useState("");
   const [page, setPage] = useState<ModelView>();
   const selected = choices.find(choice => choice.id === model);
   const title = selected?.menuTitle ?? selected?.title ?? "已移除的模型";
@@ -66,6 +67,7 @@ export function ModelMenu({ label, model, choices, disabled, onChange, reasoning
     if (next === view) return;
     heightBeforeChange.current = popup.current?.getBoundingClientRect().height;
     resizeAnimation.current?.cancel();
+    setQuery("");
     setPage(next);
   }
 
@@ -85,6 +87,7 @@ export function ModelMenu({ label, model, choices, disabled, onChange, reasoning
   const groups = new Map<string, ModelOption[]>();
   for (const choice of choices) {
     const provider = choice.provider ?? "模型";
+    if (choices.length > 5 && ![provider, choice.id, choice.title, choice.menuTitle].join(" ").toLowerCase().includes(query.trim().toLowerCase())) continue;
     const group = groups.get(provider);
     if (group) group.push(choice);
     else groups.set(provider, [choice]);
@@ -117,6 +120,7 @@ export function ModelMenu({ label, model, choices, disabled, onChange, reasoning
         } else {
           resizeAnimation.current?.cancel();
           heightBeforeChange.current = undefined;
+          setQuery("");
           setPage(undefined);
         }
       }} onClick={event => event.stopPropagation()} onDoubleClick={event => event.stopPropagation()} onKeyDown={event => {
@@ -138,6 +142,15 @@ export function ModelMenu({ label, model, choices, disabled, onChange, reasoning
           {effort && <button type="button" className="engine-model-back" onClick={() => showView("effort")} aria-label="返回推理强度">
             <ArrowLeft size={14} aria-hidden="true" />模型
           </button>}
+          {choices.length > 5 && <label className="engine-search"><Search size={15} />
+            <input aria-label="搜索模型或供应商" placeholder="搜索模型或供应商" value={query}
+              onChange={event => setQuery(event.currentTarget.value)} onKeyDown={event => {
+                if (event.nativeEvent.isComposing || !["Enter", "ArrowDown"].includes(event.key)) return;
+                event.preventDefault();
+                const first = popup.current?.querySelector<HTMLButtonElement>(".engine-model-option:enabled");
+                if (event.key === "ArrowDown") first?.focus();
+                else first?.click();
+              }} /></label>}
           <div className="engine-model-options" onKeyDown={event => {
             if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
             const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
@@ -147,6 +160,7 @@ export function ModelMenu({ label, model, choices, disabled, onChange, reasoning
             const step = event.key === "ArrowDown" ? 1 : -1;
             buttons[(index + step + buttons.length) % buttons.length]?.focus();
           }}>
+            {!groups.size && <p role="status" className="engine-no-match">暂无匹配模型</p>}
             {Array.from(groups, ([provider, models]) => <div key={provider} className="engine-model-group" role="group" aria-label={provider}>
               <div className="engine-model-group-label">{provider}</div>
               {models.map(choice => <button key={choice.id} type="button" className="engine-model-option"
@@ -256,7 +270,9 @@ export function ModelSampling({ model, label, preset, value, disabled, onChange,
         </select>
       </label>
       {outputLimit && <label className="engine-tuning-option">输出上限（tokens）
-        <input aria-label="输出上限（tokens）" type="number" min={512} max={65536} step={1} placeholder={String(defaults.maxTokens)}
+        <input aria-label="输出上限（tokens）" type="number" min={512} max={65536} step={1}
+          placeholder={preset === "storyboard" ? "自动 32K–64K" : String(defaults.maxTokens)}
+          title={preset === "storyboard" ? "留空默认 32K，长场次或复杂动作自动升至 64K。填写后按指定上限执行，受模型容量限制。" : undefined}
           disabled={disabled} value={value.maxTokens ?? ""} onChange={event => {
             const limit = event.target.valueAsNumber;
             onChange({ ...value, maxTokens: Number.isNaN(limit) ? undefined : limit });

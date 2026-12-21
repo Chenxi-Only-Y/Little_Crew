@@ -24,6 +24,8 @@
 
 from __future__ import annotations
 
+from little_crew.agent import cancellation
+
 import base64
 from contextlib import nullcontext
 import json
@@ -64,7 +66,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 from little_crew import net
 from little_crew.agent.shot_direction import first_frame_prompt
-from little_crew.config import env_value
+from little_crew.models.http_image import openai_image_backend, openai_image_key
 
 #: 默认云端模型（Sudorelay；2.6 的 edits 可用）
 DEFAULT_MODEL = "gpt-image-2.6-sunburst"
@@ -158,31 +160,37 @@ def render_one(shot: Any, anchor: str, out_dir: str | Path, *,
                         "anchor": anchor or "", "model": model,
                         "prompt": prompt,
                         "seconds": 0.0, "reused": True, "key": ckey}
-        key = str(env_value("SUDORELAY_API_KEY", "") or "")
-        if not key:
-            return {"shotId": sid, "ok": False, "error": "缺少 SUDORELAY_API_KEY"}
         t0 = time.time()
         try:
+            backend = openai_image_backend(model)
+            key = openai_image_key(backend)
+            if not key:
+                return {"shotId": sid, "ok": False, "error": f"缺少 {backend.api_key_env}"}
+            request_model = backend.request_model or model
             with net.request_budget(None) if authorize else nullcontext():
                 if anchor and Path(anchor).is_file():
                     data = Path(anchor).read_bytes()
                     ctype = "image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+                    if cancellation.cancelled():
+                        return {"shotId": sid, "ok": False, "cancelled": True, "error": "已取消，未提交"}
                     if authorize:
                         authorize(model)
                     raw = net.post_multipart(
-                        "https://api.sudorelay.com/v1/images/edits",
-                        {"model": model, "prompt": prompt, "size": size, "n": "1"},
+                        f"{backend.endpoint}{backend.path.removesuffix('/generations')}/edits",
+                        {"model": request_model, "prompt": prompt, "size": size, "n": "1"},
                         {"image": (f"ref.{ctype.split('/')[-1]}", data)},
                         headers={"Authorization": f"Bearer {key}",
                                  "User-Agent": "OpenAI/Python 1.0"}, timeout=600)
                 else:
-                    body = json.dumps({"model": model, "prompt": prompt,
+                    body = json.dumps({"model": request_model, "prompt": prompt,
                                        "size": size, "n": 1}).encode()
                     req = net.urllib.request.Request(
-                        "https://api.sudorelay.com/v1/images/generations", data=body,
+                        f"{backend.endpoint}{backend.path}", data=body,
                         method="POST", headers={"Authorization": f"Bearer {key}",
                                                 "Content-Type": "application/json",
                                                 "User-Agent": "OpenAI/Python 1.0"})
+                    if cancellation.cancelled():
+                        return {"shotId": sid, "ok": False, "cancelled": True, "error": "已取消，未提交"}
                     if authorize:
                         authorize(model)
                     with net.urlopen(req, timeout=600) as resp:
@@ -224,9 +232,7 @@ def render_plan(shots: Iterable[Any], plan_rows: Iterable[Mapping[str, Any]],
                 model: str = DEFAULT_MODEL, extra: str = "",
                 workers: int = DEFAULT_WORKERS, authorize=None) -> dict:
     """按计划渲一批关键镜（**云端并行**）。返回 `{ok, rendered, failed, records}`。"""
-    from concurrent.futures import ThreadPoolExecutor
-
-    from little_crew.agent.llm import map_with_usage
+    from little_crew.runtime.render import map_render_jobs
 
     by_id = {str(getattr(s, "shot_id", "") if not isinstance(s, Mapping)
                  else s.get("shot_id") or ""): s for s in shots}
@@ -255,14 +261,17 @@ def render_plan(shots: Iterable[Any], plan_rows: Iterable[Mapping[str, Any]],
         return rec
 
     if workers > 1 and len(its) > 1:
-        with ThreadPoolExecutor(max_workers=min(workers, len(its))) as ex:
-            records += map_with_usage(ex, _one, its)
+        records += map_render_jobs(_one, its, min(workers, len(its)))
     else:
-        records += [_one(it) for it in its]
+        for item in its:
+            if cancellation.cancelled():
+                break
+            records.append(_one(item))
     ok = [r for r in records if r.get("ok")]
     reused = len([r for r in ok if r.get("reused")])
     new_calls = len(ok) - reused
-    return {"ok": bool(ok), "rendered": len(ok),
+    return {"ok": bool(ok) and not cancellation.cancelled(), "cancelled": cancellation.cancelled(),
+            "rendered": len(ok),
             "failed": len(records) - len(ok), "records": records,
             "workers": workers, "reused": reused, "newCalls": new_calls,
             "unitCny": 0.05,

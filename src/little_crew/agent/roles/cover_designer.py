@@ -250,6 +250,38 @@ def judge_grid(sheet_path: str | Path, *, n: int, cols: int = GRID_COLS,
             "bad": [int(x) for x in bad if isinstance(x, (int, float))] if isinstance(bad, list) else []}
 
 
+def _local_pick(valid):
+    """Compare luminance samples. No face or story assessment."""
+    try:
+        from PIL import Image, ImageStat
+    except ImportError:
+        return {"ok": True, "pick": 1, "reason": "缺少图像分析组件，仅按文件初筛顺序选取"}
+    scores = []
+    for index, (_, path) in enumerate(valid, 1):
+        try:
+            with Image.open(path) as image:
+                if image.width * image.height > 50_000_000:
+                    continue
+                image.thumbnail((192, 192))
+                sample = image.convert("L")
+                w, h = sample.size
+                if min(w, h) < 8:
+                    continue
+                centre = ImageStat.Stat(sample.crop((w // 4, h // 4, w * 3 // 4, h * 3 // 4)))
+                hist = sample.histogram()
+                clipped = (sum(hist[:5]) + sum(hist[-5:])) / (w * h)
+                contrast = min(centre.stddev[0], 60)
+                score = contrast * (1 - clipped) - abs(centre.mean[0] - 128) / 8
+                scores.append((round(score, 2), index))
+        except (OSError, ValueError, Image.DecompressionBombError):
+            continue
+    if not scores:
+        return {"ok": False, "error": "封面候选无法解码或尺寸超限"}
+    _, pick = max(scores, key=lambda item: item[0])
+    reason = f"按中央明暗层次和极亮极暗区域占比比较了 {len(scores)} 张图" if len(scores) > 1 else "仅一张可读候选图"
+    return {"ok": True, "pick": pick, "reason": reason}
+
+
 def select_cover(images: Mapping[str, str], out_dir: str | Path, *,
                  client: Any = None, max_candidates: int = DEFAULT_MAX_CANDIDATES,
                  title: str = "", local_only: bool = False) -> dict:
@@ -264,7 +296,7 @@ def select_cover(images: Mapping[str, str], out_dir: str | Path, *,
         report["error"] = "没有可用候选（全部被剔除）"
         return report
     if local_only:
-        picked = {"ok": True, "pick": 1, "reason": "取通过本地画面筛选的第一张候选图"}
+        picked = _local_pick(valid)
     else:
         sheet = build_contact_sheet(valid, out / "cover_candidates.jpg")
         if not sheet.get("ok"):
@@ -738,7 +770,7 @@ def generate_cover(ref_images: Iterable[str | Path], out_dir: str | Path, *,
     import time
 
     from little_crew import net
-    from little_crew.config import env_value
+    from little_crew.models.http_image import openai_image_backend, openai_image_key
 
     out = Path(str(out_dir))
     out.mkdir(parents=True, exist_ok=True)
@@ -748,10 +780,6 @@ def generate_cover(ref_images: Iterable[str | Path], out_dir: str | Path, *,
         report["error"] = "没有可用的参考图（角色设定图缺失）"
         return report
     ref = refs[0]
-    key = str(env_value("SUDORELAY_API_KEY", "") or "")
-    if not key:
-        report["error"] = "缺少 SUDORELAY_API_KEY"
-        return report
     prompt = (_COVER_PROMPT
               .replace("{character}", (f"角色设定：{character}。" if character else ""))
               .replace("{story}", (f"故事氛围：{story}。" if story else ""))
@@ -762,12 +790,16 @@ def generate_cover(ref_images: Iterable[str | Path], out_dir: str | Path, *,
                         else "左侧留白处**不要写任何文字**（标题稍后由后期叠加，保证字形正确）。")))
     data = ref.read_bytes()
     ctype = "image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
-    fields = {"model": model, "prompt": prompt, "size": size, "n": "1"}
     files = {"image": (f"ref.{ctype.split('/')[-1]}", data)}
     t0 = time.time()
     try:
+        backend = openai_image_backend(model)
+        key = openai_image_key(backend)
+        if not key:
+            return {**report, "error": f"缺少 {backend.api_key_env}"}
+        fields = {"model": backend.request_model or model, "prompt": prompt, "size": size, "n": "1"}
         raw = net.post_multipart(
-            "https://api.sudorelay.com/v1/images/edits", fields, files,
+            f"{backend.endpoint}{backend.path.removesuffix('/generations')}/edits", fields, files,
             headers={"Authorization": f"Bearer {key}",
                      "User-Agent": "OpenAI/Python 1.0"}, timeout=600)
         obj = json.loads(raw.decode("utf-8", errors="replace"))
@@ -861,19 +893,15 @@ def _edit_image_call(ref_path: str | Path, prompt: str, *,
 
     ⚠️ 架构约束（R1）：review 层不能 import runtime —— 否则反向依赖被守卫拦下
     （2026-11-15 实测：封面设计师直接借 runtime.sudorelay_edits 当场违规）。
-    所以这里只用 `net` 与 `config`，与 `generate_cover` 同一套调用形态。
+    与 `generate_cover` 共用已登记的 Images API 通道和 `net`。
     """
     import base64
     import time
 
     from little_crew import net
-    from little_crew.config import env_value
+    from little_crew.models.http_image import openai_image_backend, openai_image_key
 
     rep: dict = {"ok": False}
-    key = str(env_value("SUDORELAY_API_KEY", "") or "")
-    if not key:
-        rep["error"] = "缺少 SUDORELAY_API_KEY"
-        return rep
     ref = Path(str(ref_path))
     if not ref.is_file():
         rep["error"] = f"参考图不存在：{ref}"
@@ -882,9 +910,13 @@ def _edit_image_call(ref_path: str | Path, prompt: str, *,
     ctype = "image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
     t0 = time.time()
     try:
+        backend = openai_image_backend(model)
+        key = openai_image_key(backend)
+        if not key:
+            return {**rep, "error": f"缺少 {backend.api_key_env}"}
         raw = net.post_multipart(
-            "https://api.sudorelay.com/v1/images/edits",
-            {"model": model, "prompt": prompt, "size": size, "n": "1"},
+            f"{backend.endpoint}{backend.path.removesuffix('/generations')}/edits",
+            {"model": backend.request_model or model, "prompt": prompt, "size": size, "n": "1"},
             {"image": (f"ref.{ctype.split('/')[-1]}", data)},
             headers={"Authorization": f"Bearer {key}",
                      "User-Agent": "OpenAI/Python 1.0"}, timeout=timeout_s)

@@ -5,9 +5,7 @@
 
 设计说明
 --------
-**为什么不用 pytest**：核心层刻意保持零第三方依赖（见 ARCHITECTURE.md §5.2），
-测试也不例外。这样在任何只有 Python 3.12 的机器上都能验证正确性 ——
-包括离线环境与答辩现场。
+核心自检沿用单独的命令入口，同时收集 tests/ 的 pytest 和 frontend/tests/ 的 Node 测试。
 
 本脚本把每个套件作为**子进程**运行，原因有二：
   1. 各套件会调用 `sys.stdout.reconfigure(encoding="utf-8")`，同进程重复调用有副作用
@@ -32,7 +30,7 @@ SRC = PLATFORM / "src"
 #: 放在 ``tests/`` 下的是**跨层集成测试**（架构守卫允许它那样做）。
 SUITES: list[tuple[str, list[str], int | None]] = [
     ("IR 规范化与哈希", [sys.executable, "-m", "little_crew.ir.test_canonical"], 37),
-    ("编译器与能力矩阵", [sys.executable, "-m", "little_crew.compiler.test_compiler"], 166),
+    ("编译器与能力矩阵", [sys.executable, "-m", "little_crew.compiler.test_compiler"], 167),
     ("真实环境回归", [sys.executable, "-m", "little_crew.compiler.test_real_env"], 19),
     ("IR 出口（三模态×双通道）", [sys.executable, "-m", "little_crew.compiler.exits_check"], 19),
     ("模型授权门禁", [sys.executable, "-m", "little_crew.governance.test_license"], 33),
@@ -172,7 +170,7 @@ SUITES: list[tuple[str, list[str], int | None]] = [
     # ⚠️ 这一套用**假通道**：H3 单镜约 340 秒，真打服务的测试没人会跑，
     # 而没人跑的测试等于没有。
     ("H3 音轨渲染", [sys.executable, "-m", "little_crew.runtime.h3_video_check"], 31),
-    ("口型视频通道", [sys.executable, "-m", "little_crew.runtime.lipsync_check"], 26),
+    ("口型视频通道", [sys.executable, "-m", "little_crew.runtime.lipsync_check"], 27),
     ("音频来源（原生音频/TTS）", [sys.executable, "-m", "little_crew.runtime.voice_source_check"], 9),
     ("剧组编制（职业可选）", [sys.executable, "-m", "little_crew.runtime.crew_profile_check"], 24),
     ("无限画布后端（依赖图）", [sys.executable, "-m", "little_crew.runtime.pipeline_graph_check"], 20),
@@ -214,8 +212,8 @@ SUITES: list[tuple[str, list[str], int | None]] = [
     ("尾帧导出", [sys.executable, "-m", "little_crew.runtime.tail_frames_check"], 8),
     # A/B（P3，2026-11-24）：双计划对比（纯函数）
     ("双计划对比", [sys.executable, "-m", "little_crew.runtime.compare_check"], 12),
-    # 人工控制端到端（2026-11-24）：真实 _mark + checkpoint + 续跑/打回镜头
-    ("人工控制端到端", [sys.executable, "-m", "pytest", "tests/test_human_control_e2e.py", "-q"], None),
+    ("后端 pytest", [sys.executable, str(PLATFORM / "tests" / "pytest_offline.py")], None),
+    ("前端 Node 测试", ["node", "--test", "frontend/tests/*.test.mjs"], None),
     ("架构依赖守卫", [sys.executable, str(PLATFORM / "tests" / "test_architecture.py")], None),
 ]
 
@@ -283,6 +281,14 @@ def main() -> int:
             ok = False
             out += "\n套件未报告真实执行数。"
 
+        if expected is None and ok and name in {"后端 pytest", "前端 Node 测试"}:
+            import re
+            matched = re.search(r"(\d+) passed" if name == "后端 pytest" else r"(?:ℹ|#) pass (\d+)", out)
+            if matched:
+                passed = int(matched[1])
+                count = passed, passed
+                total_passed += passed
+                total_executed += passed
         mark = "-" if was_skipped else "v" if ok else "X"
         count_txt = ("跳过" if was_skipped else f"{count[0]}/{count[1]} 项" if count else "—")
         print(f" [{mark}] {name:20} {count_txt:>8}   {elapsed:5.2f}s")

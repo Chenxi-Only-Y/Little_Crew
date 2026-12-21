@@ -238,6 +238,8 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("--web", default="",
                     help="可选：前端构建产物目录（如 frontend/dist）。"
                          "设了它则由本服务托管工作台，单进程即可打开")
+    sv.add_argument("--tls-cert", default="", help="HTTPS 证书链（PEM）")
+    sv.add_argument("--tls-key", default="", help="HTTPS 私钥（PEM）")
 
     sb = sub.add_parser("submit", help="提交一集（异步，返回 runId）")
     sb.add_argument("--script", default="", help="剧本文件路径")
@@ -289,6 +291,13 @@ def build_parser() -> argparse.ArgumentParser:
     restore.add_argument("archive")
     restore.add_argument("--workspace-root", required=True)
 
+    mcp = sub.add_parser("director-mcp", help="启动小导的本机 MCP 接入进程")
+    mcp.add_argument("--port", type=int, default=8792, help="已打开的小剧组本机服务端口")
+    plugin = sub.add_parser("director-plugin", help="生成小导本机插件并输出客户端安装命令")
+    plugin.add_argument("client", choices=("codex", "deepseek", "antigravity", "mcp"))
+    plugin.add_argument("--profile", default="web", help="DeepSeek Harness profile")
+    plugin.add_argument("--install", action="store_true", help="通过客户端 CLI 安装插件，不授权画布")
+
     return p
 
 
@@ -308,6 +317,30 @@ def main(argv: list[str] | None = None) -> int:
     if not args.command:
         build_parser().print_help()
         return ExitCode.USAGE
+
+    if args.command == "director-plugin":
+        from little_crew.runtime.director_plugins import prepare
+
+        if args.install:
+            from little_crew.cli.director_mcp import install
+            if args.client == "mcp":
+                print("通用 MCP 请去掉 --install 以输出配置。", file=sys.stderr)
+                return ExitCode.USAGE
+            return install([args.client, "--profile", args.profile])
+        try:
+            print(prepare(args.client, args.profile)["command"])
+            return ExitCode.OK
+        except (ValueError, OSError) as exc:
+            print(str(exc), file=sys.stderr)
+            return ExitCode.ENVIRONMENT
+
+    if args.command == "director-mcp":
+        from little_crew.cli.director_mcp import serve_stdio
+
+        if not 1 <= args.port <= 65535:
+            print("本机工作台端口无效。", file=sys.stderr)
+            return ExitCode.USAGE
+        return serve_stdio(args.port)
 
     if args.command == "workspace-restore":
         from pathlib import Path

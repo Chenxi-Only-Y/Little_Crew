@@ -1,0 +1,8 @@
+.repair-region { display: grid; gap: 12px; margin-block: 12px; }
+.repair-region [role="group"] { display: flex; gap: 4px; flex-wrap: wrap; }
+.repair-region button { border: 0; background: transparent; color: inherit; padding: 6px 12px; border-radius: 16px; font: inherit; cursor: pointer; }
+.repair-region button[aria-pressed="true"] { background: var(--lc-color-text, #eef0f3); color: var(--lc-color-bg, #141519); }
+.repair-region-image { position: relative; max-width: 100%; width: fit-content; margin-inline: auto; overflow: hidden; touch-action: none; cursor: crosshair; user-select: none; }
+.repair-region-image img { display: block; max-height: 34vh; max-width: 100%; height: auto; width: auto; pointer-events: none; }
+.repair-region-image i { position: absolute; box-shadow: 0 0 0 100vmax #0007, inset 0 0 0 2px #fff; pointer-events: none; }
+.repair-region small { color: var(--lc-color-muted); line-height: 1.6; }

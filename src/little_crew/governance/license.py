@@ -27,6 +27,7 @@
 --------
 本模块**不是法律意见**。它做的是把已核实的授权事实编成可执行检查，
 并在"未核实/信源冲突"时**保守拒绝**。任何真实商用场景都应以官方页面为准。
+地区信息保留在目录与部署上下文中，供查询和审计使用。
 """
 
 from __future__ import annotations
@@ -91,7 +92,7 @@ class LicenseInfo:
     commercial_use: bool
     #: 免费商用的年营收上限（美元）。None = 无门槛。
     revenue_threshold_usd: int | None = None
-    #: 授权排除的部署地区（ISO 3166-1 alpha-2 国家码或区域码）。
+    #: 供应商条款列出的排除地区，供查询和审计使用。
     excluded_regions: tuple[str, ...] = ()
     #: 是否要求在产品界面显著标注模型名称。
     attribution_required: bool = False
@@ -124,11 +125,34 @@ class LicenseInfo:
 class DeploymentContext:
     """部署方的实际情形。决定授权是否适用。"""
 
-    region: str = "CN"                      # 部署地区（ISO alpha-2）
+    region: str = "CN"                      # 部署地区，用于审计记录
     commercial: bool = False                # 是否商用
     annual_revenue_usd: int = 0             # 年营收（美元）
     #: 是否愿意接受 AUP 条款（如 SDXL 的禁止用途）
     accepts_aup: bool = True
+
+    @classmethod
+    def from_config(cls) -> "DeploymentContext":
+        from little_crew.config import env_value
+
+        def boolean(key: str, default: str) -> bool:
+            value = env_value(key, default).strip().lower()
+            if value in {"true", "yes", "1", "on"}:
+                return True
+            if value in {"false", "no", "0", "off"}:
+                return False
+            raise ValueError(f"{key} 必须是布尔值")
+
+        try:
+            revenue = int(env_value("DEPLOY_ANNUAL_REVENUE_USD", "0"))
+            if revenue < 0:
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError("DEPLOY_ANNUAL_REVENUE_USD 必须是非负整数") from exc
+        region = env_value("DEPLOY_REGION", "CN").strip().upper()
+        return cls(region=region,
+                   commercial=boolean("DEPLOY_COMMERCIAL", "false"), annual_revenue_usd=revenue,
+                   accepts_aup=boolean("DEPLOY_ACCEPTS_AUP", "true"))
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -250,6 +274,10 @@ LICENSE_CATALOG: Mapping[str, LicenseInfo] = {
         note="仅生成器乐，不生成人声/歌词"),
 
     # ---------- 附 AUP 条款 ----------
+    "krea2-turbo": LicenseInfo(
+        "Krea 2 Community v1", commercial_use=True, revenue_threshold_usd=1_000_000,
+        verified=True, has_aup=True,
+        note="https://www.krea.ai/krea-2-licensing §2.3 (2026-12-16). 仅限基础模型，不含第三方 LoRA。"),
     "sdxl-base-1.0": LicenseInfo(
         CREATIVEML_RAIL, commercial_use=True, has_aup=True, verified=True,
         note="CreativeML Open RAIL++-M，带可接受使用政策（AUP）禁止用途条款"),
@@ -326,18 +354,16 @@ LICENSE_CATALOG: Mapping[str, LicenseInfo] = {
     "image-cloud": LicenseInfo(
         "OpenAI-compatible Image API ToS", commercial_use=True, verified=False,
         note="⚠️ 服务条款未逐条核实：云端出图 API 的商用归属权与留存条款需部署方核实"),
+    "sudocode-image-api": LicenseInfo(
+        "SudoCode 用户协议 v1.2", commercial_use=True, verified=True, has_aup=True,
+        note="2026-12-11 核对 https://sudocode.chat/user-agreement。"
+             "§3.4 允许商业项目开发与应用调用；§4.4 要求遵守上游模型条款；"
+             "§6 说明用户保留依法享有的内容权利，并承担生成内容的使用责任。"),
     "breeze-tts-local": LicenseInfo(
         "Breeze TTS GGUF / Local Runtime", commercial_use=True, verified=False,
         note="⚠️ 待核实：本地 breeze-tts-2 模型与参考音色的商用再分发条款需部署方核实"),
 }
 
-
-_EU_COUNTRIES: frozenset[str] = frozenset({
-    "EU",
-    "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR",
-    "DE", "GR", "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL",
-    "PL", "PT", "RO", "SK", "SI", "ES", "SE",
-})
 
 _MODEL_ID_ALIASES: dict[str, str] = {
     "mimo-v2.6-flash": "mimo",
@@ -378,7 +404,7 @@ class LicenseGate:
         self.catalog: dict[str, LicenseInfo] = dict(
             LICENSE_CATALOG if catalog is None else catalog
         )
-        self.context = context or DeploymentContext()
+        self.context = context or DeploymentContext.from_config()
 
     # ---- 目录管理 ------------------------------------------------------
 
@@ -389,12 +415,30 @@ class LicenseGate:
     def info(self, model_id: str) -> LicenseInfo | None:
         return lookup_license(model_id, self.catalog)
 
+    def require(self, model_id: str, license_id: str = "", *,
+                verified: bool | None = None) -> None:
+        verdict = self.execution_verdict(license_id or model_id, verified=verified)
+        if not verdict.allowed:
+            raise ValueError(f"{model_id} 的本机模型授权未通过：{verdict.reason}")
+
+    def execution_verdict(self, license_id: str, *, verified: bool | None = None) -> LicenseVerdict:
+        """Apply the deployment policy uniformly to direct and routed execution."""
+        from little_crew.config import env_value
+
+        strict = env_value("LITTLE_CREW_REQUIRE_VERIFIED_LICENSE", "false").strip().lower()
+        require_verified = strict not in {"false", "no", "0", "off"}
+        return self.check(license_id, verified=verified,
+                          allow_development_unverified=not require_verified, require_verified=require_verified)
+
     # ---- 判定 ----------------------------------------------------------
 
-    def check(self, model_id: str, context: DeploymentContext | None = None) -> LicenseVerdict:
+    def check(self, model_id: str, context: DeploymentContext | None = None, *,
+              verified: bool | None = None, allow_development_unverified: bool = False,
+              require_verified: bool = False) -> LicenseVerdict:
         """对单个模型判定。返回携带可读理由的结果。"""
         ctx = context or self.context
         info = self.info(model_id)
+        development = allow_development_unverified and not ctx.commercial and verified is not False
 
         # 0) 目录中无记录 -> 视为未核实
         if info is None:
@@ -406,12 +450,12 @@ class LicenseGate:
                 _allow = allow_unverified_risk()
             except Exception:                                 # noqa: BLE001
                 _allow = False
-            if _allow:
+            if not require_verified and (_allow or development):
                 return LicenseVerdict(
                     Verdict.ALLOW, model_id,
-                    reason=(f"模型 {model_id!r} 无授权记录，但用户显式接受风险"
-                            f"（LITTLE_CREW_ALLOW_UNVERIFIED=1）"),
-                    triggered_rule="NO_RECORD_ACCEPTED_RISK",
+                    reason=(f"模型 {model_id!r} 无授权记录，"
+                            + ("用户已显式接受风险" if _allow else "仅允许当前非商用开发环境试用")),
+                    triggered_rule="NO_RECORD_ACCEPTED_RISK" if _allow else "NO_RECORD_DEVELOPMENT",
                 )
             return LicenseVerdict(
                 Verdict.NEEDS_REVIEW, model_id,
@@ -427,7 +471,7 @@ class LicenseGate:
                 triggered_rule="CONFLICTING_SOURCES",
             )
         unverified_accepted = False
-        if not info.verified:
+        if not info.verified or verified is False:
             # **自定义供应商**：用户自备 key、自担授权责任（2026-11-13）。
             # 默认仍拒绝；只有显式 `LITTLE_CREW_ALLOW_UNVERIFIED=1` 才允许继续进入规则检查，
             # 绝不能跳过后续的商用/地区/营收/AUP 限制与归属署名要求。
@@ -437,7 +481,7 @@ class LicenseGate:
                 _allow = allow_unverified_risk()
             except Exception:                                 # noqa: BLE001
                 _allow = False
-            if not _allow:
+            if require_verified or not (_allow or development):
                 return LicenseVerdict(
                     Verdict.NEEDS_REVIEW, model_id,
                     reason=f"授权未核实，拒绝自动启用：{info.note}",
@@ -453,20 +497,7 @@ class LicenseGate:
                 triggered_rule="NONCOMMERCIAL_IN_COMMERCIAL_CTX",
             )
 
-        # 2) 地区排除（将 EU 展开到全部欧盟成员国 ISO 码，并去空白）
-        region = (ctx.region or "").strip().upper()
-        excluded = {r.strip().upper() for r in info.excluded_regions if r.strip()}
-        if "EU" in excluded:
-            excluded |= _EU_COUNTRIES
-        if region and region in excluded:
-            return LicenseVerdict(
-                Verdict.DENY, model_id,
-                reason=f"授权排除部署地区 {region}（排除清单 "
-                       f"{', '.join(info.excluded_regions)}）",
-                triggered_rule="REGION_EXCLUDED",
-            )
-
-        # 3) 营收门槛（仅商用场景下有意义；规则要求 < threshold，故 >= threshold 拒绝）
+        # 2) 营收门槛（仅商用场景下有意义；规则要求 < threshold，故 >= threshold 拒绝）
         if (ctx.commercial and info.revenue_threshold_usd is not None
                 and ctx.annual_revenue_usd >= info.revenue_threshold_usd):
             return LicenseVerdict(
@@ -476,7 +507,7 @@ class LicenseGate:
                 triggered_rule="REVENUE_THRESHOLD_EXCEEDED",
             )
 
-        # 4) AUP 条款
+        # 3) AUP 条款
         if info.has_aup and not ctx.accepts_aup:
             return LicenseVerdict(
                 Verdict.DENY, model_id,
@@ -489,10 +520,10 @@ class LicenseGate:
         if unverified_accepted:
             return LicenseVerdict(
                 Verdict.ALLOW, model_id,
-                reason=(f"授权**未核实**，但用户显式接受风险"
-                        f"（LITTLE_CREW_ALLOW_UNVERIFIED=1）：{info.note}"),
+                reason=(f"授权未核实，{'用户已显式接受风险' if _allow else '仅允许当前非商用开发环境试用'}："
+                        f"{info.note}"),
                 attribution_text=attr,
-                triggered_rule="UNVERIFIED_ACCEPTED_RISK",
+                triggered_rule="UNVERIFIED_ACCEPTED_RISK" if _allow else "UNVERIFIED_DEVELOPMENT",
             )
         return LicenseVerdict(
             Verdict.ALLOW, model_id,

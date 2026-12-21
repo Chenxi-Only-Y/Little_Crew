@@ -7,6 +7,13 @@ from math import isfinite
 import re
 from typing import Any
 
+from little_crew.agent.directing import ACTION_INTENTS
+from little_crew.agent.shot_flow import flow_fields, performance_marks
+from little_crew.agent.messages import MIN_INSERT_SECONDS, MIN_SHOT_SECONDS
+from little_crew.ir.motion import Beat, MotionShot, Segment, valid_formation
+from little_crew.ir.staging import BeatCue, Stage
+from little_crew.ir.shot_lexicon import camera_pitch
+
 
 SCREENWRITER_RULES = """【给分镜和对白制作的剧本补充规则】
 保留关键事件、人物关系、信息揭示顺序和原文关键台词。标出说话者及听者的可见反应，沿用原有 dialogue 结构和原句顺序。长句交给分镜按语义停顿安排，别为凑时长自行删改。
@@ -29,6 +36,83 @@ def blocking_action(text: str, fallback: str = "stand") -> str:
     return fallback if fallback in {"walk", "run"} else "stand"
 
 
+def default_angle(size, action, cast, *, opening=False, direction=None, special=""):
+    """Only for newly planned shots without an authored angle. Never alternate by shot number."""
+    d = direction if isinstance(direction, Mapping) else {}
+    if special in ("pov", "over_shoulder"):
+        return "eye_level"
+    eye = d.get("eyeline")
+    if isinstance(eye, dict) and eye.get("visibility") == "in" and isinstance(cast, (list, tuple)):
+        stage = Stage.parse({"stage": d.get("stage")}, cast)
+        levels = {m.who: m.level for m in stage.marks}
+        source, target = eye.get("character"), eye.get("target")
+        if isinstance(source, str) and isinstance(target, str):
+            height = levels.get(source), levels.get(target)
+            if height in (("high", "low"), ("low", "high")):
+                return "high_angle" if height[0] == "high" else "low_angle"
+    if size == "insert" and re.search(r"低头看|俯看|俯视|平放在|摊在|掌心向上", str(d.get("startState") or "")):
+        return "high_angle"
+    if (d.get("continuesPrevious") is True
+            or d.get("importance") == "emotion" or d.get("eyeline")):
+        return "eye_level"
+    if action == "run" and size in ("medium_full", "full", "long"):
+        return "low_angle"
+    if opening and cast and size in ("long", "extreme_long", "establishing", "full", "group_shot"):
+        return "high_angle"
+    return "eye_level"
+
+
+def default_amplitude(size, action, move, direction):
+    """Only fill an omitted value. A locked camera can still film vigorous action."""
+    d = direction if isinstance(direction, Mapping) else {}
+    if action == "run":
+        return "large" if size in ("full", "long", "medium_full") and move == "follow" else "medium"
+    if action == "walk" or d.get("actionIntent") or move in ("whip_pan", "fast_cut"):
+        return "medium"
+    if size in ("insert", "close", "extreme_close", "reaction") or d.get("importance") == "emotion":
+        return "small"
+    return "small" if move == "static" and action in ("stand", "sit") else "medium"
+
+
+def blocking_framing(text: str, size: str, *, direction=None, authored=None) -> tuple[str, str, int, str]:
+    """Respect a camera slate at the start of a shot, never numbers or dialogue in the story."""
+    from little_crew.ir.shot_lexicon import canonical_angle, canonical_shot_size
+    from little_crew.ir.visual_language import lens_for_size
+
+    angle, lens = "eye_level", 50
+    slate = re.match(r"^\s*【([^】\n]{1,60})】", text)
+    if not slate or not text[slate.end():].strip():
+        return size, angle, lens, text
+    fields = {}
+    for part in re.split(r"[、，,·\s]+", slate[1].strip()):
+        if part in {"大远景", "远景", "全景", "中全景", "中景", "近景", "中近景", "特写", "大特写"}:
+            key, value = "size", canonical_shot_size(part)
+        elif part in {"过肩", "主观", "第一人称"}:
+            key, value = "view", canonical_angle(part)
+        elif part in {"平拍", "平视", "俯拍", "仰拍", "鸟瞰", "顶拍", "贴地", "蚁视", "荷兰角"}:
+            key, value = "angle", canonical_angle("平视" if part == "平拍" else part)
+        elif match := re.fullmatch(r"([0-9]{1,3})(?:mm|毫米)", part, re.I):
+            key, value = "lens", int(match[1])
+        else:
+            return size, angle, lens, text
+        if key in fields and fields[key] != value:
+            raise ValueError("同一镜头的拍摄参数有冲突，请只指定一组景别、机位和焦距。")
+        fields[key] = value
+    size = fields.get("size", size)
+    lens = fields.get("lens", lens_for_size(size))
+    if not 8 <= lens <= 300:
+        raise ValueError("分镜焦距需在 8–300 mm 之间。")
+    if "view" in fields and "angle" in fields:
+        pitch = camera_pitch(fields["view"], {"pitch": fields["angle"]})
+        if not pitch:
+            raise ValueError("过肩或主观视点可搭配平视、俯拍或仰拍。")
+        if direction is not None:
+            direction["pitch"] = pitch
+    if authored is not None:
+        authored.update(fields)
+    return size, fields.get("view") or fields.get("angle", angle), lens, text[slate.end():].strip()
+
+
 def blocking_camera(text: str) -> str | None:
     for pattern, move in (
         (r"固定机位|镜头固定|静止机位", "static"), (r"环绕|绕拍", "orbit"),
@@ -49,18 +133,38 @@ STORYBOARD_RULES = """【拍摄调度与接戏补充规则】
 按需使用多人对话、情绪特写、动作冲突、追逐移动、古装奇幻、悬疑、梦境或回忆。复杂动作可拆镜，追逐明确路线和相对距离，特效写出现到消散的次序，悬疑延后展示尚未揭露的信息，回忆与现实分开记录。只改指定镜头时，检查紧邻镜头的衔接，保留其他剧情。
 保留原镜头表及字段。description 写首帧能观察到的画面信息。新分镜用 direction 记录本镜拍摄说明，未知或无关的键省略：
 {"startState":"人物位置、朝向、视线、外观、持物、场景和时间的起始状态",
- "beats":[{"startSec":0,"endSec":2,"action":"该时间段的可见表演或物理动作","speaker":"说话角色","line":"原句或连续原文片段","sound":"与动作同步的环境或道具声"}],
+ "beats":[{"startSec":0,"endSec":2,"action":"可见动作和反应","speaker":"说话角色","line":"原句或连续原文片段","delivery":"仅对白拍的音色、气息或停顿","sound":"环境或道具声"}],
+ "lightCue":"剧情需要时写变化的光源及落点",
  "endState":"最终站位、姿态、视线、持物、外观损伤、场景变化及未完动作",
+ "endMarks":"双人换位时按 stage.marks 格式写落幅两人的 who、side、depth，下一镜同轴用 stage.axis=match",
+ "eyeline":{"character":"角色名","target":"开场正在看的对象","side":"left 或 right，按观众画面","visibility":"in 或 out"},
+ "pitch":"仅 cameraAngle 为 over_shoulder 或 pov 时可补 high_angle 俯拍、low_angle 仰拍或 eye_level 平视",
+ "importance":"key / emotion / normal / transition / ambient",
+ "actionIntent":"仅动作戏按可见事件选 contact 相碰后分开、bind 持续相抵、evade 错开未碰、stop 主动收住、chase 追逐、dance 舞蹈，其余省略",
+ "criticalChecks":["本镜不能妥协的检查项"],
+ "openingLight":{"source":"光源名","state":"on 或 off"},
+ "endLight":"需接戏的光源写镜末状态，格式同 openingLight",
+ "startFacts":[{"character":"角色名","wardrobe":"穿戴","injury":"可见伤痕","pose":"姿态","position":"相对固定物的位置"}],
+ "endFacts":[{"character":"角色名","wardrobe":"外套湿透","pose":"右手抬至胸口"},{"propId":"letter","prop":"信","position":"桌面左侧"},{"environment":"窗户半开"}],
  "propRefs":[{"propId":"letter","prop":"信"}],
  "startHoldings":[{"character":"角色名","propId":"letter","prop":"信","hand":"right"}],
  "endHoldings":[{"character":"角色名","propId":"letter","prop":"信","hand":"right"}],
- "cutReason":"下一镜承接的事件、动作、视线或场景切换依据",
+ "observer":"跟随谁看，限本场角色，可在画外，客观视点省略",
+ "reveal":"观众新看到什么","blockingChange":"人物相对位置变化","keep":"跨切点必须保留的事实",
+ "compositionIntent":"有意重复才填 hold 停留、echo 呼应或 symmetry 对称",
+ "cutReason":"为什么在这里切到下一镜，以上项按需短写，勿重复画面描述",
  "music":"用户明确要求的配乐，未要求时省略"}
-beats 通常写 1 至 3 段关键表演。时间从本镜 0 秒起算，每段结束不超过 durationSec，区间不重叠。无对白时省略 speaker 与 line，无声音线索时省略 sound。多人对白按顺序分段，时长不足则拆为连续镜头，保持原句内容和顺序。对白、呼吸、脚步、衣物或环境声按实际需要填写，背景音乐需有明确要求。
-下一连续镜先核对上一镜 endState，在 startState 保留其中仍可见的变化。场次、时间或剧情发生变化时写明依据。交付前自检视线、人数、时长、物理接触、持物、光线和状态交接，严重问题在相关镜内修复，仍按原 JSON 输出。"""
+普通表演用 1 至 3 拍。动作戏按转折连续分拍，遵守本场动作要求，最多 12 拍。时间从本镜 0 秒起算，每段结束不超过 durationSec，区间不重叠。无对白时省略 speaker 与 line，无声音线索时省略 sound。多人对白按顺序分段，时长不足则拆为连续镜头，保持原句内容和顺序。对白、呼吸、脚步、衣物或环境声按实际需要填写，背景音乐需有明确要求。
+importance 按导演意图选一个英文值：关键剧情或高潮 key，情绪或人物特写 emotion，普通叙事 normal，过渡 transition，无人的空镜 ambient。criticalChecks 只列导演或用户明确要求、或会改变剧情理解的必需项，从 opening、identity、setting、wardrobe、camera、anatomy、gaze、light、style 中选择，无额外要求可省略。不能为迁就生成难度降低重要性。
+分镜先决定本镜叙事重点、景别与切点。startState 只写开场事实，后续变化只写进 beats 与 endState。剧情依赖门、窗或其他固定物时，写清人物在它的哪一侧，关键道具的位置写进 startFacts 的 position。开场确有局部遮挡时，在 startState 单独写一句「前景物或人物原名遮住角色原名的具体部位」，仅有站位关系时不推断遮挡。过肩镜头从肩后取景，主观镜头沿观察者视野取景，不同时要求观察者正脸入画。开场凝视是叙事重点时才写 eyeline，交给摄影确定视线轴。同场同向保持左右关系，反打交换方向。特写优先把远处目标留在画外。光源开关影响剧情时才填 openingLight，只写动作之前的状态。
+同场时间连续写 continuesPrevious: true，跳时、回忆或空间切换写 false。用 endFacts 分项记录镜末需接续的可见状态，startFacts 只写本镜有意覆盖的项；只用本镜角色和 propRefs 中的真实道具，未出现的示例不要照抄。姿势用人物自身的左右，人物 position 以固定物为参照，不用画面左右。人物移位要交代动作，特写出画不等于离场。每镜仍要写出完整的 endFacts。
+连续镜核对上镜收尾。有依据时，人物事实可另记 appearance、hair、emotion、relationship，道具事实可记 propState。剧情明确要求切点发生变化时用 continuityChange 简述依据。交付前核对视线、人数、时长、接触、持物和光线。"""
 
 STORYBOARD_RULES += """
-propRefs 只登记本镜实际可见且剧本有依据的关键道具，含无人持有的道具。用 startHoldings 与 endHoldings 标明镜头边界的持物状态。角色名取本镜出场表，hand 只取 left、right 或 both。同一道具在不同镜头、propRefs 和持物字段中沿用同一个名称与 propId（字母、数字、下划线或短横线）。不知道时省略该条。若本镜开头有明确时间跳跃，写 continuesPrevious: false 并交代依据。换手发生在本镜内时写进 beats。"""
+propRefs 只登记本镜实际可见且剧本有依据的关键道具，含无人持有的道具。用 startHoldings 与 endHoldings 标明镜头边界的持物状态。开场在地上、镜中才拿起的道具只写入 propRefs 和实际持有时的 endHoldings，不写入 startHoldings。双手插兜时不得同时持物。镜号、广播和旁白不列为出镜人物。角色名取本镜出场表，hand 只取 left、right 或 both。同一道具在不同镜头、propRefs 和持物字段中沿用同一个名称与 propId（字母、数字、下划线或短横线）。不知道时省略该条。若本镜开头有明确时间跳跃，写 continuesPrevious: false 并交代依据。换手发生在本镜内时写进 beats。"""
+
+STORYBOARD_RULES += """
+以下 direction 字段只在有明确意图时写。情绪转折用 startExpression / endExpression 各记一项 [人物,可见神态]，同场接戏沿用上镜收尾，变化写在节拍 acting 里。对白时用听者的目光或呼吸回应，留出反应时间。动作中切写 cutOnAction=true 和 direction.cutMotion=[人物,切点正在进行的动作及方向]，下一镜从中段接。只在主运镜由具体动作触发时用 moveOnBeat 指明从 1 开始的节拍序号，动作前后留稳。需要环境声先入时把声音写在下一镜首拍 sound，soundLeadSec 填 0.05 到 0.4 秒，仅限连续场景中的环境底声，口型与撞击声不提前。"""
 
 PREVIS_RULES = """【白模调度补充规则】
 以当前镜头首态摆关节人偶。按出场表布置左右、进深、朝向、道具位置和出入口，给动作留出可达空间。对话保留正反打的视线轴，追逐按剧情保持运动方向，身体接触按明确接触点留距离。先按剧本与参考资料定位，经确认的接戏状态优先。
@@ -151,13 +255,14 @@ FIRST_FRAME_RULES = (
 
 VIDEO_RULES = (
     "从参考首帧和本镜初态连续过渡到结束状态。维持角色数量、身份、服装、伤损、持物手、"
-    "空间和光线。按先后完成可见动作及接触，听者保持自然反应。只执行本镜指定的主运镜。"
+    "空间和光线。按先后完成指定动作，听者保持自然反应。只执行本镜指定的主运镜。"
     "限制无故位移、肢体穿插、道具消失及额外切镜。"
 )
 
-AUDIO_RULES = (
-    "按说话者与时间顺序使用原对白，听者保持倾听。保留指定呼吸、脚步、衣物、环境音和动作音效，"
-    "声音与触发动作同步。背景音乐仅在明确要求时加入。"
+SOUND_RULES = "环境音和动作音效与画面同步。仅在指定时加入配乐。"
+DIALOGUE_RULES = (
+    "按标注的时间和语气，由指定人物用原文语言清晰说出原对白，短应声也要听清。"
+    "嘴部可见时口型同步，听者不跟读。人声优先于环境音和配乐。"
 )
 
 REVIEW_RULES = """【分镜验收补充规则】
@@ -228,7 +333,7 @@ def remap_direction_props(direction: Any, replacements: Mapping[tuple[str, str],
     if not replacements or not isinstance(direction, Mapping):
         return direction
     updated = dict(direction)
-    for field in ("propRefs", "startHoldings", "endHoldings"):
+    for field in ("propRefs", "startHoldings", "endHoldings", "startFacts", "endFacts"):
         if isinstance(rows := direction.get(field), list):
             updated[field] = [
                 {**row, "propId": replacements[row["propId"], row["prop"].strip()]}
@@ -299,25 +404,117 @@ def holding_caption(value: Any) -> str:
                     for row in normalize_holdings(value))
 
 
-def normalize_direction(value: Any, duration: float, characters: Sequence[str]) -> dict:
+def normalize_facts(rows: Any, characters: Sequence[str], props: Sequence[dict]) -> list[dict]:
+    """Bound and split state by subject and field so one change never replaces the whole cast."""
+    if not isinstance(rows, list):
+        return []
+    by_id = {item["propId"]: item["prop"] for item in props}
+    facts = {}
+    for row in rows[:24]:
+        if not isinstance(row, Mapping):
+            continue
+        actor, key = row.get("character"), row.get("propId")
+        if actor is not None:
+            if not isinstance(actor, str) or actor not in characters:
+                continue
+            subject, fields = {"character": actor}, ("wardrobe", "pose", "position", "injury", "appearance", "hair", "emotion", "relationship")
+        elif key is not None:
+            if not isinstance(key, str) or key not in by_id or row.get("prop") != by_id[key]:
+                continue
+            subject, fields = {"propId": key, "prop": by_id[key]}, ("position", "propState")
+        else:
+            subject, fields = {}, ("environment",)
+        for field in fields:
+            text = row.get(field)
+            if isinstance(text, str) and text.strip():
+                facts[subject.get("character"),subject.get("propId"),field] = {**subject, field: text.strip()[:100]}
+    return list(facts.values())[:16]
+
+
+def contact_state(value: Any, characters: Sequence[str]) -> list[str] | None:
+    """One sustained contact at a cut. [] deliberately clears a previous contact."""
+    if not isinstance(value, list) or len(value) not in (0, 4):
+        return None
+    if not value:
+        return []
+    if not all(isinstance(v, str) and v.strip() and len(v) <= 24 and len(v.splitlines()) == 1 for v in value):
+        return None
+    actor, other, gesture, point = (v.strip() for v in value)
+    if actor != other and actor in characters and other in characters:
+        return [actor, other, gesture, point]
+    return None
+
+
+def contact_caption(value: Any) -> str:
+    if isinstance(value, list) and len(value) == 4 and all(isinstance(v, str) for v in value):
+        actor, other, gesture, point = value
+        return f"{actor}{gesture}{other}的{point}"
+    return ""
+
+
+def normalize_direction(value: Any, duration: float, characters: Sequence[str], *,
+                        dropped_exchanges: list[int] | None = None,
+                        dropped_interactions: list[int] | None = None) -> dict:
     """Keep valid optional notes without changing the legacy shot contract."""
     if not isinstance(value, Mapping):
         return {}
-    result = {key: value[key].strip()[:300] for key in ("startState", "endState", "cutReason", "music")
+    result = {key: value[key].strip()[:300] for key in ("startState", "endState", "cutReason", "music", "continuityChange")
               if isinstance(value.get(key), str) and value[key].strip()}
+    result.update(flow_fields(value, characters))
+    if value.get("importance") in ("key", "emotion", "normal", "transition", "ambient"):
+        result["importance"] = value["importance"]
+    if pitch := camera_pitch("over_shoulder", value):
+        result["pitch"] = pitch
+    event = value.get("actionIntent")
+    if isinstance(event, str) and event in ACTION_INTENTS:
+        result["actionIntent"] = event
+    if valid_formation(value.get("formation"), characters):
+        result["formation"] = value["formation"]
+    marked = value.get("criticalChecks")
+    if isinstance(marked, list):
+        allowed = ("opening", "identity", "setting", "wardrobe", "camera", "anatomy", "gaze", "light", "style")
+        if selected := [k for k in allowed if k in marked]:
+            result["criticalChecks"] = selected
     if refs := normalize_prop_refs(value.get("propRefs")):
         result["propRefs"] = refs
     for key in ("startHoldings", "endHoldings"):
         if holdings := normalize_holdings(value.get(key), characters):
             result[key] = holdings
-    if value.get("continuesPrevious") is False:
-        result["continuesPrevious"] = False
+        elif value.get(key) == []:
+            result[key] = []
+    if isinstance(value.get("continuesPrevious"), bool):
+        result["continuesPrevious"] = value["continuesPrevious"]
+    if isinstance(value.get("pairWithPrevious"), bool):
+        result["pairWithPrevious"] = value["pairWithPrevious"]
+    for key in ("startFacts", "endFacts"):
+        if facts := normalize_facts(value.get(key), characters, shot_prop_refs({"direction": result})):
+            result[key] = facts
+    # Retain explicit direction for preflight, including incomplete choices that need correction.
+    for key, keys in (("eyeline", ("character", "target", "side", "visibility")),
+                      ("openingLight", ("source", "state"))):
+        if value.get(key):
+            note = value[key]
+            result[key] = {k: note[k].strip()[:80] for k in keys
+                           if isinstance(note, Mapping) and isinstance(note.get(k), str)}
+    stage = Stage.parse({**result, "stage": value.get("stage"), "actionIntent": event}, characters)
+    if stage != Stage():
+        result["stage"] = stage.as_dict()
+    if value.get("shortInsert") is True and MIN_INSERT_SECONDS <= duration < MIN_SHOT_SECONDS:
+        result["shortInsert"] = True
+    if not stage.duel and not result.get("actionIntent"):
+        for key in ("startContact", "endContact"):
+            if (contact := contact_state(value.get(key), characters)) is not None:
+                result[key] = contact
     raw_beats = value.get("beats")
     if not isinstance(raw_beats, list):
         return result
     beats = []
     previous_end = 0.0
-    for beat in raw_beats[:12]:
+    pending = set()
+    interactions = {i for i, b in enumerate(raw_beats, 1) if isinstance(b, Mapping) and b.get("interaction")}
+    if dropped_exchanges is not None:
+        pending = {i for i, b in enumerate(raw_beats, 1) if isinstance(b, Mapping) and b.get("exchange")}
+    for index, beat in enumerate(raw_beats[:12], 1):
         if not isinstance(beat, Mapping):
             continue
         start, end = beat.get("startSec"), beat.get("endSec")
@@ -329,21 +526,61 @@ def normalize_direction(value: Any, duration: float, characters: Sequence[str]) 
             continue
         fields = {key: beat[key].strip()[:300] for key in ("action", "sound")
                   if isinstance(beat.get(key), str) and beat[key].strip()}
+        # Expand paired choreography once into the existing shot contract. A written
+        # action takes priority, and a missing partner never implies a hit.
+        pair = beat.get("exchange")
+        if (stage.duel and "action" not in fields
+                and (beat.get("keyAction") is True or beat.get("phase") in ("prepare", "commit", "react", "settle"))
+                and isinstance(pair, list) and len(pair) == 2
+                and all(isinstance(p, str) and 0 < len(p.strip()) <= 120 for p in pair)):
+            clauses = [p.strip() if p.strip().startswith(actor) else actor + p.strip()
+                       for actor, p in zip(stage.duel, pair)]
+            if sum(map(len, clauses)) < 300:
+                fields["action"] = "，".join(clauses)
+                beat = {**beat, "action": fields["action"]}
         speaker, line = beat.get("speaker"), beat.get("line")
         if isinstance(speaker, str) and speaker.strip() in characters and isinstance(line, str) and line.strip():
             fields.update(speaker=speaker.strip(), line=line.strip())
+            delivery = beat.get("delivery")
+            if isinstance(delivery, str) and 0 < len(delivery.strip()) <= 40 and len(delivery.splitlines()) == 1:
+                fields["delivery"] = delivery.strip()
         if fields:
+            if fields.get("action") and beat.get("keyAction") is True:
+                fields["keyAction"] = True
+            if fields.get("action"):
+                pending.discard(index)
+                fields.update(BeatCue.parse(beat, stage, result, characters).as_dict())
+                if fields.get("interaction"):
+                    interactions.discard(index)
             beats.append({"startSec": start, "endSec": end, **fields})
             previous_end = end
+    if dropped_exchanges is not None:
+        dropped_exchanges.extend(sorted(pending))
+    if dropped_interactions is not None:
+        dropped_interactions.extend(sorted(interactions))
+    # An ambiguous marker must not bias sampling toward an arbitrary action.
+    for key in ("keyAction", "speed", "focus", "track"):
+        if sum(key in beat for beat in beats) > 1:
+            for beat in beats:
+                beat.pop(key, None)
+                if key == "keyAction":
+                    beat.pop("tempo", None)
+                    beat.pop("impact", None)
     if beats:
         result["beats"] = beats
+        mark = value.get("moveOnBeat")
+        if (type(mark) is int and len(beats) == len(raw_beats) and 1 <= mark <= len(beats)
+                and beats[mark - 1].get("action")):
+            result["moveOnBeat"] = mark
     return result
 
 
 def first_frame_prompt(original: str, direction: Mapping[str, Any] | None = None) -> str:
     state = str((direction or {}).get("startState") or "")
     holding = holding_caption((direction or {}).get("startHoldings"))
+    contact = contact_caption((direction or {}).get("startContact"))
     return "\n".join(part for part in (original, f"首帧状态：{state}" if state else "", FIRST_FRAME_RULES,
+                                       f"开场接触：{contact}。" if contact and contact not in state else "",
                                        f"开场持物以此为准：{holding}。" if holding else "") if part)
 
 
@@ -357,56 +594,153 @@ def timed_beats(shot: Mapping[str, Any], seconds: float) -> list[dict]:
     planned = shot.get("durationSec")
     if type(planned) not in (int, float) or not 0 < planned or not isfinite(planned):
         return []
-    direction = normalize_direction(shot.get("direction"), planned, shot.get("characters") or ())
-    return [{**beat, "startSec": round(beat["startSec"] * seconds / planned, 3),
-             "endSec": round(beat["endSec"] * seconds / planned, 3)} for beat in direction.get("beats", [])]
+    return motion_segment(shot, seconds).beats()
 
 
-def video_prompt(original: str, shot: Mapping[str, Any], *, seconds: float, native_audio: bool = False) -> str:
-    from little_crew.ir.shot_lexicon import amplitude_prompt, angle_prompt, move_prompt, special_prompt
+def motion_segment(shot: Mapping[str, Any], seconds: float, *, direction=None) -> Segment:
+    """Normalize the legacy optional fields once before entering the strict motion IR."""
+    planned = shot.get("durationSec", seconds)
+    cast = tuple(shot.get("characters") or ())
+    d = direction if direction is not None else normalize_direction(shot.get("direction"), planned, cast)
+    stage = Stage.parse(d, cast)
+    beats = tuple(Beat(b["startSec"], b["endSec"], b.get("action", ""), b.get("speaker", ""),
+                       b.get("line", ""), b.get("sound", ""), key_action=b.get("keyAction", False),
+                       cue=BeatCue.parse(b, stage, d, cast), delivery=b.get("delivery", ""))
+                  for b in d.get("beats", ()))
+    return Segment(MotionShot(
+        shot_id=shot.get("shotId") or "single", scene_id=shot.get("sceneId") or "",
+        duration=planned, beats=beats, characters=cast, opening=d.get("startState", ""),
+        ending=d.get("endState", ""), event=d.get("actionIntent", ""),
+        formation=d.get("formation", ""), stage=stage,
+        framing=shot.get("shotSize") or "", movement=shot.get("cameraMovement") or "",
+        cut_on_action=shot.get("cutOnAction") is True), seconds)
+
+
+def video_prompt(original: str, shot: Mapping[str, Any], *, seconds: float, native_audio: bool = False,
+                 first_frame: bool = True, anchored: bool = False, beats=None, cue=None, referenced=False,
+                 recovery=None, interval=None, lean=False, framing="", shared_style=False) -> str:
+    from little_crew.agent.shot_motion import PATHS, motion_cue
+    from little_crew.agent.shot_staging import beat_cue, performance_details, opening_cue, stage_for, style_cue, visible_duel
+    from little_crew.ir.shot_lexicon import amplitude_prompt, angle_prompt, special_prompt
     from little_crew.ir.visual_language import (
-        color_fragment, lighting_fragment, recipe_fragment, style_fragment,
+        COLOR_PRESETS, LIGHTING_PRESETS, color_fragment, lighting_fragment, style_fragment,
     )
 
     direction = shot.get("direction") or {}
-    lines = [original, f"【本镜 {seconds:g} 秒】", VIDEO_RULES]
-    if props := shot_prop_refs(shot):
-        lines.append("维持首帧中这些道具的形制与材质，按剧情动作改变状态：" + "、".join(row["prop"] for row in props))
-    if angle := shot.get("cameraAngle"):
-        lines.append("机位角度：" + angle_prompt(angle, language="zh"))
-    if shot.get("angleDeg") not in (None, ""):
+    if beats is None:
+        beats = timed_beats(shot, seconds)
+    spoken = any(b.get("line") for b in beats)
+    rules = VIDEO_RULES if first_frame else VIDEO_RULES.replace("参考首帧和本镜初态", "本镜初态")
+    if anchored:
+        rules = "保持人物身份、服饰、道具和光线连续。"
+    if recovery:
+        # A performance marker alone does not establish contact. Prefer a written
+        # physical response to another generic instruction about body mechanics.
+        rules = ("保持人物、道具和光线连续。" if anchored else
+                 "从" + ("参考首帧和" if first_frame else "") + "本镜初态连续演到镜末，保持人数、身份、服装、伤损、持物手和空间光线。")
+        if not any(b.get("impact") for b in beats):
+            rules += "承力即卸力，重心随势转移。" if direction.get("actionIntent") else "重心随动作连续转移。"
+    elif visible_duel(shot):
+        rules = rules.replace("听者保持自然反应", "双方动作衔接清楚")
+    elif not spoken:
+        rules = rules.replace("，听者保持自然反应", "")
+    if lean and not recovery and not visible_duel(shot):
+        rules = "保持人物身份、服饰、持物和空间连续。"
+    elif visible_duel(shot) and beats and not (first_frame or referenced or recovery or shot.get("manualMotion")):
+        rules = "按节拍承接双方动作，保持身份、服饰和光线连续，避免肢体穿插。"
+    lines = [original] if interval else [original, f"【本镜 {seconds:g} 秒】", rules]
+    if framing:
+        lines.append("景别：" + framing)
+    if not anchored and (props := shot_prop_refs(shot)):
+        lines.append(("维持首帧中" if first_frame else "维持") + "这些道具的形制与材质，按剧情动作改变状态：" + "、".join(row["prop"] for row in props))
+    if not anchored and (angle := shot.get("cameraAngle")):
+        lines.append("机位角度：" + angle_prompt(angle, language="zh", direction=direction))
+    if not anchored and float(shot.get("angleDeg") or 0) > 0:
         lines.append(f"角度数值：{float(shot['angleDeg']):g}°")
-    if shot.get("lensMm") not in (None, ""):
+    if not anchored and shot.get("lensMm") not in (None, ""):
         lines.append(f"焦距：{int(shot['lensMm'])}mm")
-    if lighting := shot.get("lighting"):
-        lines.append("灯光：" + lighting_fragment(lighting))
-    if color := shot.get("colorPreset"):
-        lines.append("色彩：" + color_fragment(color))
-    if style := shot.get("stylePreset"):
+    if not anchored and (lighting := shot.get("lighting")):
+        lines.append("灯光：" + (LIGHTING_PRESETS.get(lighting, {}).get("label") or lighting_fragment(lighting)))
+    light = flow_fields(direction, shot.get("characters") or ()).get("lightCue")
+    if light and not shot.get("manualMotion") and light not in original:
+        lines.append("光线变化：" + light)
+    if not anchored and (color := shot.get("colorPreset")):
+        # The image presets also describe light sources (e.g. sunlight for warm gold).
+        # The shot's light cue and time of day are authoritative here.
+        lines.append("色彩：" + (COLOR_PRESETS.get(color, {}).get("label") or color_fragment(color)))
+    if not anchored and not shared_style and (style := shot.get("stylePreset")):
         lines.append("画风：" + style_fragment(style))
-    if recipe := shot.get("cameraRecipe"):
-        lines.append("运镜组合：" + recipe_fragment(recipe))
-    if move := shot.get("cameraMovement"):
-        lines.append("主运镜：" + move_prompt(move, language="zh"))
-    if special := shot.get("special"):
+    if cue is None:
+        cue = motion_cue(shot, beats, seconds, referenced=referenced)
+    if not first_frame and not referenced and (opening := opening_cue(shot)):
+        lines.append("开场调度：" + opening)
+    if not shot.get("manualMotion") and not referenced:
+        eye = direction.get("eyeline") or {}
+        side = {"left": "左", "right": "右"}.get(eye.get("side"))
+        actor, target = eye.get("character"), eye.get("target")
+        if (side and actor in (shot.get("characters") or ()) and isinstance(target, str) and target
+                and actor != target and shot.get("cameraAngle") != "pov"):
+            where = "画外" if eye.get("visibility") == "out" else "画面"
+            lines.append(f"开场视线：{actor}看向{where}{side}侧的{target}。")
+    if not referenced and not shot.get("manualMotion"):
+        if travel := stage_for(shot).travel:
+            lines.append(travel[0] + ("向画左移动" if travel[1] == "left" else "向画右移动"))
+        if style_hint := style_cue(shot, beats):
+            lines.append("表演：" + style_hint)
+    if cue:
+        rhythm = "；" + cue["rhythm"] if cue["rhythm"] else ""
+        offset = interval[0] if interval else 0
+        start, end = offset + cue["startSec"], offset + cue["endSec"]
+        if offset:
+            cue = {**cue, "startSec": start, "endSec": end}
+        before = f"{offset:g}–{start:g} 秒稳住机位；" if start > offset else ""
+        path = cue["path"]
+        if lean and cue.get("move") == "static" and path == PATHS["static"]:
+            path = "锁定机位和焦距"
+        lines.append(f"主运镜：{before}{start:g}–{end:g} 秒，{path}{rhythm}。")
+    if (special := shot.get("special")) and special != cue.get("move"):
         lines.append("特殊镜头：" + special_prompt(special, language="zh"))
-    if amplitude := shot.get("motionAmplitude"):
-        lines.append("动态幅度：" + amplitude_prompt(amplitude, language="zh"))
-    if direction.get("startState"):
-        lines.append("起始状态：" + direction["startState"])
-    for beat in timed_beats(shot, seconds):
+    amplitude = shot.get("motionAmplitude")
+    if amplitude and not (lean and amplitude == "medium"):
+        if amplitude == "small" and (lean or cue.get("move") not in (None, "static")):
+            lines.append("表演幅度：细微")
+        else:
+            lines.append("动态幅度：" + amplitude_prompt(amplitude, language="zh"))
+    opening = direction.get("startState") or ""
+    if opening and opening not in original.splitlines():
+        lines.append("起始状态：" + opening)
+    if mark := performance_marks(shot, opening=True, paired=bool(interval and interval[0] > 0)):
+        lines.append(mark)
+    initial = contact_caption(direction.get("startContact"))
+    final = contact_caption(direction.get("endContact"))
+    if initial and initial not in opening:
+        lines.append(("开场与镜末接触：" if initial == final else "开场接触：") + initial)
+    for beat in beats:
         before = f"{beat['speaker']}：「{beat['line']}」" if beat.get("line") else ""
+        if native_audio and before and beat.get("delivery"):
+            before = f"（{beat['delivery']}）" + before
         sound = f"声音：{beat['sound']}" if native_audio and beat.get("sound") else ""
-        parts = "。".join(part for part in (beat.get("action"), before, sound) if part)
+        annotation = beat_cue(beat, shot, cue, referenced=referenced)
+        action = (annotation + "，" if annotation else "") + beat.get("action", "")
+        if detail := performance_details(beat, shot):
+            action = action.rstrip("。，") + "，" + detail
+        parts = "。".join(part for part in (action, before, sound) if part)
         if parts:
             lines.append(f"{beat['startSec']:g}–{beat['endSec']:g} 秒：{parts}")
     if direction.get("endState"):
         lines.append("结束状态：" + direction["endState"])
+    if mark := performance_marks(shot, opening=False):
+        lines.append(mark)
+    if final and (final != initial or initial in opening) and final not in (direction.get("endState") or ""):
+        lines.append("镜末接触：" + final)
     for key, label in (("startHoldings", "开场"), ("endHoldings", "结束")):
         if holding := holding_caption(direction.get(key)):
             lines.append(f"{label}持物以此为准：{holding}。")
     if native_audio:
-        lines.append(AUDIO_RULES)
+        if not interval:
+            if spoken:
+                lines.append(DIALOGUE_RULES)
+            lines.append(SOUND_RULES)
         if direction.get("music"):
             lines.append("指定配乐：" + direction["music"])
     return "\n".join(part for part in lines if part)

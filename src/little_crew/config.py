@@ -43,11 +43,50 @@ from __future__ import annotations
 
 import os
 import sys
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 from typing import Iterable, Mapping
 
 __all__ = ["env_value", "load_env", "parse_env", "env_path",
-           "describe", "repo_root", "secrets_path", "load_secrets"]
+           "describe", "repo_root", "secrets_path", "load_secrets", "path_scope_key"]
+
+
+def external_environment() -> dict[str, str]:
+    """Runtime settings only. Do not export the workbench's provider credentials."""
+    allowed = {"PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP", "TMPDIR",
+               "APPDATA", "LOCALAPPDATA", "USERPROFILE", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+               "PROGRAMW6432", "USERNAME", "HOME", "LANG", "LC_ALL", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
+               "WAYLAND_DISPLAY", "CUDA_PATH", "CUDA_HOME", "CUDA_VISIBLE_DEVICES", "HF_HOME", "PYTHONUTF8",
+               "PYTORCH_CUDA_ALLOC_CONF", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS"}
+    return {k: v for k, v in os.environ.items() if k.upper() in allowed}
+
+
+def executable_on_path(name: str) -> str | None:
+    """Resolve a bare command only in explicit absolute PATH entries outside the working directory."""
+    import shutil
+    if os.name != "nt":
+        return shutil.which(name)
+    if Path(name).name != name:
+        return None
+    for raw in os.get_exec_path():
+        directory = Path(raw.strip('"'))
+        if not directory.is_absolute() or directory.resolve() == Path.cwd().resolve():
+            continue
+        for suffix in (("",) if name.lower().endswith(".exe") else (".exe",)):
+            path = directory / (name + suffix)
+            if path.is_file():
+                return str(path)
+    return None
+
+
+def path_scope_key(path: PurePath) -> PurePath:
+    """Compare resolved Windows drive/UNC paths consistently when a long-path prefix is retained."""
+    if isinstance(path, PureWindowsPath) and path.drive.startswith("\\\\?\\"):
+        drive = path.drive[4:]
+        if drive[:4].upper() == "UNC\\":
+            return PureWindowsPath("\\\\" + drive[4:] + "\\", *path.parts[1:])
+        if len(drive) == 2 and drive[1] == ":" and drive[0].upper() in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+            return PureWindowsPath(drive + "\\", *path.parts[1:])
+    return path
 
 
 def parse_env(text: str) -> dict[str, str]:

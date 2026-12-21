@@ -2,61 +2,73 @@
 
 from __future__ import annotations
 
+from little_crew.agent.production_limits import MAX_DIRECTOR_ATTACHMENTS, MAX_DIRECTOR_MESSAGE, MAX_EPISODE_SCRIPT, MAX_SERIES_SCRIPT
+
 import json
 import re
-from dataclasses import asdict, replace
+from dataclasses import asdict
+from dataclasses import replace
 from pathlib import Path
-from threading import Event, RLock, Thread
-from time import monotonic, time
+from threading import Event
+from threading import RLock
+from threading import Thread
+from time import monotonic
+from time import time
 from uuid import uuid4
-
 from little_crew.agent.workbench_director import mentioned_nodes
-from little_crew.runtime import director_context as ctx, director_conversation, director_policy, director_retrieval, series_bible
-from little_crew.runtime.director_harness import DirectorBlocked, DirectorHarness, Proposal, _check_director_access
-from little_crew.runtime.director_journal import DirectorJournal, encode
-from little_crew.runtime.engine_canvas import build_engine_plan, digest, workflow_board_identity
+from little_crew.runtime import director_batch
+from little_crew.runtime import director_followup, director_learning
+from little_crew.runtime import director_context as ctx
+from little_crew.runtime import director_conversation
+from little_crew.runtime import director_policy
+from little_crew.runtime import director_retrieval
+from little_crew.runtime.director_harness import DirectorBlocked
+from little_crew.runtime.director_harness import DirectorHarness
+from little_crew.runtime.director_harness import Proposal
+from little_crew.runtime.director_harness import _check_director_access
+from little_crew.runtime.director_harness import _context_digest
+from little_crew.runtime import director_scope, director_pending
+from little_crew.runtime.director_journal import DirectorJournal
+from little_crew.runtime.director_journal import encode
+from little_crew.runtime.crew_bus import CrewBus
+from little_crew.runtime.engine_canvas import CATALOG
+from little_crew.runtime.engine_canvas import build_engine_plan
+from little_crew.runtime.engine_canvas import digest
+from little_crew.runtime.engine_canvas import workflow_board_identity
+from little_crew.runtime.director_session_types import (
+    SessionConflict,
+    SessionMissing,
+    _ID,
+    _PENDING_LIMIT,
+    _Stopped,
+    selected_director_mode,
+)
+from little_crew.runtime.director_goals import (
+    GoalLifecycle,
+)
+from little_crew.runtime.director_session_context import (
+    SessionContext,
+)
+from little_crew.runtime.director_model_job import (
+    ModelJobs,
+)
 
-
-_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
-_PENDING_LIMIT = 32
-
-
-def selected_director_mode(requested: str, message: str, prior: str | None) -> str:
-    """自动模式选档（2026-12-06）：短跟进沿用上一轮的「编排」。
-
-    ``白模呢`` / ``可以`` / ``继续`` 这类消息本身不含任务关键词，旧逻辑会判成
-    「对话」——对话模式只有只读工具，小导就无法加节点或运行，只能反复问。
-    用户显式选了模式时仍严格按用户的选择。
-    """
-    if requested != "auto":
-        return requested
-    inferred = director_policy.infer_model_mode(message)
-    if inferred == "chat" and prior == "orchestration":
-        return "orchestration"
-    return inferred
-
-
-class SessionConflict(ValueError):
-    pass
-
-
-class SessionMissing(ValueError):
-    pass
-
-
-class _Stopped(ValueError):
-    pass
-
-
-class DirectorSessions:
-    def __init__(self, directory: Path, harness: DirectorHarness, series_dir) -> None:
+class DirectorSessions(GoalLifecycle, SessionContext, ModelJobs):
+    def __init__(self, directory: Path, harness: DirectorHarness, series_dir, runs, *, media_root=None) -> None:
+        self._media_root = media_root
         self.journal = DirectorJournal(directory / "director-sessions.sqlite3")
         self.harness = harness
         self._series_dir = series_dir
+        self._runs = runs
         self._lock = RLock()
         self._active: dict[tuple[str, str], Event] = {}
         self._queued: dict[str, list[dict]] = {}
+        self.crew = CrewBus(self, SessionConflict)
+        self.chain_workers = set()
 
+    @staticmethod
+    def _goal(db, action_id):
+        return db.execute("SELECT * FROM goals WHERE action_id = ?", (action_id,)).fetchone()
     @staticmethod
     def _session(db, session_id: str):
         row = db.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
@@ -80,6 +92,9 @@ class DirectorSessions:
     def _canvas(self, project: str, episode: str, context: object) -> tuple[dict, str]:
         if not isinstance(context, dict) or not isinstance(context.get("request"), dict) or not isinstance(context.get("edits"), dict):
             raise ValueError("画布快照无效。")
+        director_scope.validate(context)
+        if "editingBackend" in context and context["editingBackend"] not in ("none", "jianying", "openfilm"):
+            raise ValueError("剪辑工具无效，请重新选择。")
         if context.get("seriesKey") is not None:
             if context["seriesKey"] != project:
                 raise ValueError("会话与画布所属项目不一致。")
@@ -107,9 +122,11 @@ class DirectorSessions:
                     raise SessionConflict("会话所属项目或分集已经变化。")
                 previous = json.loads(row["context"])
                 context = body.get("context", previous)
-                _, canvas_hash = self._canvas(project, episode, context)
+                plan, canvas_hash = self._canvas(project, episode, context)
                 if previous.get("boardId") and previous["boardId"] != context.get("boardId"):
                     raise SessionConflict("会话所属画布已经变化。")
+                if previous.get("seasonId", "S01") != context.get("seasonId", "S01"):
+                    raise SessionConflict("会话所属季已变化，请重新打开小导。")
                 changed = canvas_hash != ctx.plan_version(previous)
                 if changed and body.get("expectedPlanVersion") != row["version"]:
                     raise SessionConflict("会话中的计划已经变化，请刷新。")
@@ -118,6 +135,12 @@ class DirectorSessions:
                            (mode, version, encode(context), session_id))
                 if (mode, version) != (row["mode"], row["version"]):
                     self.journal.append(db, session_id, {"kind": "sync", "mode": mode, "planVersion": version})
+                for waiting in db.execute("SELECT * FROM goals WHERE session=? AND phase='waiting_canvas'", (session_id,)).fetchall():
+                    detail = json.loads(waiting["detail"])
+                    if director_followup.expected_canvas(previous, context, plan, detail):
+                        self._goal_transition(db, waiting, "ready" if waiting["follow_up"] else "completed", version=version)
+                    elif changed:
+                        self._goal_transition(db, waiting, "paused", detail={**detail, "reason": "画布已经改到其他版本"})
             else:
                 session_id = uuid4().hex
                 context = body.get("context", {"request": {"episodeId": episode, "manual": True}, "edits": {}})
@@ -127,6 +150,17 @@ class DirectorSessions:
                            (session_id, project, episode, mode, version, encode(context)))
                 self.journal.append(db, session_id, {"kind": "session", "projectId": project, "episodeId": episode,
                                                      "mode": mode, "planVersion": version})
+        with self._lock, self.journal.connect(write=True) as db:
+            self.crew.sync(db, self._session(db, session_id))
+            goal_rows = db.execute("SELECT * FROM goals WHERE session=? AND phase IN ('thinking','waiting_run')",
+                                   (session_id,)).fetchall()
+            for goal in goal_rows:
+                if goal["phase"] == "thinking" and (session_id, goal["action_id"]) not in self._active:
+                    self._goal_transition(db, goal, "paused", detail={"reason": "上次分析中断，等待用户继续"})
+        for goal in goal_rows:
+            if goal["phase"] == "waiting_run":
+                self.run_finished(goal["run_id"])
+        self._wake_goal(session_id)
         return self.state(session_id)
 
     def state(self, session_id: str) -> dict:
@@ -146,156 +180,143 @@ class DirectorSessions:
                     unresolved.append({"id": item["id"], "state": item["status"]})
             latest = db.execute("SELECT COALESCE(MAX(seq), 0) FROM events WHERE session = ?", (session_id,)).fetchone()[0]
             recent = self._recent(db, session_id, 16)
+            recent = sorted([*recent, *director_scope.season_turns(db, row, context)], key=lambda event: event["seq"])
             tasks = self._task_snapshots(db, session_id)
             presentation = self._presentation(db, session_id)
+            goals = []
+            for goal in db.execute("SELECT * FROM goals WHERE session=? ORDER BY rowid DESC LIMIT 8", (session_id,)):
+                events = db.execute(
+                    """SELECT payload FROM events WHERE session=? AND kind='goal-update'
+                       AND json_extract(payload,'$.goalId')=? ORDER BY seq DESC LIMIT 8""", (session_id, goal["id"]),
+                ).fetchall()
+                timeline = [{key: event.get(key) for key in ("phase", "runId")}
+                            for record in reversed(events) if (event := json.loads(record["payload"]))]
+                rating=db.execute("SELECT vote,text,scope FROM director_feedback WHERE session=? AND goal=?",
+                                  (session_id,goal["id"])).fetchone()
+                goals.append({**({"feedback":dict(rating)} if rating else {}),"id": goal["id"], "phase": goal["phase"], "runId": goal["run_id"],
+                              "stepActionId": goal["action_id"], "detail": json.loads(goal["detail"]), "timeline": timeline})
             proposals = [{"card": director_policy.redact(json.loads(item["card"])), "state": item["status"]}
                          for item in db.execute(
                              "SELECT card, status FROM actions WHERE session = ? AND status IN "
                              "('applied', 'apply-failed', 'failed', 'rejected', 'submitted', 'applying', 'dispatching') "
                              "ORDER BY rowid DESC LIMIT 32", (session_id,))
                          if json.loads(item["card"]).get("kind") == "proposal"]
+            external = db.execute("SELECT expires FROM harness_links WHERE session=? AND expires>?",
+                                  (session_id, time())).fetchone()
+            plugins = dict(db.execute("SELECT client, expires FROM harness_plugins WHERE session=? AND expires>?",
+                                      (session_id, time())))
             return {"id": session_id, "projectId": row["project"], "episodeId": row["episode"], "mode": row["mode"],
                     "planVersion": version, "snapshot": self._snapshot(context, plan, version), "pending": pending,
                     "running": running, "unresolved": unresolved, "recent": recent, "lastEventId": latest, "tasks": tasks,
-                    "presentation": presentation, "proposals": list(reversed(proposals))}
-
-    def _snapshot(self, context: dict, plan: dict, version: str) -> dict:
-        live = self.harness.observe(context, plan)
-        live.update(planVersion=version, runId=context.get("runId") or next(
-            (run["runId"] for run in live["runs"] if run["state"] in ("running", "pending")), None), timestamp=time(),
-            selected=context.get("selected"),
-            plan=[{key: node[key] for key in ("id", "title", "artifact")} for node in plan["nodes"]])
-        return director_policy.redact(live)
-
+                    "presentation": presentation, "proposals": list(reversed(proposals)), "goals": goals,
+                    "crew": self.crew.snapshot(db, row, plan),
+                    "externalPlugins": plugins, "legacyLinkExpiresAt": external["expires"] if external else None,
+                    "externalLinkExpiresAt": max([*plugins.values(), external["expires"] if external else 0]) or None}
     @staticmethod
-    def _recent(db, session_id: str, limit: int) -> list[dict]:
-        rows = db.execute("SELECT seq, payload FROM events WHERE session = ? AND kind IN ('user','answer','blocked','error') "
-                          "ORDER BY seq DESC LIMIT ?", (session_id, limit))
-        return [{"seq": row["seq"], **director_policy.redact(json.loads(row["payload"]))} for row in reversed(rows.fetchall())]
-
-    @staticmethod
-    def _presentation(db, session_id: str) -> list[dict]:
-        rows = db.execute(
-            """SELECT seq, payload FROM events
-               WHERE session = ? AND (kind IN ('sources','artifact') OR
-                 (kind = 'reply' AND (json_extract(payload, '$.value.kind') IN ('inspect', 'compare')
-                                      OR json_extract(payload, '$.readOnlyResult') IS NOT NULL)))
-               ORDER BY seq DESC LIMIT 24""", (session_id,))
-        return [{"seq": row["seq"], **director_policy.redact(json.loads(row["payload"]))} for row in reversed(rows.fetchall())]
-
-    @staticmethod
-    def _brief(db, session_id: str) -> dict | None:
-        row = db.execute("SELECT payload FROM events WHERE session = ? AND kind = 'brief' ORDER BY seq DESC LIMIT 1",
-                         (session_id,)).fetchone()
-        return json.loads(row[0])["brief"] if row else None
-
-    @staticmethod
-    def _awaiting(db, session_id: str, version: str) -> dict | None:
-        row = db.execute("SELECT payload FROM events WHERE session = ? AND kind = 'dialogue' ORDER BY seq DESC LIMIT 1",
-                         (session_id,)).fetchone()
-        state = json.loads(row[0]) if row else {}
-        return state.get("awaiting") if state.get("planVersion") == version else None
-
-    def _memory_path(self, row, context: dict) -> Path:
-        if context.get("seriesKey"):
-            root = self._series_dir({"seriesKey": row["project"]})
-        else:
-            base = self.journal.path.parent.resolve()
-            root = (base / "director-projects" / row["project"]).resolve()
-            if not root.is_relative_to(base):
-                raise ValueError("项目记忆目录无效。")
-        path = root / "project.memory.json"
-        if not path.resolve().is_relative_to(root):
-            raise ValueError("项目记忆路径无效。")
-        return path
-
-    def _sources(self, row, context: dict, plan: dict, query: str, *, for_model: bool = False) -> list[dict] | None:
-        kinds = director_retrieval.source_kinds(query, for_model=for_model)
-        if not kinds:
-            return None
-        products = (director_retrieval.SCRIPT_TYPES if "script" in kinds else set()) | (
-            director_retrieval.REVIEW_TYPES if "review" in kinds else set())
-        records = self.harness.retrieval_records(context, plan, products) if products else []
-        series_dir = self._series_dir({"seriesKey": row["project"]}) if context.get("seriesKey") else None
-        decisions = ctx.read_memory(self._memory_path(row, context)).get("decisions", []) if "decision" in kinds else []
-        candidates = director_retrieval.collect(kinds, context, records, series_dir, decisions)
-        return director_retrieval.search(query, candidates)
-
-    def _remember(self, db, row, action, decision: dict, *, model: str | None = None) -> None:
-        context = json.loads(row["context"])
-        try:
-            ctx.record_decision(self._memory_path(row, context), context, {
-                **decision, "actionId": action["id"], "episode": row["episode"],
-                "planVersion": row["version"], "timestamp": time(),
-            }, model)
-        except (OSError, ValueError, KeyError, TypeError):
-            self.journal.append(db, row["id"], {"kind": "memory-error", "actionId": action["id"]})
-
-    def _context_layers(self, session_id: str, version: str, live: dict, query: str, exchange: list[dict], *, mode: str,
-                        credential: str | None, fit) -> dict:
-        with self._lock, self.journal.connect(write=True) as db:
-            row = self._session(db, session_id)
-            if row["version"] != version:
-                raise _Stopped("画布已更新，请基于当前版本重新分析。")
-            context = json.loads(row["context"])
-            memory = ctx.read_memory(self._memory_path(row, context))
-            bundle = series_bible.load(self._series_dir({"seriesKey": row["project"]}), strict=True) if context.get("seriesKey") else {}
-            cast = [{key: asset[key] for key in ("id", "name", "character", "outfit", "version") if key in asset}
-                    | {"name": (asset.get("sheet") or {}).get("name"), "label": asset.get("label"), "preferred": asset.get("preferred")}
-                    for asset in bundle.get("characterAssets", []) if isinstance(asset, dict) and not asset.get("removed")]
-            decisions = memory.get("decisions", [])
-            notes = ctx.read_notes(self._memory_path(row, context))[:20]
-            project = {"style": context["request"].get("style") or memory.get("style"),
-                       "pace": context["request"].get("pace") or memory.get("pace"), "assets": cast,
-                       "modelPreferences": [{"role": role, "model": model}
-                                            for role, model in memory.get("modelPreferences", {}).items()],
-                       "directorNotes": [{"id": n["id"], "category": n["category"], "text": n["text"]} for n in notes],
-                       "scriptSummary": live.get("script", "")}
-            pending = [{"actionId": item["id"], "op": json.loads(item["card"]).get("op", "model-dialogue"),
-                        "stale": item["version"] != version} for item in db.execute(
-                "SELECT id, version, card FROM actions WHERE session = ? AND status = 'pending' ORDER BY rowid", (session_id,))]
-            tasks = self._task_snapshots(db, session_id, limit=8)
-            recent = self._recent(db, session_id, 16)
-            summary = {"goal": self._brief(db, session_id) or next(
-                (event["message"][:240] for event in recent if event["kind"] == "user"), None),
-                       "decided": [{"op": item["op"], "change": item.get("change")} for item in decisions[:6]],
-                       "completed": [task["runId"] for task in tasks if task["state"] == "verified"],
-                       "awaitingConfirmation": pending, "clarification": self._awaiting(db, session_id, version),
-                       "constraints": ["写操作与运行须经用户确认", "审片与合规门禁不可删改", "不得代写剧本或批准交付"]}
-            profile = director_policy.PROFILES[mode]
-            sources = self._sources(row, context, build_engine_plan(context["request"]), query, for_model=True)
-            layers = ctx.assemble(live, project, summary, recent, query, sources or [], exchange_bytes=ctx.json_bytes(exchange),
-                                  ranked=True, context_bytes=profile.input_tokens)
-            layers, question, exchange = director_policy.redact([layers, query, exchange], credential=credential)
-            fitted = fit(ctx.model_context(layers))
-            layers.update(fitted)
-            context_hash = digest({"layers": layers, "message": question, "exchange": exchange})
-            self.journal.append(db, session_id, {"kind": "context", "contextHash": context_hash, "planVersion": version,
-                                                 "runId": live.get("runId"), "snapshot": layers, "message": question, "exchange": exchange,
-                                                 "directorMode": mode})
-        return fitted
-
-    def _save_card(self, db, row, context: dict, card: dict, *, paid: bool = False, auto_start_model: bool = False) -> dict:
-        proposal = self.harness.detach(card["id"])
-        count = db.execute("SELECT COUNT(*) FROM actions WHERE session = ? AND status = 'pending'", (row["id"],)).fetchone()[0]
-        if count >= _PENDING_LIMIT:
+    def _check_pending_limit(db,row,replaced=0):
+        count=db.execute("SELECT COUNT(*) FROM actions WHERE session=? AND version=? AND status='pending'",
+                         (row["id"],row["version"])).fetchone()[0]
+        if count-replaced>=_PENDING_LIMIT:
             raise ValueError("本会话待确认的操作较多，请先处理几项。")
+
+    def _save_card(self, db, row, context: dict, card: dict, *, paid: bool = False, auto_start_model: bool = False,
+                   workflow_automation: str | None = None) -> dict:
+        proposal = self.harness.detach(card["id"])
+        if not paid:
+            director_scope.guard(context, proposal)
+            actual_scope = ("work" if proposal.change["op"] == "register-asset" else
+                            "season" if proposal.change["op"] == "production" else
+                            "node" if context.get("directorScope") == "node" else "episode")
+            card = {**card, "supportsSelection": proposal.supports_selection, "actionScope": actual_scope}
+        if proposal.change["op"] in ("pause", "resume", "cancel") and proposal.change.get("runId"):
+            # Preserve the exact run selected by control_run through the confirmation round trip.
+            target_context = {**context, "runId": proposal.change["runId"]}
+            if _context_digest(target_context) == proposal.snapshot:
+                context = target_context
+        if not card.get("scriptImport"):
+            self._check_pending_limit(db,row)
+        model_mode = proposal.change.get("directorMode")
         can_auto = paid and proposal.change.get("op") == "model-dialogue" and (
-            proposal.change.get("directorMode") == "chat" or auto_start_model
+            model_mode == "chat" or (model_mode == "orchestration" and auto_start_model)
         )
-        risk = "low" if can_auto else "confirm"
+        local_proposal = (not paid and (card.get("cost") or {}).get("status") == "local"
+                          and not card.get("highRisk") and proposal.change.get("op") in {
+                              "add", "edit", "link", "unlink",
+                              "pause", "resume", "cancel", "render-previs", "stop-previs",
+                          })
+        risk = "low" if can_auto or local_proposal else "confirm"
+        if workflow_automation is not None and not paid:
+            op = proposal.change["op"]
+            request = proposal.change.get("request")
+            preview_nodes = []
+            if isinstance(request, dict) and op != "production":
+                before_nodes = build_engine_plan(context["request"])["nodes"]
+                after_nodes = build_engine_plan(request)["nodes"]
+                gates = set(CATALOG["gateArtifacts"])
+                if ({node["artifact"] for node in before_nodes} & gates) - {node["artifact"] for node in after_nodes}:
+                    raise DirectorBlocked("画布变更会移除独立审片或合规节点，无法执行。")
+                existing = {node["id"] for node in before_nodes}
+                preview_nodes = [{**{key: node[key] for key in ("id", "title", "position")}, "manual": request.get("manual") is True}
+                                 for node in after_nodes
+                                 if node["id"] not in existing]
+            high = (bool(card.get("retryOf")) or op in {"remove", "production", "cancel", "download-master"}
+                    or any(item.get("label") == "移除节点" for item in card["diff"])
+                    or bool((proposal.workflow or {}).get("directorRequireReview")))
+            high = high or bool((proposal.workflow or {}).get("repairFinding")) or bool(card.get("adjustment"))
+            metered = (card.get("cost") or {}).get("status") != "local"
+            canvas_only = op in {"add", "edit", "link", "unlink", "plan", "batch"} and proposal.workflow is None
+            workflow = proposal.workflow or {}
+            ordinary_run = (op == "run" and bool(workflow.get("target"))
+                            and not any(workflow.get(k) for k in ("force", "downstream", "onlyTargets")))
+            safe = canvas_only or op in {"run", "retry", "rework", "pause", "resume"}
+            tier = "high" if high else "medium" if metered or not safe else "low"
+            risk = "low" if tier == "low" else "confirm"
+            card = {**card, "riskTier": tier, "highRisk": high, "workflowVersion": 2,
+                    "requiresAuthorization": not (canvas_only or ordinary_run),
+                    "autoRun": tier == "low" and (workflow_automation == "authorized" or
+                                                 workflow_automation == "low" and (canvas_only or ordinary_run)),
+                    "previewNodes": preview_nodes}
+        if not paid and workflow_automation is not None:
+            from little_crew.runtime.director_mission import stage_card
+            if assignment:=stage_card(context,proposal,card):
+                card["assignment"]=assignment
+        if not paid and (warning := director_followup.coordination_warning(self.harness, context, proposal)):
+            risk = "confirm"
+            card.update(autoRun=False, autoApply=False, requiresAuthorization=True,
+                        risks=[warning, *(card.get("risks") or ())])
+            if card.get("riskTier") == "low":
+                card["riskTier"] = "medium"
+        if (card.get("crewSource") or card.get("draftOnly") or card.get("workflowOnly") or card.get("planOnly")
+                or (proposal.workflow or {}).get("repairFinding")
+                or (not paid and context.get("directorScope") in {"work", "season"})):
+            risk = "confirm"
+            card.update(autoRun=False, autoApply=False, requiresAuthorization=True)
         card = {**card, "risk": risk, "expectedPlanVersion": row["version"], "paid": paid, "controlRunId": context.get("runId")
                 if proposal.change["op"] in ("pause", "resume", "cancel") else None}
+        if proposal.change["op"] not in ("pause", "resume", "cancel"):
+            from little_crew.runtime.story_bible import basis
+            card["storyBasis"] = basis(context)
+        if card.get("scriptImport"):
+            target=proposal.change["target"]
+            if db.execute("SELECT 1 FROM actions WHERE session=? AND status IN ('applying','dispatching') "
+                          "AND json_extract(card,'$.scriptImport')=1 AND json_extract(proposal,'$.change.target')=?",
+                          (row["id"],target)).fetchone():
+                raise ValueError("上一次终稿仍在等待画布回执，请先核对结果。")
+            old_imports=director_pending.replace_import(self,db,row,target)
+            if old_imports:
+                card["discardedIds"]=old_imports
+        # Auto-started model turns must never appear as user-confirmable production cards.
+        status = "starting" if can_auto and proposal.change.get("workflowVersion") == 2 else "pending"
         db.execute("INSERT INTO actions(id, session, version, context, card, proposal, status) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                   (card["id"], row["id"], row["version"], encode(context), encode(card), encode(asdict(proposal)), "pending"))
+                   (card["id"], row["id"], row["version"], encode(context), encode(card), encode(asdict(proposal)), status))
         self.journal.append(db, row["id"], {"kind": "offer" if paid else "proposal", "actionId": card["id"],
                                              "planVersion": row["version"], "card": card})
         return card
 
     @staticmethod
     def _attachments(raw: object, plan: dict) -> list[dict]:
-        if not isinstance(raw, list) or len(raw) > 6:
-            raise ValueError("每条消息最多附加 6 项素材。")
+        if not isinstance(raw, list) or len(raw) > MAX_DIRECTOR_ATTACHMENTS:
+            raise ValueError("每条消息最多附加 32 项素材。")
         by_id = {node["id"]: node for node in plan["nodes"]}
         inputs = []
         aliases: set[str] = set()
@@ -304,7 +325,7 @@ class DirectorSessions:
                 raise ValueError("素材名称无效。")
             kind = item.get("kind")
             attachment = {"kind": kind, "name": name}
-            if kind == "text" and isinstance(text := item.get("text"), str) and 0 < len(text.strip()) <= 12000:
+            if kind == "text" and isinstance(text := item.get("text"), str) and 0 < len(text.strip()) <= MAX_EPISODE_SCRIPT:
                 attachment["text"] = text
             elif kind == "node" and isinstance(key := item.get("nodeId"), str) and key in by_id:
                 attachment.update(nodeId=key, name=by_id[key]["title"], artifact=by_id[key]["artifact"])
@@ -318,35 +339,41 @@ class DirectorSessions:
                         raise ValueError("节点引用名称无效或重复。")
                     aliases.add(str(alias))
                     attachment["mention"] = alias
-            elif (kind in ("image", "video", "audio") and isinstance(url := item.get("url"), str)
-                  and re.fullmatch(r"/v1/(?:workflow-media|canvas-images)/[a-f0-9]{32}\.(?:png|jpg|webp|mp4|wav)", url)):
-                attachment["url"] = url
+            elif kind in ("image", "video", "audio") and isinstance(url := item.get("url"), str):
+                # The composer sends the filename from the upload API. The library sends a media URL.
+                suffix = {"image": "(?:png|jpg|webp)", "video": "mp4", "audio": "wav"}[kind]
+                if not re.fullmatch(rf"(?:/v1/(?:workflow-media|canvas-images)/)?[a-f0-9]{{32}}\.{suffix}", url):
+                    raise ValueError("素材类型或地址无效，请重新上传。")
+                attachment["url"] = url if url.startswith("/") else "/v1/workflow-media/" + url
             else:
                 raise ValueError("素材不可用，或引用的节点已移出当前画布。")
             inputs.append(attachment)
+        if sum(len(item.get("text", "")) for item in inputs) > MAX_SERIES_SCRIPT:
+            raise ValueError("单次文本附件合计最多 30 万字，请分批提交。")
         return inputs
 
     def message(self, session_id: str, body: dict) -> tuple[int, dict]:
+        if "retryGoalId" in body:
+            from little_crew.runtime.director_mission import preview_retry
+            return 200,preview_retry(self,session_id,body)
         if "stopActionId" in body:
             return 200, self.stop(session_id, body["stopActionId"])
+        if "stopGoalId" in body:
+            return 200, self.stop_goal(session_id, body["stopGoalId"])
+        if "pauseGoalId" in body:
+            return 200, self.pause_goal(session_id, body["pauseGoalId"])
+        if "resumeGoalId" in body:
+            return 200, self.resume_goal(session_id, body["resumeGoalId"])
         key = self._key(body.get("idempotencyKey"))
         message = body.get("message")
-        if not isinstance(message, str) or not 0 < len(message.strip()) <= 12100:
-            raise ValueError("请输入 1–12100 字的调度要求。")
+        if not isinstance(message, str) or not 0 < len(message.strip()) <= MAX_DIRECTOR_MESSAGE:
+            raise ValueError("请输入 1–61000 字的调度要求。")
         requested_mode = body.get("directorMode", "auto")
         if not isinstance(requested_mode, str) or requested_mode not in {*director_policy.PROFILES, "auto"}:
             raise ValueError("小导处理模式无效。")
         signature = digest(body)
         message = director_policy.redact(message)
         with self._lock:
-            busy = any(owner == session_id for owner, _ in self._active)
-            if busy:
-                queue = self._queued.setdefault(session_id, [])
-                if len(queue) >= 8:
-                    raise SessionConflict("排队消息已满，请等当前任务完成后再发。")
-                queue.append(body)
-                return 202, {"kind": "clarification", "risk": "low", "queued": True,
-                             "reply": "当前任务还在处理，这条要求已排队；完成后会自动继续。"}
             with self.journal.connect(write=True) as db:
                 row = self._session(db, session_id)
                 prior = db.execute("SELECT signature, response FROM requests WHERE session = ? AND key = ?",
@@ -356,9 +383,25 @@ class DirectorSessions:
                         raise SessionConflict("同一幂等键已用于其他消息。")
                     if not prior["response"]:
                         raise SessionConflict("消息已接收，请在审计记录核对状态。")
-                    return tuple(json.loads(prior["response"]))
+                    saved=tuple(json.loads(prior["response"]))
+                    if saved[1].get("scriptImport"):
+                        old=self._action(db,session_id,saved[1]["id"])
+                        if old["status"]=="rejected" or old["version"]!=row["version"]:
+                            return 200,dict(kind="clarification",reply="这份剧本预览已失效，请核对当前稿件。")
+                    return saved
                 if body.get("expectedPlanVersion") != row["version"]:
                     raise SessionConflict("画布版本已经变化，请重新提出。")
+                if any(owner == session_id for owner, _ in self._active):
+                    queue = self._queued.setdefault(session_id, [])
+                    queued = next((q for q in queue if q.get("idempotencyKey") == key), None)
+                    if queued is not None and digest(queued) != signature:
+                        raise SessionConflict("同一幂等键已用于其他消息。")
+                    if queued is None:
+                        if len(queue) >= 8:
+                            raise SessionConflict("排队消息已满，请等当前任务完成后再发。")
+                        queue.append(dict(body))
+                    return 202, {"kind": "clarification", "risk": "low", "queued": True,
+                                 "reply": "当前任务还在处理，这条要求已排队；完成后会自动继续。"}
                 context = json.loads(row["context"])
                 if body.get("runId"):
                     if not isinstance(body["runId"], str) or not re.fullmatch(r"[a-f0-9]{12}", body["runId"]):
@@ -366,16 +409,101 @@ class DirectorSessions:
                     context["runId"] = body["runId"]
                 plan, _ = self._canvas(row["project"], row["episode"], context)
                 references = director_policy.redact(self._attachments(body.get("attachments", []), plan))
+                if self._media_root:
+                    from little_crew.runtime.node_workflow_media import media_path
+                    for item in references:
+                        if item.get("url", "").startswith("/v1/workflow-media/"):
+                            media_path(self._media_root(), item["url"])
                 bindings = {str(item["mention"]): item["nodeId"] for item in references if "mention" in item}
+                if context.get("directorScope") == "node":
+                    target = context.get("selected")
+                    if (not target or not any(n["id"] == target for n in plan["nodes"])
+                            or any(item["kind"] == "node" and item["nodeId"] != target for item in references)):
+                        raise ValueError("请先选中目标节点，跨节点操作请切换至本集。")
                 mentioned_nodes(message, bindings)
                 db.execute("INSERT INTO requests(session, key, signature) VALUES (?, ?, ?)", (session_id, key, signature))
+                from little_crew.runtime.director_capabilities import offline_reply
+                if offline := offline_reply(message):
+                    # Exclude the restricted text and attachments from future context and retrieval.
+                    self.journal.append(db, session_id, {"kind": "reply", "messageId": key,
+                                                         "value": offline, "planVersion": row["version"]})
+                    result = (200, offline)
+                    db.execute("UPDATE requests SET response=? WHERE session=? AND key=?",
+                               (encode(result), session_id, key))
+                    return result
+                from little_crew.runtime import director_intake
+                try:
+                    intake=None
+                    if not references and not body.get("runId") and "visualRepair" not in body:
+                        intake=director_pending.command(self,db,row,message)
+                    if intake:
+                        self.journal.append(db,session_id,{"kind":"user","message":message,"messageId":key,
+                                                         "planVersion":row["version"],"attachments":[]})
+                    else:
+                        intake = director_intake.route(self,db,row,context,message,references,key,body)
+                except (ValueError, DirectorBlocked) as exc:
+                    intake = {"kind":"clarification", "risk":"low", "reply":str(exc)}
+                if (intake is None and body.get("workflowVersion")==2 and not body.get("runId")
+                        and "visualRepair" not in body and requested_mode in ("auto","orchestration")):
+                    from little_crew.runtime.director_preflight import scoped_command
+                    try:
+                        intake=scoped_command(self.harness,context,plan,message,references,bindings)
+                        if intake and intake.get("kind")=="proposal":
+                            intake=self._save_card(db,row,context,intake,workflow_automation="suggest")
+                    except (ValueError,DirectorBlocked) as exc:
+                        intake={"kind":"clarification","risk":"low","reply":str(exc)}
+                    if intake:
+                        self.journal.append(db,session_id,{"kind":"user","message":message,"messageId":key,
+                                                         "planVersion":row["version"],"attachments":references})
+                if intake is None and not references and body.get("workflowVersion")==2 and not body.get("runId"):
+                    from little_crew.runtime.director_turn import other_episode_notice
+                    if notice:=other_episode_notice(message,context,plan):
+                        intake={"kind":"clarification","risk":"low","reply":notice}
+                        self.journal.append(db,session_id,{"kind":"user","message":message,"messageId":key,
+                                                         "planVersion":row["version"],"attachments":[]})
+                if intake is not None:
+                    self.journal.append(db,session_id,{"kind":"result","messageId":key,
+                        "planVersion":row["version"],"value":intake})
+                    if intake["kind"] == "retrieval":
+                        self.journal.append(db,session_id,{"kind":"sources","sources":intake["sources"]})
+                    result = (200,intake)
+                    db.execute("UPDATE requests SET response=? WHERE session=? AND key=?",(encode(result),session_id,key))
+                    return result
                 self.journal.append(db, session_id, {"kind": "user", "message": message, "messageId": key,
                                                      "runId": context.get("runId"), "planVersion": row["version"], "attachments": references})
                 brief = self._brief(db, session_id)
+            from little_crew.runtime import director_script_import
+            command=director_script_import.command_text(message,bindings)
+            if (not body.get("runId") and "visualRepair" not in body and requested_mode!="analysis"
+                    and director_script_import.compatible(context,plan)):
+                files=[a for a in references if a["kind"]!="node"]
+                library=director_script_import.explicit_library(command)
+                label=director_script_import.labelled(command)
+                if (files and (library or label) or body.get("workflowVersion")==2 and
+                        (library or not files and director_script_import.library_request(command)
+                         and (bindings or command.strip().rstrip("。！!") not in
+                              {"直接作为终稿","直接作为终稿剧本","原文直接作为终稿","直接用原文作为终稿","原文直接定稿"}))):
+                    return self._script_preview(row,key,context,plan,command,references)
             strategy = body.get("directorStrategy")
             if strategy not in {"auto", "fast", "smart"}:
                 strategy = "auto"
             start = monotonic()
+            # Explicit UI-equivalent operation, independent of model/tool version.
+            if (context.get("directorScope", "auto") in ("auto", "work")
+                    and "visualRepair" not in body and not body.get("runId") and references
+                    and all(item["kind"] == "image" for item in references)):
+                cast = re.fullmatch(
+                    r"(?:请|帮我)?(?:把|将)?(?:这个|这张(?:图|照片|图片)?|这位|她|他)?(?:直接)?(?:用作|作为|设为|定为|存为)"
+                    r"(?:本|这个|该)系列(?:的)?(女主角?|男主角?|女二|男二)(?:的)?(?:定妆照|定妆图|参考图|角色资产)?[。！!]?",
+                    "".join(message.split()))
+                if cast:
+                    return self._cast_image(row, key, context, references, cast[1])
+            if (context.get("directorScope", "auto") in ("auto", "episode")
+                    and message.strip().rstrip("。！!").strip() in {"直接作为终稿", "直接作为终稿剧本", "原文直接作为终稿", "直接用原文作为终稿", "原文直接定稿"}
+                    and not body.get("runId") and not bindings):
+                return self._use_original(row, key, context, references)
+            if "visualRepair" not in body and body.get("workflowVersion") == 2 and (body.get("preferModel") is True or body.get("useModel") is True) and not body.get("runId"):
+                return self._workflow_message(session_id, row, key, context, message, brief, references, body)
             try:
                 with self.journal.connect(write=True) as db:
                     version = row["version"]
@@ -394,7 +522,11 @@ class DirectorSessions:
                         ).fetchall()
                         for prior_row in prior_rows:
                             try:
-                                prior_atts = json.loads(prior_row["payload"]).get("attachments") or []
+                                from little_crew.runtime import director_knowledge
+                                prior_payload = json.loads(prior_row["payload"])
+                                prior_atts = prior_payload.get("attachments") or []
+                                if prior_payload.get("purpose") == "knowledge" or director_knowledge.supporting(prior_atts):
+                                    continue
                             except (TypeError, ValueError):
                                 continue
                             prior_texts = [
@@ -415,8 +547,8 @@ class DirectorSessions:
                     if is_script_import:
                         source = "\n\n".join(item["text"] for item in model_references if item["kind"] == "text")
                         if source:
-                            if len(source) > 12000:
-                                raise ValueError("合并剧本超过 12000 字，请使用「导入剧本并编排」分集处理。")
+                            if len(source) > MAX_EPISODE_SCRIPT:
+                                raise ValueError("合并剧本超过 60000 字，请使用「导入剧本并编排」分集处理。")
                             request["message"] = "编排：" + source
                     force_model = body.get("useModel") is True
                     prefer_model = body.get("preferModel") is True
@@ -455,7 +587,12 @@ class DirectorSessions:
                     selected_mode = ("chat" if requested_mode == "chat" else "orchestration") if smart_llm else selected_director_mode(requested_mode, normalized, prior_mode)
                     self.journal.append(db, session_id, {"kind": "mode", "directorMode": selected_mode})
                     read_only_result = None
-                    if smart_llm:
+                    if "visualRepair" in body:
+                        if references or requested_mode != "orchestration" or body.get("runId"):
+                            raise ValueError("请从当前画布的视觉抽检中单独选择返工意见。")
+                        reply = self.harness.propose_visual_repair(context, body["visualRepair"])
+                        reply = self._save_card(db, row, context, reply, workflow_automation="suggest")
+                    elif smart_llm:
                         reply = self._model_reply(db, row, context, request, body, model_references,
                                                   mode=selected_mode, auto_start=True)
                     elif conversational is not None:
@@ -562,7 +699,10 @@ class DirectorSessions:
                 return director_conversation.clarification("我还在处理上一条消息。可以等它完成，或先停止。")
             model_id = (body.get("analysisModelId") if mode == "analysis" else body.get("chatModelId") if mode == "chat" else None) or body.get("modelId")
             offer = self.harness.model_offer({**request, "modelId": model_id, "localHint": fallback if mode == "chat" else "",
-                                             "reasoningEffort": body.get("reasoningEffort"), "directorMode": mode}, attachments=references)
+                                             "reasoningEffort": body.get("reasoningEffort"), "directorMode": mode,
+                                             "workflowVersion": body.get("workflowVersion"),
+                                             "expectedProviderHash": body.get("expectedProviderHash")}, attachments=references,
+                                             followup=request.get("followup"))
         except DirectorBlocked:
             raise
         except ValueError:
@@ -570,8 +710,191 @@ class DirectorSessions:
                 raise
             return {"kind": "clarification", "reply": fallback + "\n\n当前连接的模型暂时无法分析，可以检查模型是否可用。",
                     "modelSuggested": False}
-        return {"kind": "offer", **self._save_card(db, row, context, {**offer, "message": request["message"]},
+        automation = body.get("automation")
+        if automation not in ("suggest", "low", "authorized"):
+            automation = "suggest"
+        return {"kind": "offer", **self._save_card(db, row, context, {**offer, "message": request["message"],
+                                                   "automation": automation},
                                                    paid=True, auto_start_model=auto_start)}
+
+    def _recent_manuscript(self, db, row, key, *, adjacent=False):
+        # Includes pre-upgrade messages. Never borrow text from a different canvas version.
+        cutoff=director_pending.manuscript_cutoff(db,row["id"])
+        for record in reversed(self._recent(db, row["id"], 8)):
+            if record["seq"]<=cutoff:
+                break
+            if record["kind"] != "user" or record.get("messageId") == key:
+                continue
+            if record.get("planVersion") != row["version"]:
+                break
+            if attachments := [item for item in record.get("attachments", []) if item["kind"] == "text"]:
+                from little_crew.runtime import director_knowledge
+                if record.get("purpose") == "knowledge" or director_knowledge.supporting(attachments):
+                    break
+                return attachments
+            if pasted := ctx.pasted_script(record["message"]):
+                return [{"kind": "text", "name": "此前粘贴的剧本", "text": pasted[1]}]
+            if adjacent:
+                break
+        return []
+
+    def _script_preview(self,row,key,context,plan,message,references):
+        from little_crew.runtime import director_script_import
+        sid=row["id"]
+        targets={a["nodeId"] for a in references if a.get("kind")=="node"}
+        with self.journal.connect(write=True) as db:
+            try:
+                reply=None
+                if all(a["kind"]=="node" for a in references):
+                    source,reply=director_script_import.library_source(context,plan,message)
+                    if source:
+                        references=[source]
+                elif director_script_import.explicit_library(message):
+                    reply={"kind":"clarification","reply":"同时收到了附件和资料库指令。请移除附件后选资料库，或发送“本集剧本”采用附件。"}
+                if reply is None:
+                    reply=director_script_import.preview(self.harness,context,plan,message,references,targets)
+                if reply["kind"]=="proposal":
+                    reply=self._save_card(db,row,context,reply,workflow_automation="suggest")
+            except ValueError as exc:
+                reply={"kind":"clarification","reply":str(exc)}
+            self.journal.append(db,sid,{"kind":"reply","messageId":key,"value":reply,"planVersion":row["version"]})
+            result=(200,reply)
+            db.execute("UPDATE requests SET response=? WHERE session=? AND key=?",(encode(result),sid,key))
+        return result
+
+    def _use_original(self, row, key, context, references):
+        """Use the submitted manuscript. A model-written production brief is never source material."""
+        sid, request = row["id"], context["request"]
+        with self.journal.connect(write=True) as db:
+            source = "\n\n".join(r["text"].strip() for r in references if r.get("kind") == "text")
+            current = str(request.get("script") or "")
+            if not source and not current.strip():
+                references = self._recent_manuscript(db,row,key)
+                source = "\n\n".join(item["text"].strip() for item in references)
+            if not source and director_batch.is_production_brief(current):
+                # Recover only the user turn that produced this exact applied brief in this session.
+                prior = db.execute("""
+                    SELECT u.payload FROM actions a JOIN events p ON p.session=a.session AND p.kind='proposal'
+                      AND json_extract(p.payload,'$.actionId')=a.id
+                    JOIN events u ON u.session=a.session AND u.kind='user' AND u.seq<p.seq
+                      AND json_extract(u.payload,'$.planVersion')=a.version
+                    WHERE a.session=? AND a.status='applied'
+                      AND json_extract(a.proposal,'$.change.request.script')=?
+                      AND COALESCE(json_extract(a.context,'$.request.script'),'')<>?
+                    ORDER BY p.seq DESC,u.seq DESC LIMIT 1""", (sid, current, current)).fetchone()
+                if prior:
+                    turn = json.loads(prior[0])
+                    source = "\n\n".join(a["text"].strip() for a in turn.get("attachments", []) if a.get("kind") == "text")
+                    manuscript = turn.get("message", "").strip()
+                    if not source and (pasted := ctx.pasted_script(manuscript)):
+                        source = pasted[1]
+                    elif not source and len(manuscript) >= 120 and len(manuscript.splitlines()) >= 3:
+                        source = manuscript
+            from little_crew.runtime import director_script_import
+            plan=build_engine_plan(request)
+            if not source and not current.strip() and director_pending.manuscript_cutoff(db,sid):
+                reply={"kind":"clarification","reply":"之前的剧本预览已撤回。请重新上传正确稿件，或明确发送“从资料库采用本集剧本”。"}
+            elif (not source and not current.strip() and director_script_import.compatible(context,plan)):
+                attachment,reply=director_script_import.library_source(context,plan,"从资料库采用本集剧本")
+                if attachment:
+                    reply=director_script_import.preview(self.harness,context,plan,"直接作为终稿",[attachment])
+                    if reply["kind"]=="proposal":
+                        reply=self._save_card(db,row,context,reply,workflow_automation="suggest")
+            elif not source and (not current.strip() or director_batch.is_production_brief(current)):
+                reply = {"kind": "clarification", "reply": "还没有可确定的剧本原文。请粘贴或上传要直接采用的文本，我会保留原文并跳过草稿和剧本审读。"}
+            elif not source and request.get("scriptMode") == "direct":
+                reply = {"kind": "clarification", "reply": "当前画布已经直接采用原文作为终稿，无需再次编排。"}
+            else:
+                try:
+                    if source and director_script_import.compatible(context,plan):
+                        reply=director_script_import.preview(self.harness,context,plan,"直接作为终稿",
+                            references or [{"kind":"text","text":source}])
+                        if reply["kind"]=="proposal":
+                            reply=self._save_card(db,row,context,reply,workflow_automation="suggest")
+                    else:
+                        card = director_batch.propose_batch_changes(
+                            self.harness, context, [{"op": "plan", "scriptMode": "direct", "useUploadedScript": bool(source)}],
+                            attachments=[{"kind": "text", "text": source}] if source else [],
+                            summary="请核对原文。确认后直接用作终稿，跳过草稿和剧本审读，保留独立审片及合规门禁。")
+                        card.update(autoApply=False, highRisk=True)
+                        reply = self._save_card(db, row, context, card)
+                except ValueError as exc:
+                    reply = {"kind": "clarification", "reply": str(exc)}
+            self.journal.append(db, sid, {"kind": "reply", "messageId": key, "value": reply, "planVersion": row["version"]})
+            result = (200, reply)
+            db.execute("UPDATE requests SET response=? WHERE session=? AND key=?", (encode(result), sid, key))
+        return result
+
+    def _cast_image(self, row, key, context, references, role):
+        """Explicit image assignment is a local proposal, never permission to render."""
+        sid = row["id"]
+        try:
+            if len(references) != 1:
+                raise ValueError(f"收到 {len(references)} 张图，请只引用要作为{role}的那一张。")
+            card = director_batch.propose_batch_changes(self.harness, context, [
+                {"op": "register_asset", "assetKind": "character", "name": role, "attachmentIndex": 0}
+            ], attachments=references, from_model=False)
+        except (ValueError, DirectorBlocked) as exc:
+            card = {"kind": "clarification", "reply": str(exc)}
+        with self.journal.connect(write=True) as db:
+            if card["kind"] == "proposal":
+                card = self._save_card(db, row, context, card, workflow_automation="suggest")
+            self.journal.append(db, sid, {"kind": "reply", "messageId": key, "value": card, "planVersion": row["version"]})
+            result = (200, card)
+            db.execute("UPDATE requests SET response=? WHERE session=? AND key=?", (encode(result), sid, key))
+        return result
+
+    def _workflow_message(self, session_id, row, key, context, message, brief, references, body):
+        mode = body.get("directorMode", "auto")
+        if mode == "auto":
+            mode = "orchestration"
+        try:
+            with self.journal.connect(write=True) as db:
+                from little_crew.runtime import director_turn
+                waiting = self._awaiting(db, session_id, row["version"])
+                choice = director_turn.clarification_reply(message, waiting) if not references else ""
+                has_file = any(item["kind"] == "text" for item in references)
+                pasted = None if has_file else ctx.pasted_script(message)
+                if pasted:
+                    message, script = pasted
+                    references = [*references, {"kind": "text", "name": "本轮粘贴的剧本", "text": script}]
+                elif len(message) > 4000:
+                    references = [*references, {"kind": "text", "name": "本轮输入原文", "text": message}]
+                    message = message[:1200] + "\n其余内容见本轮输入原文附件。"
+                elif (not references and not context["request"].get("script")
+                      and director_turn.refers_to_manuscript(message, waiting)):
+                    adjacent = len(message.strip()) <= 6 and not choice
+                    references = [{**item, "origin": "priorTurn"} for item in
+                                  self._recent_manuscript(db, row, key, adjacent=adjacent)]
+                from little_crew.runtime.director_creation import episode_references
+                references = episode_references(message, references)
+                request = {"message": message, "context": context, "brief": brief}
+                if choice:
+                    request["followup"] = {"goal": waiting.get("goal", ""), "option": choice}
+                reply = self._model_reply(db, row, context, request, body, references, mode=mode,
+                                          auto_start=mode != "analysis")
+                for waiting in db.execute("SELECT * FROM goals WHERE session=? AND phase='waiting_user'",
+                                          (session_id,)).fetchall():
+                    self._goal_transition(db, waiting, "completed", detail={"reason": "已收到下一轮消息", "next": reply["id"]})
+                db.execute("INSERT INTO goals(id,session,version,phase,action_id,detail) VALUES (?,?,?,?,?,?)",
+                           (reply["id"], session_id, row["version"],
+                            "thinking" if reply["risk"] == "low" else "waiting_analysis", reply["id"],
+                            encode({"objective":director_policy.redact(message)[:140]})))
+                self.journal.append(db, session_id, {"kind": "reply", "messageId": key, "value": reply,
+                                                     "planVersion": row["version"]})
+            if reply["risk"] == "low":
+                _, started = self.confirm(session_id, {"actionId": reply["id"], "expectedPlanVersion": row["version"],
+                                                        "idempotencyKey": key, "decision": "approve"}, automatic=True)
+                reply = {"kind": "model-running", "directorMode": mode, "model": reply["model"], **started}
+            result = (200, reply)
+        except DirectorBlocked as exc:
+            result = (200, {"kind": "blocked", "risk": "blocked", "reply": str(exc)})
+        except ValueError as exc:
+            result = (400, {"error": str(exc)})
+        with self.journal.connect(write=True) as db:
+            db.execute("UPDATE requests SET response=? WHERE session=? AND key=?",
+                       (encode(director_policy.redact(result)), session_id, key))
+        return result
 
     def confirm(self, session_id: str, body: dict, *, automatic: bool = False) -> tuple[int, dict]:
         key = self._key(body.get("idempotencyKey"))
@@ -588,14 +911,46 @@ class DirectorSessions:
                 card = json.loads(action["card"])
                 if action["decision_key"] == key + ":" + decision and action["response"]:
                     return tuple(json.loads(action["response"]))
-                if action["status"] != "pending":
+                if action["status"] != "pending" and not (automatic and action["status"] == "starting"):
                     raise SessionConflict("该操作已处理，请查看审计。")
                 version = body.get("expectedPlanVersion")
                 if decision == "approve" and not (version == action["version"] == row["version"]):
                     raise SessionConflict("待确认操作对应旧计划，请重新提出。")
+                if decision=="approve" and (retry:=card.get("retryOf")):
+                    from little_crew.runtime.director_mission import verify_retry
+                    verify_retry(self,db,row,retry["goalId"],retry["nodeId"],retry["runId"])
+                if decision == "approve" and card.get("adjustment"):
+                    from little_crew.runtime.director_visual_repair import resolve
+                    current = json.loads(row["context"])
+                    resolve(self.harness, current, build_engine_plan(current["request"]), card["adjustment"])
+                if decision == "approve" and card.get("crewSource"):
+                    self.crew.validate_card(db, row, card["crewSource"])
                 proposal = Proposal(**json.loads(action["proposal"]))
                 context = json.loads(action["context"])
+                if decision == "approve" and "storyBasis" in card:
+                    from little_crew.runtime.story_bible import basis
+                    if card["storyBasis"] != basis(context):
+                        raise SessionConflict("本集作品资料已更新，请重新核对计划。")
+                if decision == "approve" and context.get("workIndex"):
+                    from little_crew.runtime.director_turn import board_code
+                    current = json.loads(row["context"])
+                    if (context.get("boardId") != current.get("boardId")
+                            or board_code(context, context["request"]) != board_code(current, current["request"])):
+                        raise SessionConflict("集号或画布已变化，请在目标集重新提出。")
                 paid = card["paid"]
+                client_automatic = body.get("automatic") is True
+                if client_automatic and (paid or card["risk"] != "low"):
+                    raise DirectorBlocked("此操作须在界面确认。")
+                if client_automatic and card.get("workflowVersion") == 2 and not card["autoRun"]:
+                    raise DirectorBlocked("当前自动化档位需要手动确认这项操作。")
+                if client_automatic and card.get("workflowVersion") == 2 and proposal.workflow is not None:
+                    from little_crew.runtime.engine_canvas import engine_workflow
+
+                    for target in proposal.workflow.get("onlyTargets") or [proposal.workflow.get("target")]:
+                        preview: dict = {}
+                        engine_workflow({**proposal.workflow, "target": target, "confirmModelUse": True}, preview=preview)
+                        if preview.get("metered"):
+                            raise DirectorBlocked("当前执行范围有付费调用，请重新确认。")
                 if automatic and not (paid and card["risk"] == "low"
                                       and proposal.change.get("op") == "model-dialogue"
                                       and proposal.change.get("directorMode") in {"chat", "orchestration"}):
@@ -605,11 +960,14 @@ class DirectorSessions:
                 status = "rejected" if decision == "reject" else "running" if paid else "dispatching"
                 db.execute("UPDATE actions SET status = ?, decision_key = ? WHERE id = ?", (status, key + ":" + decision, action_id))
                 self.journal.append(db, session_id, {"kind": "confirmation", "actionId": action_id, "decision": decision,
-                                                     "manual": not automatic, "planVersion": action["version"], "costCny": 0,
+                                                     "manual": not (automatic or client_automatic), "planVersion": action["version"], "costCny": 0,
                                                      "maxCostCny": card.get("maxCostCny")})
                 if decision == "reject":
+                    director_pending.reject(self,db,session_id,action_id,"用户拒绝操作",
+                                            script=bool(card.get("scriptImport")))
                     result = (200, {"state": "rejected"})
                 elif paid:
+                    self._goal_transition(db, self._goal(db, action_id), "thinking")
                     result = (202, {"state": "running", "actionId": action_id})
                 else:
                     result = None
@@ -629,7 +987,7 @@ class DirectorSessions:
                     {"id": action_id, "context": context, "confirmed": True,
                      **({"selectedNodeIds": body["selectedNodeIds"]}
                         if "selectedNodeIds" in body and body.get("selectedNodeIds") is not None else {})},
-                    prepared=proposal, manual_confirmation=not automatic)
+                    prepared=proposal, manual_confirmation=not (automatic or client_automatic))
             except DirectorBlocked as exc:
                 status_code, change = 403, {"error": str(exc)}
             except ValueError as exc:
@@ -652,6 +1010,13 @@ class DirectorSessions:
                                                      "result": change.get("error"), "seconds": monotonic() - start})
                 if run_id:
                     self._remember(db, row, action, {"op": card["op"], "state": "submitted", "runId": run_id})
+                goal = self._goal(db, action_id)
+                if goal:
+                    phase = ("failed" if status_code >= 400 else "waiting_run" if run_id else "waiting_receipt")
+                    self._goal_transition(db, goal, phase, run_id=run_id,
+                                          detail={"op": card["op"], **({"error": change["error"]} if "error" in change else {})})
+            if run_id:
+                self.run_finished(run_id)
             return result
 
     def _ack(self, session_id: str, action_id: str, decision: str, body: dict) -> tuple[int, dict]:
@@ -670,14 +1035,14 @@ class DirectorSessions:
                 if previous.get("boardId") and previous["boardId"] != context.get("boardId"):
                     raise SessionConflict("回执与会话所属画布不一致。")
                 proposal = json.loads(action["proposal"])["change"]
-                if proposal["op"] != "production" and plan["hash"] != proposal["nextPlanHash"]:
+                if (proposal["op"] != "production" or proposal.get("reuseBoard")) and plan["hash"] != proposal["nextPlanHash"]:
                     raise SessionConflict("工作台回执跟确认的计划不一致，请核对画布。")
                 if proposal["op"] == "edit" and context["edits"].get(proposal["target"]) != proposal["edits"].get(proposal["target"]):
                     raise SessionConflict("节点参数与确认结果不一致，请核对画布。")
-                if proposal["op"] == "batch":
+                if proposal["op"] in ("add", "batch"):
                     for edited_id in proposal.get("editedTargets") or ():
                         if context["edits"].get(edited_id) != proposal["edits"].get(edited_id):
-                            raise SessionConflict("批量节点参数与确认结果不一致，请核对画布。")
+                            raise SessionConflict("节点参数与确认结果不一致，请核对画布。")
                 version = row["version"] if canvas_hash == ctx.plan_version(json.loads(row["context"])) else digest([canvas_hash, uuid4().hex])
                 db.execute("UPDATE sessions SET context = ?, version = ? WHERE id = ?", (encode(context), version, session_id))
                 row = self._session(db, session_id)
@@ -689,198 +1054,54 @@ class DirectorSessions:
             db.execute("UPDATE actions SET status = ? WHERE id = ?", (decision, action_id))
             self.journal.append(db, session_id, {"kind": "canvas-receipt", "actionId": action_id, "state": decision,
                                                  "planVersion": row["version"], "note": str(body.get("note", ""))[:500]})
-            return 200, {"state": decision, "planVersion": row["version"]}
-
-    def _model_job(self, session_id: str, action_id: str, proposal: Proposal, context: dict, version: str, cancel: Event,
-                   manual_confirmation: bool) -> None:
-        start = monotonic()
-        spent = 0.0
-        unpriced = 0
-
-        def check():
-            if cancel.is_set():
-                raise _Stopped("本次分析已停止。")
-
-        def require_current(db):
-            check()
-            row = self._session(db, session_id)
-            if row["version"] != version:
-                raise _Stopped("本次分析已停止或画布已经变化。")
-            return row
-
-        def emit(event):
-            nonlocal spent, unpriced
-            with self._lock, self.journal.connect(write=True) as db:
-                row = require_current(db)
-                if event["kind"] == "cost":
-                    if event["costCny"] is None:
-                        unpriced += 1
-                    else:
-                        spent += event["costCny"]
-                    self.journal.append(db, session_id, {**event, "actionId": action_id, "planVersion": version})
-                    return
-                if event["kind"] == "result":
-                    value = event["value"]
-                    if value["kind"] == "proposal":
-                        event = {**event, "value": self._save_card(db, row, context, value)}
-                    if value.get("brief"):
-                        self.journal.append(db, session_id, {"kind": "brief", "brief": value["brief"]})
-                self.journal.append(db, session_id, {**event, "actionId": action_id, "planVersion": version})
-
-        supplied_sources = []
-
-        def assemble(live, exchange, credential, fit):
-            if cancel.is_set():
-                raise _Stopped("本次分析已停止。")
-            live = {**live, "planVersion": version, "runId": context.get("runId") or next(
-                (run["runId"] for run in live["runs"] if run["state"] in ("running", "pending")), None), "timestamp": time()}
-            snapshot = self._context_layers(session_id, version, live, proposal.change["message"], exchange,
-                                            mode=proposal.change.get("directorMode", "orchestration"),
-                                            credential=credential, fit=fit)
-            current_sources = snapshot["L4"]
-            if current_sources and current_sources != supplied_sources:
-                supplied_sources[:] = current_sources
-                emit({"kind": "sources", "sources": current_sources})
-            return snapshot
-
-        recent_turns: list[dict[str, str]] = []
-        with self._lock, self.journal.connect() as db:
-            current_row = self._session(db, session_id)
-            raw_recent = self._recent(db, session_id, 16)
-            prior_events = list(raw_recent)
-            if prior_events and prior_events[-1].get("kind") == "user" and prior_events[-1].get("message") == proposal.change["message"]:
-                prior_events = prior_events[:-1]
-            for ev in prior_events:
-                ev_kind = ev.get("kind")
-                if ev_kind == "user" and isinstance(msg := ev.get("message"), str) and msg.strip():
-                    recent_turns.append({"role": "user", "content": msg.strip()})
-                elif ev_kind in {"answer", "blocked"} and isinstance(rep := ev.get("reply"), str) and rep.strip():
-                    if not ctx._RETIRED_BILLING_NOTICE.search(rep):
-                        recent_turns.append({"role": "assistant", "content": rep.strip()})
-            recent_turns = recent_turns[-12:]
-            current_context = json.loads(current_row["context"])
-
-        def read_series_bible_session():
-            with self._lock, self.journal.connect() as db:
-                row_now = self._session(db, session_id)
-                ctx_now = json.loads(row_now["context"])
-            memory = ctx.read_memory(self._memory_path(row_now, ctx_now))
-            bundle = series_bible.load(self._series_dir({"seriesKey": row_now["project"]}), strict=True) if ctx_now.get("seriesKey") else {}
-            return {
-                "seriesKey": row_now["project"],
-                "style": ctx_now["request"].get("style") or memory.get("style", ""),
-                "pace": ctx_now["request"].get("pace") or memory.get("pace", ""),
-                "characterAssets": [
-                    {key: asset[key] for key in ("id", "label", "preferred", "version") if key in asset}
-                    | ({"name": (asset.get("sheet") or {}).get("name")} if isinstance(asset.get("sheet"), dict) else {})
-                    for asset in bundle.get("characterAssets", []) if isinstance(asset, dict) and not asset.get("removed")
-                ],
-                "assets": (ctx_now.get("assets") or [])[:40],
-                "modelPreferences": memory.get("modelPreferences", {}),
-                "directorNotes": ctx.read_notes(self._memory_path(row_now, ctx_now))[:20],
-                "recentDecisions": memory.get("decisions", [])[:8],
-            }
-
-        def save_director_note_session(action: str, text: str = "", category: str = "general", noteId: str = ""):
-            with self._lock, self.journal.connect() as db:
-                row_now = self._session(db, session_id)
-                ctx_now = json.loads(row_now["context"])
-            mem_path = self._memory_path(row_now, ctx_now)
-            if action == "remove":
-                removed = ctx.delete_note(mem_path, noteId)
-                return {"ok": removed, "action": "remove", "noteId": noteId,
-                        **({} if removed else {"error": "未找到对应的导演备忘录，请先调用 read_series_bible 查看 id。"})}
-            if action != "add":
-                raise ValueError(f"不支持的备忘录操作：{action}")
-            _check_director_access(text)
-            if director_policy.is_redline_override(text):
-                raise DirectorBlocked("系统红线（审片/合规门禁、交付权限与系统设置）不能写入长期备忘录或被覆盖。")
-            try:
-                note = ctx.save_note(mem_path, text=text, category=category, episode=row_now["episode"], note_id=noteId or None)
-            except ValueError as exc:
-                if "红线" in str(exc):
-                    raise DirectorBlocked(str(exc)) from exc
-                raise
-            return {"ok": True, "action": "add", "note": note}
-
-        def search_project_session(query: str, kinds: list[str] | None = None):
-            with self._lock, self.journal.connect() as db:
-                row_now = self._session(db, session_id)
-                ctx_now = json.loads(row_now["context"])
-            plan_now = build_engine_plan(ctx_now["request"])
-            selected_kinds = set(kinds or ("script", "asset", "review", "decision", "doc"))
-            products = (director_retrieval.SCRIPT_TYPES if "script" in selected_kinds else set()) | (
-                director_retrieval.REVIEW_TYPES if "review" in selected_kinds else set()
-            )
-            records = self.harness.retrieval_records(ctx_now, plan_now, products) if products else []
-            series_dir = self._series_dir({"seriesKey": row_now["project"]}) if ctx_now.get("seriesKey") else None
-            decisions = ctx.read_memory(self._memory_path(row_now, ctx_now)).get("decisions", []) if "decision" in selected_kinds else []
-            candidates = director_retrieval.collect(selected_kinds, ctx_now, records, series_dir, decisions)
-            sources = director_retrieval.search(query, candidates)
-            return {"query": query, "count": len(sources), "sources": sources}
-
-        state = "completed"
-        try:
-            self.harness.model_reply({"id": action_id, "context": context, "confirmed": True}, emit,
-                                     prepared=proposal, assemble=assemble, manual_confirmation=manual_confirmation,
-                                     check=check, recent_turns=recent_turns,
-                                     extra_handlers={"read_series_bible": read_series_bible_session,
-                                                     "search_project": search_project_session,
-                                                     "save_director_note": save_director_note_session})
-        except Exception as exc:
-            state = "stopped" if isinstance(exc, _Stopped) else "blocked" if isinstance(exc, DirectorBlocked) else "failed"
-            self.journal.emit(session_id, {"kind": "error", "actionId": action_id, "planVersion": version,
-                                           "reply": str(exc) if isinstance(exc, ValueError) else "模型调用中断，请查看运行和费用记录。"})
-        finally:
-            with self._lock, self.journal.connect(write=True) as db:
-                self._active.pop((session_id, action_id), None)
-                db.execute("UPDATE actions SET status = ? WHERE id = ?", (state, action_id))
-                self.journal.append(db, session_id, {"kind": "done", "actionId": action_id, "state": state,
-                                                     "planVersion": version, "costCny": round(spent, 2) if not unpriced else None,
-                                                     "unpricedRequests": unpriced,
-                                                     "seconds": monotonic() - start})
-                if state == "completed":
-                    self._remember(db, self._session(db, session_id), {"id": action_id},
-                                   {"op": "model-dialogue", "state": state}, model=proposal.change["model"])
-            Thread(target=self._drain_queue, args=(session_id,), daemon=True,
-                   name="little-crew-queue").start()
-
-    def _drain_queue(self, session_id: str) -> None:
-        """当前任务结束后，自动处理排队中的补充要求。"""
-        with self._lock:
-            if any(owner == session_id for owner, _ in self._active):
-                return
-            queue = self._queued.get(session_id) or []
-            if not queue:
-                return
-            body = queue.pop(0)
-        try:
-            self.message(session_id, body)
-        except Exception as exc:                               # noqa: BLE001
-            self.journal.emit(session_id, {"kind": "error",
-                                           "reply": f"排队消息处理失败：{str(exc)[:200]}"})
-
-    def has_active_work(self) -> bool:
-        with self._lock:
-            return bool(self._active)
+            goal = self._goal(db, action_id)
+            if goal and goal["phase"] == "waiting_receipt":
+                phase = "failed" if decision == "apply-failed" else "ready" if goal["follow_up"] else "completed"
+                detail = json.loads(goal["detail"])
+                if decision == "applied" and action["status"] == "applying":
+                    old_ids = {node["id"] for node in build_engine_plan(previous["request"])["nodes"]}
+                    additions = [node["id"] for node in plan["nodes"] if node["id"] not in old_ids]
+                    detail.update(addedNodes=additions[:60], addedCount=len(additions))
+                    if card.get("adjustment"):
+                        detail["adjustedNode"] = card["adjustment"]["nodeId"]
+                    if proposal.get("episodePlans"):
+                        from little_crew.runtime.director_season import goal_scope
+                        targets = {item["request"]["episodeId"]: goal_scope(item["request"])
+                                   for item in proposal["episodePlans"]}
+                        phase = "paused"
+                        detail.update(seasonTargets=targets, verifiedEpisodes=[],
+                                      reason=f"已编排 {len(targets)} 集，首帧待核验。请在整季面板确认制作范围。")
+                self._goal_transition(db, goal, phase, version=row["version"], detail=detail)
+        self._wake_goal(session_id)
+        return 200, {"state": decision, "planVersion": row["version"]}
 
     def notes(self, session_id: str) -> dict:
         with self._lock, self.journal.connect() as db:
             row = self._session(db, session_id)
             context = json.loads(row["context"])
-        return {"notes": ctx.read_notes(self._memory_path(row, context))}
+        layers = ctx.read_notes(self._notes_path(row, context))
+        general = ctx.read_notes(self._notes_path(row,context,"global"))
+        return {"notes": [*layers, *[{**item,"scope":"global"} for item in general]]}
 
     def update_notes(self, session_id: str, body: dict) -> dict:
         action = body.get("action")
+        if action=="feedback":
+            if isinstance(body.get("text"),str) and body["text"].strip():
+                _check_director_access(body["text"])
+            with self._lock,self.journal.connect(write=True) as db:
+                row=self._session(db,session_id)
+                result=director_learning.rate(db,row,json.loads(row["context"]),body)
+                self.journal.append(db,session_id,{"kind":"feedback","goalId":body["goalId"],"vote":body["vote"]})
+                return {"feedback":result,"evaluation":director_learning.evaluation(db,session_id)}
         with self._lock, self.journal.connect() as db:
             row = self._session(db, session_id)
             context = json.loads(row["context"])
-        path = self._memory_path(row, context)
+        path = self._notes_path(row, context, "global" if body.get("scope")=="global" else None)
         if action == "remove":
             note_id = str(body.get("noteId") or "").strip()
             if not ctx.delete_note(path, note_id):
                 raise ValueError("找不到要删除的导演备忘。")
-            return {"notes": ctx.read_notes(path)}
+            return self.notes(session_id)
         if action != "add":
             raise ValueError("不支持的备忘录操作。")
         text = str(body.get("text") or "")
@@ -894,7 +1115,7 @@ class DirectorSessions:
             if "红线" in str(exc):
                 raise DirectorBlocked(str(exc)) from exc
             raise
-        return {"notes": ctx.read_notes(path)}
+        return self.notes(session_id)
 
     def stop(self, session_id: str, action_id: object) -> dict:
         with self._lock, self.journal.connect(write=True) as db:
@@ -906,13 +1127,62 @@ class DirectorSessions:
                                                      "planVersion": item["version"]})
             return {"state": "stop-requested" if cancel is not None else item["status"]}
 
+    def stop_goal(self, session_id: str, goal_id: object) -> dict:
+        with self._lock, self.journal.connect(write=True) as db:
+            goal = db.execute("SELECT * FROM goals WHERE session=? AND id=?", (session_id, self._key(goal_id))).fetchone()
+            if not goal:
+                raise SessionMissing("找不到这项调度任务。")
+            cancel = self._active.get((session_id, goal["action_id"]))
+            if cancel:
+                cancel.set()
+            db.execute("UPDATE actions SET status='rejected' WHERE id=? AND status='pending'", (goal["action_id"],))
+            self._goal_transition(db, goal, "stopped", detail={"reason": "用户接管；已提交的引擎运行仍可在工作台控制"})
+            return {"state": "stopped"}
+
+    def resume_goal(self, session_id: str, goal_id: object) -> dict:
+        waiting_run = None
+        with self._lock, self.journal.connect(write=True) as db:
+            session = self._session(db, session_id)
+            goal = db.execute("SELECT * FROM goals WHERE session=? AND id=?", (session_id, self._key(goal_id))).fetchone()
+            if not goal or goal["phase"] != "paused":
+                raise SessionConflict("这项任务当前无法恢复。")
+            detail = json.loads(goal["detail"])
+            if detail.get("seasonTargets"):
+                raise SessionConflict("请在整季面板按已核验的进度继续，避免重复创建分集。")
+            reconcile=(detail.get("recovery") or {}).get("kind")=="original"
+            if reconcile and goal["version"]!=session["version"]:
+                raise SessionConflict("画布版本已变，请在任务中心核对原任务。")
+            if (reconcile or detail.get("pausedFrom") == "waiting_run") and goal["version"] == session["version"]:
+                waiting_run = goal["run_id"]
+                self._goal_transition(db, goal, "waiting_run")
+            else:
+                self._goal_transition(db, goal, "ready", version=session["version"])
+                db.execute("UPDATE goals SET turns=1 WHERE id=?", (goal["id"],))
+        if waiting_run:
+            self.run_finished(waiting_run)
+            return {"state": "waiting_run"}
+        self._wake_goal(session_id)
+        return {"state": "ready"}
+
+    def pause_goal(self, session_id: str, goal_id: object) -> dict:
+        with self._lock, self.journal.connect(write=True) as db:
+            goal = db.execute("SELECT * FROM goals WHERE session=? AND id=?", (session_id, self._key(goal_id))).fetchone()
+            if not goal or goal["phase"] not in {"thinking", "ready", "waiting_run"}:
+                raise SessionConflict("这项任务当前没有正在调度的步骤。")
+            cancel = self._active.get((session_id, goal["action_id"]))
+            if cancel:
+                cancel.set()
+            self._goal_transition(db, goal, "paused", detail={**json.loads(goal["detail"]), "pausedFrom": goal["phase"],
+                                                              "reason": "已暂停后续调度"})
+            return {"state": "paused"}
+
     def _task_snapshots(self, db, session_id: str, limit: int = 32) -> list[dict]:
         rows = db.execute("SELECT id, run_id FROM actions WHERE session = ? AND run_id IS NOT NULL ORDER BY rowid DESC LIMIT ?",
                           (session_id, limit))
         return [{"actionId": row["id"], **task} for row in rows if (task := self.harness.task(row["run_id"]))]
 
     def audit(self, session_id: str, after: int, *, stream: bool = False) -> dict:
-        with self.journal.connect(write=True) as db:
+        with self._lock, self.journal.connect(write=True) as db:
             self._session(db, session_id)
             tasks = self._task_snapshots(db, session_id, limit=120)
             for task in tasks:
@@ -943,8 +1213,7 @@ class DirectorSessions:
         counts = dict(db.execute("SELECT kind, COUNT(*) FROM events WHERE session = ? GROUP BY kind", (session_id,)))
         charges = [json.loads(row[0])["costCny"] for row in db.execute(
             "SELECT payload FROM events WHERE session = ? AND kind = 'cost'", (session_id,))]
-        return {"commands": counts.get("user", 0), "proposals": counts.get("proposal", 0),
+        return {"evaluation":director_learning.evaluation(db,session_id),"commands": counts.get("user", 0), "proposals": counts.get("proposal", 0),
                 "confirmations": counts.get("confirmation", 0), "tools": counts.get("tool", 0),
                 "blocked": counts.get("blocked", 0), "directorBudgetCny": round(sum(cost for cost in charges if cost is not None), 2),
                 "unpricedRequests": sum(cost is None for cost in charges)}
-

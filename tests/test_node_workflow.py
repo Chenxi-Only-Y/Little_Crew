@@ -99,7 +99,7 @@ def test_workflow_video_can_seek_using_http_byte_ranges(tmp_path, monkeypatch):
             thread.join()
 
 
-def test_previs_reconstruction_agent_preserves_cast_across_shots():
+def test_previs_reconstruction_agent_preserves_cast_across_shots(blender_extension):
     from little_crew.agent.messages import Shot, ShotList
     from little_crew.agent.orchestrator import CrewOrchestrator
     from little_crew.agent.roles import role_implementation
@@ -110,8 +110,8 @@ def test_previs_reconstruction_agent_preserves_cast_across_shots():
     ))
     actors = {"A": {"start": [-.4, 3], "end": [-.4, 5], "action": "walk"}, "B": {"start": [.4, 3]}}
     observations = {"A": {"actors": actors, "follow": True}, "B": {"actors": actors}}
-    engine = CrewOrchestrator().bind("storyboard_artist", role_implementation("previs", "reconstruct")())
-    result = engine.run_stage("storyboard_artist", "previs.layouts",
+    engine = CrewOrchestrator().bind("previs", role_implementation("previs", "reconstruct")())
+    result = engine.run_stage("previs", "previs.layouts",
                               {"shot.list": shots, "previs.observations": observations})
     assert result.ok, result.error
     first, second = engine.blackboard.value("previs.layouts")
@@ -179,6 +179,28 @@ def test_storyboard_splits_multi_scene_script_into_batches():
     assert artist._scene_batches(single) == [single]
 
 
+def test_storyboard_prompt_example_and_empty_optional_fields_pass_strict_validation():
+    import json
+    import re
+    from types import SimpleNamespace
+
+    from little_crew.agent.roles.storyboard_artist import STORYBOARD_SYSTEM, StoryboardArtistLlm
+
+    sample = json.loads(re.search(r'\{\n  "shots": \[.*?\n\}', STORYBOARD_SYSTEM, re.S).group())
+    first = {**sample["shots"][0], "sceneId": "S01"}
+    second = {**first, "shotSize": "close", "special": "", "cameraRecipe": "",
+              "cameraAngle": None, "transition": ""}
+    draft = SimpleNamespace(scenes=({"scene_id": "S01"},))
+    artist = StoryboardArtistLlm(client=object(), strict_schema=True)
+    shots, problems = artist._to_shots({"shots": [first, second]}, draft)
+    assert len(shots) == 2 and not problems, problems
+
+    for key, value in (("special", "invalid"), ("cameraRecipe", "invalid"),
+                       ("durationSec", 0), ("characters", "林晚"), ("description", "")):
+        _, problems = artist._to_shots({"shots": [first, {**second, key: value}]}, draft)
+        assert any(key in problem or key == "durationSec" and "时长" in problem for problem in problems), problems
+
+
 def test_shot_direction_reaches_downstream_prompts_with_legacy_shots(tmp_path):
     from pathlib import Path
     from types import SimpleNamespace
@@ -242,6 +264,7 @@ def test_shot_direction_reaches_downstream_prompts_with_legacy_shots(tmp_path):
     assert audit["reviewedPairs"] == 1 and audit["performed"]
 
 
+@pytest.mark.requires_ffmpeg
 def test_uploaded_frame_renders_through_camera_node(tmp_path, monkeypatch):
     image = pytest.importorskip("PIL.Image")
     if not find_ffmpeg():
@@ -293,16 +316,25 @@ def test_uploaded_frame_renders_through_camera_node(tmp_path, monkeypatch):
     assert clips[0] != clips[1]
 
 
-def test_all_episode_professions_execute_on_one_graph(tmp_path, monkeypatch):
+@pytest.mark.requires_ffmpeg
+def test_all_episode_professions_execute_on_one_graph(film_extension, blender_extension, tmp_path, monkeypatch):
     from little_crew.agent.roster import DEFAULT_ROSTER
     from little_crew.runtime.node_workflow import ROLE_CONTRACTS
+    from little_crew.runtime.node_workflow_media import ffmpeg_run
 
     pytest.importorskip("PIL")
     from PIL import Image
 
-    if not find_ffmpeg():
+    ffmpeg = find_ffmpeg()
+    if not ffmpeg:
         pytest.skip("本地视频测试需要 FFmpeg")
     monkeypatch.setenv("LITTLE_CREW_OUT_ROOT", str(tmp_path))
+
+    def synth_fixture(_text, output, **_options):
+        ffmpeg_run(ffmpeg, ["-f", "lavfi", "-i", "sine=d=0.3", "-y", str(output)])
+        return {"ok": True, "seconds": 0.3}
+
+    monkeypatch.setattr("little_crew.runtime.tts_breeze.synth_server", synth_fixture)
     api = ApiServer()
     raw = io.BytesIO()
     Image.new("RGB", (64, 64), "gray").save(raw, "PNG")
@@ -332,17 +364,18 @@ def test_all_episode_professions_execute_on_one_graph(tmp_path, monkeypatch):
     job("light", "gaffer", "lighting.plan", "space")
     job("shot", "storyboard_artist", "shot.list", "final", "character", "space", "light", "plan", "art")
     job("frame", "first_frame_designer", "shot.image", "shot", frame="demo:a")
-    # 2026-11-24 第一批合并：白模预演师→分镜师、封面设计师→后期统筹、场记→审片。
-    job("previs", "storyboard_artist", "previs.layouts", "shot")
+    job("previs", "previs", "previs.layouts", "shot")
     job("schedule", "producer", "production.schedule", "shot")
-    job("music", "audio_engineer", "shot.music", "shot")
-    job("cover", "post_production", "cover.image", "frame")
-    job("continuity", "review_board", "continuity.report", "frame", "character", "shot")
+    job("music", "composer", "shot.music", "shot")
+    job("dialogue", "dialogue_editor", "shot.voice", "final")
+    job("cover", "cover_designer", "cover.image", "frame")
+    job("continuity", "continuity_supervisor", "continuity.report", "frame", "character", "shot")
     job("camera1", "camera_operator", "shot.video", "frame", seconds=1, fps=12)
     job("camera2", "camera_operator", "shot.video", "frame", seconds=1.5, fps=30)
+    job("technical", "technical_reviewer", "review.precompose", "camera1", "camera2")
     job("pre-review", "review_board", "review.verdict", "shot")
     job("post-plan", "post_production", "post.plan", "final", "shot", "pre-review")
-    job("master", "post_production", "episode.master", "camera1", "camera2", "music", "post-plan")
+    job("master", "film_editor", "episode.master", "camera1", "camera2", "music", "post-plan", "technical")
     job("audit", "compliance_officer", "compliance.report", "master")
     job("review", "review_board", "review.verdict", "master", "continuity", "shot")
 
@@ -364,6 +397,16 @@ def test_all_episode_professions_execute_on_one_graph(tmp_path, monkeypatch):
     assert nodes["master"]["value"]["seconds"] == 2.5
     assert nodes["master"]["value"]["audioTracks"] == ["music"]
     assert "reviewIssues" in nodes["post-plan"]["value"]
+    assert len(nodes["technical"]["value"]["reviewedVideoDigests"]) == 2
+
+    old_roles = {"previs": "storyboard_artist", "cover": "post_production", "continuity": "review_board",
+                 "technical": "review_board", "master": "post_production",
+                 "dialogue": "audio_engineer", "music": "audio_engineer"}
+    legacy_nodes = [{**node, "role": old_roles[node["id"]]} if node["id"] in old_roles else node
+                    for node in graph["nodes"]]
+    status, legacy = api.route("POST", "/v1/workflow", {**graph, "nodes": legacy_nodes})
+    assert status == 200, legacy
+    assert all(legacy["nodes"][node_id]["status"] == "ready" for node_id in old_roles), legacy
     for node_id, field, signature in (("cover", "image", b"\x89PNG"), ("music", "audio", b"RIFF"),
                                       ("master", "video", b"ftyp")):
         status, body = api.route("GET", nodes[node_id]["value"][field], {})
@@ -384,6 +427,7 @@ def test_all_episode_professions_execute_on_one_graph(tmp_path, monkeypatch):
     assert status == 200 and result["nodes"]["final"]["status"] == "ready", result
 
 
+@pytest.mark.requires_ffmpeg
 def test_generated_first_frame_is_a_typed_camera_input(tmp_path):
     from little_crew.runtime.node_workflow import execute_node_workflow
 
@@ -428,7 +472,8 @@ def test_incompatible_variant_connection_fails_before_running():
     assert "shot.list" in response["error"]
 
 
-def test_one_shot_list_drives_independent_frame_designers_and_ordered_clips(tmp_path, monkeypatch):
+@pytest.mark.requires_ffmpeg
+def test_one_shot_list_drives_independent_frame_designers_and_ordered_clips(film_extension, tmp_path, monkeypatch):
     pytest.importorskip("PIL.Image")
     if not find_ffmpeg():
         pytest.skip("本地视频测试需要 FFmpeg")

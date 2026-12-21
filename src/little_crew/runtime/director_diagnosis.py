@@ -63,6 +63,13 @@ def diagnose_task(task: Mapping[str, Any], run: Any) -> dict | None:
                 "unchecked": director_policy.redact(unchecked),
             })
 
+    if task.get("checkOriginal") and not review_findings:
+        return {
+            "kind": "check_original", "runId": task["runId"],
+            "headline": "请先在任务中心核对原任务，已有产物可直接取回。",
+            "failedSteps": failed_steps, "reviewFindings": [], "quickRerunNodeId": None,
+            "suggestedPrompt": "请核对原任务和下载状态，保留原产物。",
+        }
     if not failed_steps and not review_findings:
         return None
 
@@ -74,7 +81,7 @@ def diagnose_task(task: Mapping[str, Any], run: Any) -> dict | None:
         names = "、".join(f"{item['title']}({item['nodeId']})" for item in failed_steps[:3])
         suggested_prompt = (
             f"任务 {run_id} 中 {names} 执行失败。"
-            "请先用 read_state 和 read_artifact 查看完整报错和上游产物，分析根因并给出合规的返修或参数调整提案卡。"
+            "请先核对完整报错和上游产物，分析根因并给出合规的返修或参数调整提案卡。"
         )
     else:
         worst = review_findings[0]

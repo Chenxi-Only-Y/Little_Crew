@@ -112,17 +112,20 @@ COMMON_PATHS: tuple[str, ...] = (
 def find_ffmpeg(explicit: str | None = None) -> str | None:
     """定位 ffmpeg 可执行文件。**找不到时返回 None，由调用方给提示。**
 
-    查找顺序：显式参数 → 环境变量 → PATH → 常见安装位置。
+    查找顺序：显式参数 → 环境变量或项目配置 → PATH → 常见安装位置。
     """
     if explicit:
         p = Path(explicit)
         return str(p) if p.is_file() else None
 
-    env = os.environ.get("FFMPEG_BIN")
+    from little_crew.config import env_value
+
+    env = env_value("FFMPEG_BIN")
     if env and Path(env).is_file():
         return env
 
-    which = shutil.which("ffmpeg")
+    from little_crew.config import executable_on_path
+    which = executable_on_path("ffmpeg")
     if which:
         return which
 

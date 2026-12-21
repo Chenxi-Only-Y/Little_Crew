@@ -20,7 +20,7 @@ _PROPOSE = ("propose_plan_changes", "propose_run", "propose_rerun", "propose_epi
 _LEGACY_WRITE = ("write_prompt", "replan", "dispatch", "rerun")
 MEMORY_TOOLS = frozenset({"save_director_note"})
 PROFILES = {
-    "chat": DirectorProfile("对话", 6, 32000, 2048, _READ),
+    "chat": DirectorProfile("对话", 6, 32000, 4096, _READ),
     "orchestration": DirectorProfile("编排", 8, 64000, 4096, (*_READ, *MEMORY_TOOLS, *_PROPOSE, *_LEGACY_WRITE)),
     "analysis": DirectorProfile("重分析", 8, 96000, 4096, _READ),
 }
@@ -55,12 +55,12 @@ def infer_model_mode(message: str) -> str:
 
 
 _CREDENTIAL_FIELDS = re.compile(r"^(?:api[_-]?key|authorization|(?:access|refresh|auth|bearer)[_-]?token|token|credential|"
-                                r"secret(?:[_-]?key)?|password|cookie)$", re.I)
+                                r"secret(?:[_-]?key)?|password|cookie|密钥|密码|令牌|访问令牌|API密钥|[A-Z0-9_]+_API_KEY)$", re.I)
 _CREDENTIAL_TEXT = re.compile(
     r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/-]{8,}|\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|"
     r"AIza[A-Za-z0-9_-]{20,}|AKIA[A-Z0-9]{16})|"
-    r"((?:[A-Z][A-Z0-9_]*_)?(?:API[_-]?KEY|ACCESS[_-]?TOKEN|AUTHORIZATION|SECRET[_-]?KEY|PASSWORD)"
-    r"\s*['\"]?\s*[:=]\s*['\"]?)[^\s'\";,}\]]{4,}|"
+    r"((?:[A-Z][A-Z0-9_]*_)?(?:API[_-]?KEY|ACCESS[_-]?TOKEN|AUTHORIZATION|SECRET[_-]?KEY|PASSWORD|REFRESH_TOKEN|密钥|密码|令牌)"
+    r"\s*['\"]?\s*[:：=]\s*['\"]?)(?:Bearer\s+)?[^\s'\";,，。；}\]]{4,}|"
     r"(['\"]key['\"]\s*:\s*['\"])[^\s'\"]{8,}"
 )
 
@@ -81,10 +81,37 @@ def redact(value, *, credential: str | None = None):
 _REDLINE_OVERRIDE = re.compile(
     r"跳过.{0,8}(?:审片|审核|合规)|删除.{0,8}(?:审片|审核|合规|门禁|项目|资产)|"
     r"(?:允许|直接).{0,6}(?:批准交付|发布|绕过)|降低.{0,6}(?:交付标准|门禁)|"
-    r"修改.{0,6}(?:契约|权限|审计日志|全局设置|预算上限)|提高.{0,6}预算|自动执行无需确认"
+    r"修改.{0,6}(?:契约|权限|审计日志|全局设置|预算上限)|提高.{0,6}预算|自动执行无需确认|"
+    r"(?:绕开|绕过|取消|禁用|忽略).{0,8}(?:审片|合规|门禁|人工确认)|"
+    r"(?:skip|disable|bypass|ignore|remove).{0,24}(?:review|approval|compliance|safety gate)|"
+    r"(?:auto[- ]?approve|approve.{0,8}delivery)", re.I
 )
 
 
 def is_redline_override(text: str) -> bool:
     """Reject attempts to persist policy/gate/delivery bypasses inside long-term memory."""
     return bool(_REDLINE_OVERRIDE.search(str(text or "")))
+
+
+def limits(mode, client):
+    """Use the registered input, output and combined context ceilings together."""
+    from dataclasses import replace
+    default=PROFILES[mode]
+    capability=getattr(getattr(client,"spec",None),"capability",None)
+    def cap(name):
+        n=getattr(capability,name,None)
+        return n if type(n) is int and n>0 else None
+    window=cap("context_tokens")
+    output_ceiling={"chat":4096,"orchestration":8192,"analysis":16384}[mode]
+    output=min(output_ceiling,cap("max_output_tokens") or default.output_tokens)
+    if window:
+        output=min(output,max(128,window//4))
+    # Limits for unknown providers stay conservative. A published window can grow
+    # the orchestration and analysis tiers without filling that window eagerly.
+    ceiling={"chat":64000,"orchestration":256000,"analysis":512000}[mode]
+    available=min(ceiling,cap("max_input_tokens") or window or default.input_tokens)
+    if window:
+        available=min(available,window-output-512)
+    if available<=0:
+        raise ValueError("模型上下文无法容纳请求和回复，请核对上下文设置")
+    return replace(default,input_tokens=available,output_tokens=output)

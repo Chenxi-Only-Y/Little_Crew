@@ -15,6 +15,42 @@ from little_crew.runtime import director_policy
 from little_crew.runtime.engine_canvas import digest
 
 
+# Identify a manuscript boundary only. The model still decides what to do with the material.
+_SCRIPT_LABEL = re.compile(r"(?:剧本(?:原文|正文)?|原文|正文|脚本|小说片段)\s*[：:]")
+_SCRIPT_REQUEST = re.compile(
+    r"(?=.{1,100}$)(?!.*(?:怎么|如何|为什么|是否|哪里|哪些|吗|[?？]))(?=[^。！？!?：:]*?(?:工作流|流程图|画布|编排|分镜|终稿|剧本拆解))"
+    r"(?=[^。！？!?：:]*?(?:搭建|建立|创建|生成|编排|制作|构建|拆解|拆分|搭个|做成|作为|采用|定稿|转成))"
+    r"(?:请|麻烦|帮|把|将|给|对|根据|按|用|以|这|此|上|下|为|就|直接|原文|剧本|搭建|建立|创建|生成|编排|制作|构建|拆解|拆分|搭个|做成)"
+    r"[^。！？!?：:「」“”]*[：:。！!]?"
+)
+
+
+def pasted_script(message: str) -> tuple[str, str] | None:
+    """Split an isolated direction from user-authored prose. Never rewrite the body."""
+    text = message.strip()
+    first, sep, rest = text.partition("\n")
+    if not sep:
+        return None
+    body, _, last = text.rpartition("\n")
+    if _SCRIPT_REQUEST.fullmatch(last.strip()):
+        instruction, script = last.strip(), body.strip()
+    elif _SCRIPT_REQUEST.fullmatch(first.strip()):
+        instruction, script = first.strip(), rest.strip()
+    else:
+        return None
+    heading, _, remainder = script.partition("\n")
+    labelled = bool(_SCRIPT_LABEL.fullmatch(heading.strip()))
+    if labelled:
+        script = remainder.strip()
+    fenced = re.fullmatch(r"\x60{3}(?:text|md|markdown)?[ \t]*\r?\n(.*?)\r?\n\x60{3}", script, re.S)
+    if fenced:
+        script = fenced[1].strip()
+    if not script or (not labelled and not fenced and "\n" not in script and
+                      not re.search(r"[。！？“”]|^\[?场\d+|^[^：:\n]{1,12}[：:]", script)):
+        return None
+    return instruction, script
+
+
 # UTF-8 byte estimates keep mixed Chinese/English input bounded across providers.
 CONTEXT_BYTES = 65_536
 OUTPUT_RESERVE = 3_200
@@ -25,7 +61,16 @@ _RETIRED_BILLING_NOTICE = re.compile(r"全渠道预算|文本单次(?:费用)?�
 
 
 def plan_version(context: dict) -> str:
-    return digest({field: context.get(field) for field in VERSION_FIELDS})
+    fields = {field: context.get(field) for field in VERSION_FIELDS}
+    if "editingBackend" in context:
+        fields["editingBackend"] = context["editingBackend"]
+    if context.get("seasonId", "S01") != "S01":
+        fields["seasonId"] = context["seasonId"]
+    if context.get("directorScope", "auto") != "auto":
+        fields["directorScope"] = context["directorScope"]
+        if context["directorScope"] == "node":
+            fields["selected"] = context.get("selected")
+    return digest(fields)
 
 
 def json_bytes(value: Any) -> int:
@@ -58,11 +103,28 @@ def recall(query: str, rows: list[dict]) -> list[dict]:
     return [row for score, row in sorted(ranked, key=lambda item: -item[0]) if score > 0][:12]
 
 
+def _serialized_write(function):
+    from functools import wraps
+    from little_crew.runtime import series_bible
+
+    @wraps(function)
+    def wrapped(path, *args, **kwargs):
+        with series_bible._lock(path.parent):
+            if path.is_file():
+                try:
+                    if not isinstance(json.loads(path.read_text(encoding="utf-8")), dict):
+                        raise ValueError
+                except (ValueError, UnicodeError):
+                    path.rename(path.with_name(path.name + ".damaged-" + uuid4().hex))
+            return function(path, *args, **kwargs)
+    return wrapped
+
+
 def read_memory(path: Path) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else {}
-    except FileNotFoundError:
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeError):
         return {}
 
 
@@ -86,6 +148,7 @@ def read_notes(path: Path) -> list[dict]:
     return [director_policy.redact(item) for item in raw if isinstance(item, dict) and isinstance(item.get("text"), str)]
 
 
+@_serialized_write
 def save_note(path: Path, *, text: str, category: str = "general", episode: str | None = None,
               note_id: str | None = None) -> dict:
     clean_text = director_policy.redact(str(text or "").strip())
@@ -123,6 +186,7 @@ def save_note(path: Path, *, text: str, category: str = "general", episode: str 
     return record
 
 
+@_serialized_write
 def delete_note(path: Path, note_id: str) -> bool:
     target = str(note_id or "").strip()
     if not target:
@@ -144,6 +208,7 @@ def delete_note(path: Path, note_id: str) -> bool:
     return True
 
 
+@_serialized_write
 def record_decision(path: Path, context: dict, decision: dict, selected_model: str | None = None) -> None:
     memory = read_memory(path)
     request = context["request"]
@@ -172,6 +237,15 @@ def assemble(live: dict, project: dict, summary: dict, recent: list[dict], query
              context_bytes: int = CONTEXT_BYTES) -> dict:
     allowances = {name: context_bytes * share // 100 for name, share in BUDGET.items()}
     base = {key: value for key, value in live.items() if key not in ("plan", "nodes", "runs", "script")}
+    if base.get("attachments"):
+        texts=sum("text" in item for item in base["attachments"])
+        reserve=12 if context_bytes<40000 else 4
+        preview_chars = max(50,min(60000,allowances["live"]//(reserve*max(1,texts))))
+        if any(len(item.get("text","")) > preview_chars for item in base["attachments"]):
+            base["contextCompacted"] = True
+            base["attachments"] = [
+                {**item,"text":item["text"][:preview_chars],"textTruncated":True}
+                if len(item.get("text","")) > preview_chars else item for item in base["attachments"]]
     base["runs"] = _fit(live.get("runs", []), allowances["live"] // 7)
     base["plan"] = _fit(live.get("plan", []), allowances["live"] * 3 // 8)
     rows = [{"nodeId": key, **value} for key, value in live.get("nodes", {}).items()]
@@ -196,7 +270,8 @@ def assemble(live: dict, project: dict, summary: dict, recent: list[dict], query
     profile["modelPreferences"] = _fit(project.get("modelPreferences", []), allowances["project"] // 3)
     profile["assets"] = _fit(project.get("assets", []), allowances["project"] - json_bytes(profile) - 128)
     retrieval = _fit(recall_rows if ranked else recall(query, recall_rows),
-                     allowances["retrievalAndOutput"] - min(OUTPUT_RESERVE, context_bytes // 20) - exchange_bytes - 192)
+                     max(1000, allowances["retrievalAndOutput"] - min(OUTPUT_RESERVE, context_bytes // 20)
+                         - min(exchange_bytes, allowances["retrievalAndOutput"] // 3) - 192))
     return {"L0": {"system": SYSTEM_PROMPT, "tools": TOOLS}, "L1": profile, "L2": base,
             "L3": dialogue, "L4": retrieval}
 
@@ -215,8 +290,11 @@ def fit_model_context(snapshot: dict, fits) -> dict:
 
     layered = "L2" in snapshot
     live = snapshot["L2"] if layered else snapshot
-    for rows, length in ((8, 240), (4, 120), (2, 48), (0, 0)):
+    for rows, length in ((48,12000),(24,4000),(12,1000),(8,240),(4,120),(2,48),(0,0)):
         state = {**live, "contextCompacted": True}
+        if live.get("attachmentIndex"):
+            index=live["attachmentIndex"]
+            state["attachmentIndex"]={**index,"relevantPassages":index.get("relevantPassages",[])[:rows//3]}
         for key in ("plan", "runs", "nodes"):
             if key in live:
                 value = live[key]
@@ -243,6 +321,20 @@ def fit_model_context(snapshot: dict, fits) -> dict:
             for key in ("scriptSummary", "style"):
                 if isinstance(project.get(key), str):
                     candidate["L1"][key] = clip(project[key], length) if length else ""
+            if not rows:
+                candidate["L1"].pop("storyBibleUntrusted", None)
+            if "crewSuggestionsUntrusted" in project:
+                candidate["L1"]["crewSuggestionsUntrusted"] = project["crewSuggestionsUntrusted"][:rows]
+            if "directorNotes" in project:
+                candidate["L1"]["directorNotes"] = project["directorNotes"][:rows]
+            if "workContext" in project:
+                work = dict(project["workContext"])
+                for key in ("seasonHistory", "episodes", "seasons"):
+                    if key in work:
+                        work[key] = (work[key][-rows:] if key == "seasonHistory" else work[key][:rows]) if rows else []
+                candidate["L1"]["workContext"] = work
+            if "assets" in live:
+                state["assets"] = live["assets"][:rows]
         if fits(candidate):
             return candidate
     return candidate

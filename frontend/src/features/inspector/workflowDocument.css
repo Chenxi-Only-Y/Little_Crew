@@ -4,7 +4,7 @@
   width: min(980px, calc(100% - 32px));
   max-height: min(880px, calc(100dvh - 48px));
   overflow: hidden;
-  background: #171a22;
+  background: var(--lc-color-panel);
   border-color: #ffffff18;
   color: #f1f1f4;
   color-scheme: dark;
@@ -12,7 +12,7 @@
 .workflow-document-dialog > .dialog-heading {
   flex: none;
   gap: 12px;
-  padding: 14px clamp(16px, 3.5vw, 30px);
+  padding: 16px clamp(16px, 3.5vw, 32px);
   border-color: #ffffff14;
 }
 .workflow-document-dialog .dialog-heading h2 { margin-right: auto; font-size: 18px; font-weight: 650; }
@@ -22,9 +22,11 @@
 .workflow-document-actions .button--primary:hover { background: #dce0f2; }
 .workflow-document-actions .workflow-edit-toggle { width: 32px; padding: 0; border-radius: 7px; color: #d7dbe8; }
 .workflow-document-actions .workflow-edit-toggle:is(:hover, :focus-visible) { background: #ffffff13; color: white; }
-.workflow-document-body { min-height: 0; overflow: auto; }
+.workflow-document-body { min-height: 0; overflow: auto; user-select: text; }
+.workflow-impact { position:sticky; top:0; z-index:2; padding:12px 20px; background:#20262f; color:#f0f2f5; line-height:1.6; font-size:14px; }
+.workflow-document-body > pre.workflow-text-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
 .workflow-document-body > :is(.workflow-product-view, .workflow-text-preview, .workflow-empty-result, .workflow-document-error) {
-  padding: 24px clamp(22px, 5vw, 50px) 32px;
+  padding: 24px clamp(16px, 5vw, 48px) 32px;
 }
 .workflow-document-body .workflow-result-rows > li { padding-block: 16px; }
 .workflow-document-body .workflow-result-rows > li.workflow-row--removed { opacity: 0.48; }
@@ -43,11 +45,13 @@
   align-content: start;
   gap: 5px;
   max-height: min(760px, calc(100dvh - 148px));
-  padding: 24px 14px 20px 18px;
+  padding: 24px 16px;
   overflow: auto;
 }
 .workflow-script-index > span { padding: 0 8px 7px; color: #aeb5c9; font-size: 12px; }
-.workflow-script-index button {
+.workflow-script-index-row { display: flex; align-items: center; min-width: 0; }
+.workflow-script-index-row[data-removed] .workflow-script-jump { opacity: .55; text-decoration: line-through; }
+.workflow-script-index .workflow-script-jump {
   display: flex;
   gap: 8px;
   align-items: baseline;
@@ -63,9 +67,14 @@
   cursor: pointer;
 }
 .workflow-script-index button:hover, .workflow-script-index button:focus-visible { background: #ffffff0d; color: white; }
-.workflow-script-index button > :first-child { color: #9ba9d9; font-variant-numeric: tabular-nums; }
-.workflow-script-index button > :last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.workflow-script-pages { min-width: 0; padding: 30px clamp(24px, 5vw, 52px) 36px; border-left: 1px solid #ffffff12; }
+.workflow-script-index .workflow-script-remove {
+  display: grid; place-items: center; flex: 0 0 28px; height: 28px; padding: 0; border: 0; border-radius: 5px;
+  color: #aeb5c9; background: transparent;
+}
+.workflow-script-index .workflow-script-remove:disabled { opacity: .35; }
+.workflow-script-index .workflow-script-jump > :first-child { color: #9ba9d9; font-variant-numeric: tabular-nums; }
+.workflow-script-index .workflow-script-jump > :last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.workflow-script-pages { min-width: 0; padding: 30px clamp(24px, 5vw, 52px) 36px; border-left: 1px solid #ffffff12; user-select: text; }
 .workflow-script--single .workflow-script-pages { border-left: 0; }
 .workflow-script-scene { scroll-margin-top: 24px; }
 .workflow-script-scene + .workflow-script-scene { border-top: 1px solid #ffffff16; margin-top: 30px; padding-top: 26px; }
@@ -122,13 +131,19 @@ textarea.workflow-inline-text {
 
 /* 分镜表：动作/表演/对白结构化列，行可展开节拍详情 */
 .storyboard-view { overflow-x: auto; }
+.storyboard-section { padding: 10px 14px; background: #191d25; color: #c3cbda; font-size: 13px; line-height: 1.7; overflow-wrap: anywhere; }
+.storyboard-section-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 16px; font-variant-numeric: tabular-nums; }
+.storyboard-section-heading strong { color: #f1f4f9; }
+.storyboard-section-heading span { color: #a4aec1; font-size: 12px; }
+.storyboard-section-heading b { font-weight: 500; }
+.storyboard-advice { color: #eac58f; margin-top: 4px; }
 .storyboard-table { min-width: 860px; display: flex; flex-direction: column; border: 1px solid #ffffff14; border-radius: 10px; overflow: hidden; }
 .storyboard-row {
   display: grid; grid-template-columns: 46px minmax(220px, 1.6fr) 72px 64px minmax(108px, .8fr) 52px minmax(170px, 1.2fr);
   align-items: stretch; border-top: 1px solid #ffffff0d; background: #0f1117;
 }
 .storyboard-row:first-child { border-top: 0; }
-.storyboard-row--head { background: #191c26; color: #aeb5c8; font-size: 12px; letter-spacing: .04em; }
+.storyboard-row--head { background: var(--lc-color-surface); color: var(--lc-color-muted); font-size: 12px; letter-spacing: .04em; }
 .storyboard-row > span { display: flex; align-items: flex-start; min-width: 0; padding: 8px 9px; border-left: 1px solid #ffffff0b; line-height: 1.6; }
 .storyboard-row > span:first-child { border-left: 0; }
 .storyboard-row--head > span { padding: 7px 9px; color: #8c94a8; font-weight: 600; }
@@ -144,6 +159,11 @@ textarea.workflow-inline-text {
 .storyboard-special { color: #e9b36c; font-style: normal; }
 .storyboard-detail { padding: 12px 14px 14px 55px; border-top: 1px dashed #ffffff12; background: #0c0f15; }
 .storyboard-detail dl { display: grid; gap: 6px; margin: 0; }
+.storyboard-beats { display: grid; gap: 8px; }
+.storyboard-beats > div { display: flex; flex-wrap: wrap; gap: 0 12px; }
+.storyboard-beats > div > div { flex: 1 1 160px; min-width: 0; }
+.storyboard-beats > div > span { font-variant-numeric: tabular-nums; min-width: 10ch; }
+.storyboard-beats small { display: block; font-size: 12px; color: #abb4c6; }
 .storyboard-detail dl > div { display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 8px; }
 .storyboard-detail dt { color: #8e96a9; font-size: 12px; }
 .storyboard-detail dd { margin: 0; color: #cdd4e4; font-size: 13px; line-height: 1.7; }

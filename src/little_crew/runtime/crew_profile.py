@@ -56,8 +56,8 @@ PRESETS: dict[str, tuple[str, ...]] = {
         "screenwriter", "script_planner",
         "production_designer", "scene_designer", "character_designer",
         "storyboard_artist", "gaffer",
-        "audio_engineer", "post_production",
-        "review_board",
+        "dialogue_editor", "composer", "post_production",
+        "review_board", "continuity_supervisor",
     ),
     "full": (),  # 空 = 全部（运行时展开）
 }
@@ -68,7 +68,8 @@ PRESETS: dict[str, tuple[str, ...]] = {
 #: 场记并入审片后，审片同时承担「审片（reviewed）」与「质检（qualityChecked）」；
 #: 两个键都必须由同一个职位在岗才成立 —— 不能因为合并就少报一个未验证项。
 QUALITY_CRITICAL: dict[str, tuple[str, ...]] = {
-    "review_board": ("reviewed", "qualityChecked"),  # 审片 + 质检（单镜+跨镜，场记并入）
+    "review_board": ("reviewed",),
+    "continuity_supervisor": ("qualityChecked",),
     "compliance_officer": ("complianceAudited",),    # 合规
 }
 
@@ -92,10 +93,11 @@ EXTERNAL_INPUTS: frozenset[str] = frozenset({
 #: 开关跟着合并后的职位走，旧 id 不再出现（`feature_allowed` 也会回落）。
 FEATURE_OF: dict[str, str] = {
     "character_designer": "--char-sheets",
-    "post_production": "--cover",
-    "audio_engineer": "--voice / 配乐",
+    "cover_designer": "--cover",
+    "dialogue_editor": "--voice",
+    "composer": "配乐",
     "camera_operator": "--video-mode",
-    "storyboard_artist": "--llm-previs",
+    "previs": "--llm-previs",
 }
 
 
@@ -145,6 +147,10 @@ def resolve(*, profile: str = "standard",
     all_ids = [str(a.agent_id) for a in roster]
     add_set = set(_as_ids(add)) | set(feature_roles)
     remove_set = set(_as_ids(remove))
+    for selection in (add_set, remove_set):
+        if "audio_engineer" in selection and {"dialogue_editor", "composer"} <= by_id.keys():
+            selection.remove("audio_engineer")
+            selection.update(("dialogue_editor", "composer"))
     if "script_planner" in by_id:
         for selection in (add_set, remove_set):
             legacy = (selection & REVIEW_CAPABILITIES.keys()) - by_id.keys()

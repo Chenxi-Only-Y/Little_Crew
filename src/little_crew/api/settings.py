@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 from little_crew.api.local_services import (
     COMFY_HOME, SPEECH_ARGS, SPEECH_PROGRAM, Program, RunningService, can_launch, launch, listening_ports, local_host,
-    local_port_free, running_service, validate_args, validate_path,
+    local_port_free, open_editor, running_service, validate_args, validate_path,
 )
 from little_crew.config import describe, env_path, local_service_setting, repo_root, secrets_path
 from little_crew.models.custom_providers import load_custom_providers
@@ -48,7 +48,11 @@ _LOCK = threading.Lock()
 
 
 def _keys() -> dict[str, tuple[str, str]]:
+    from little_crew.models.providers_builtin import VENDORS
     result = dict(_KEYS)
+    for vendor in VENDORS.values():
+        if vendor.key_env:
+            result.setdefault(vendor.key_env, (vendor.display_name, "供应商密钥"))
     specs, _ = load_custom_providers()
     for spec in specs:
         for backend in spec.backends:
@@ -92,6 +96,18 @@ def _blender_path(value: str) -> str:
             raise ValueError("请输入本机 Blender 可执行文件的绝对路径。")
         return str(path)
     return ""
+
+
+def _can_start(key: str, program: Program, address: str) -> bool:
+    if key == "BLENDER_ENDPOINT":
+        try:
+            return not address and bool(program.path) and Path(_blender_path(program.path)).is_file()
+        except ValueError:
+            return False
+    try:
+        return (not address or local_host(urlsplit(address).hostname or "")) and can_launch(key, program)
+    except ValueError:
+        return False
 
 
 def _comfy_home(value: str) -> str:
@@ -180,6 +196,7 @@ def _service_rows() -> list[dict[str, Any]]:
 
 def read_settings() -> dict[str, Any]:
     from little_crew.runtime.role_overrides import model_choices
+    from little_crew.version import VERSION, desktop_build_id
 
     specs = _keys()
     catalog = image_services()
@@ -202,7 +219,7 @@ def read_settings() -> dict[str, Any]:
         path_key = {"comfy": COMFY_HOME, "speech": SPEECH_PROGRAM, "previs": "BLENDER_EXECUTABLE"}[connection["kind"]]
         connection.update(programPath=program.path, launchArgs=list(program.args),
                           programLocked=local_service_setting(path_key, "")[0] == "env",
-                          canStart=connection["kind"] != "previs" and not connection["locked"] and can_launch(key, program))
+                          canStart=not connection["locked"] and _can_start(key, program, connection["address"]))
         if connection["kind"] == "previs" and connection["address"]:
             connection["credential"] = credential_by_key["BLENDER_API_KEY"]
     for item in catalog["items"]:
@@ -212,9 +229,11 @@ def read_settings() -> dict[str, Any]:
         connections.append({**item, "kind": "image", "title": item["profile"]["name"],
                             "source": source, "default": default,
                             "locked": default and (source == "env" or image_profile_from_env()),
-                            "canStart": not (default and source == "env") and can_launch(item["id"], program),
+                            "canStart": not (default and source == "env") and _can_start(item["id"], program, item["address"]),
                             "credential": credential_by_key.get(image_service_key(item["id"])) if item["profile"]["authHeader"] else None})
+    build = desktop_build_id()
     return {
+        **({"desktop": {"version": VERSION, "build": build}} if build else {}),
         "credentials": credentials,
         "services": rows,
         "connections": connections,
@@ -291,7 +310,7 @@ def _save_connection(body: Mapping[str, Any]) -> dict[str, Any]:
             path = "" if remove else validate_path(change["programPath"])
             args = () if remove else validate_args(change.get("launchArgs", []))
             program = Program(path, args if kind == "speech" else ())
-            if not path and not remove and not _program(key).path:
+            if not path and not remove and not _program(key).path and not (kind == "comfy" and address):
                 raise ValueError("请填写程序路径。")
             if kind == "comfy":
                 values[COMFY_HOME] = path
@@ -299,7 +318,11 @@ def _save_connection(body: Mapping[str, Any]) -> dict[str, Any]:
                 values.update({SPEECH_PROGRAM: path, SPEECH_ARGS: json.dumps(args)})
             else:
                 values["BLENDER_EXECUTABLE"] = path
-            if program != _program(key) or (kind == "previs" and path) or remove:
+            if kind == "comfy":
+                # Editing a launch path must not erase a separately configured server.
+                if address != local_service_setting(key, _SERVICES[key][2])[2]:
+                    values[key] = address
+            elif program != _program(key) or (kind == "previs" and path) or remove:
                 values[key] = ""
         if kind == "comfy" and "comfyHome" in change:
             values[COMFY_HOME] = change["comfyHome"]
@@ -427,8 +450,6 @@ def _connection(key: Any) -> tuple[str, Program, dict]:
     if key in _SERVICES:
         row = next(row for row in _service_rows() if row["key"] == key)
         program = _program(key)
-        if key == "COMFYUI_ENDPOINT" and program.path and row["source"] == "default":
-            return "", program, {}
         return row["value"], program, {}
     item = next((item for item in image_services()["items"] if item["id"] == key), None)
     if item is None:
@@ -442,7 +463,8 @@ def _probe_address(key: str, value: str, item: dict) -> dict[str, Any]:
     paths = _SERVICES[key][3] if key in _SERVICES else _SERVICES["LOCAL_GEN_ENDPOINT"][3]
     protocol = item.get("profile", {}).get("path") or ("/v1/audio/speech" if key == "BREEZE_TTS_ENDPOINT" else "")
     paths = tuple(path for path in paths if path != "/") + ((protocol,) if protocol else ()) + tuple(path for path in paths if path == "/")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    from little_crew.runtime import probe_http
+    opener = probe_http.opener()
     headers = {}
     if key == "BLENDER_ENDPOINT" and (token := env_value("BLENDER_API_KEY")):
         headers["Authorization"] = f"Bearer {token}"
@@ -479,12 +501,63 @@ def _probe_address(key: str, value: str, item: dict) -> dict[str, Any]:
     return _probe_errors(key, value, codes, refused, resolution_failed)
 
 
+def comfy_settings(body=None):
+    from little_crew.api.local_services import stop
+    from little_crew.api.plugin_packages import plugin_request, plugin_status
+    from little_crew.runtime import comfy_plugin as plugin, comfy_jobs
+    managed = running_service(plugin.KEY)
+    owned = bool(managed and managed.process.poll() is None)
+    if body == {"action": "stop"}:
+        if not owned:
+            raise ValueError("此 ComfyUI 并非由小剧组启动，请在原程序中管理。")
+        if plugin.status()["busy"] or not managed.address:
+            raise ValueError("程序正在启动或处理任务，请稍后停止。")
+        if managed.address != plugin.endpoint():
+            raise ValueError("服务地址已变化，请先核对小剧组启动的进程。")
+        queue = comfy_jobs._request(managed.address, "/queue")
+        if queue.get("queue_running") != [] or queue.get("queue_pending") != []:
+            raise ValueError("ComfyUI 队列还有工作，未停止服务。")
+        stop(plugin.KEY)
+        owned = managed.process.poll() is None
+        if owned:
+            raise ValueError("进程尚未退出，请检查本机程序。")
+    elif body is not None:
+        plugin.configure(plugin_request("comfy", body, plugin.status))
+    return {**plugin_status("comfy", plugin.status()), "managed": owned,
+            "programAvailable": owned or can_launch(plugin.KEY, _program(plugin.KEY))}
+
+
+def director_service_ready(key: str) -> bool:
+    """Read-only, loopback-only probe. An HTTP landing page is insufficient."""
+    from little_crew.runtime.director_capabilities import local_endpoint
+    from little_crew.runtime import comfy_workflows
+    if key.startswith("comfyui:") and "/" in key:
+        from little_crew.runtime.comfy_jobs import probe
+        choice, mode = key.rsplit("/", 1)
+        probe(choice, mode)
+        return True
+    if key.startswith(comfy_workflows.PREFIX):
+        from little_crew.runtime.comfy_jobs import probe
+        probe(key)
+        return True
+    if key == "COMFYUI_ENDPOINT":
+        from little_crew.runtime.comfy_jobs import probe
+        probe()
+        return True
+    if key == "h3":
+        from little_crew.runtime.video_operator import _h3_url
+        address, item, key = _h3_url(), {}, "LOCAL_GEN_ENDPOINT"
+    else:
+        address, _, item = _connection(key)
+    return local_endpoint(address) and _probe_address(key, address, item)["status"] == "ready"
+
+
 def test_service(key: Any) -> dict[str, Any]:
     value, program, item = _connection(key)
     if key == "BLENDER_EXECUTABLE" or (key == "BLENDER_ENDPOINT" and program.path and not value):
         path = _blender_path(value if key == "BLENDER_EXECUTABLE" else program.path)
         if path and Path(path).is_file():
-            return _probe("ready", "已找到 Blender，渲染时会按需启动。")
+            return _probe("ready", "已找到 Blender 程序。")
         return _probe("invalid", "找不到 Blender，请检查程序路径。")
     managed = running_service(key)
     if managed and managed.program == program and not managed.address:
@@ -492,9 +565,21 @@ def test_service(key: Any) -> dict[str, Any]:
             return _probe("start_failed", managed.failure)
         return _probe("starting", "程序正在启动，等待识别服务接口。")
     if value:
-        return _probe_address(key, value, item)
+        result = _probe_address(key, value, item)
+        if key == "COMFYUI_ENDPOINT" and result["status"] == "ready":
+            from little_crew.runtime import comfy_jobs, comfy_plugin
+            if not comfy_plugin.enabled():
+                return _probe("ready", "服务已连接，启用插件后可检测文生图工作流。")
+            try:
+                comfy_jobs.probe()
+            except (ValueError, OSError) as exc:
+                if len(comfy_plugin.choices()) > 1:
+                    return _probe("ready", f"服务已连接。内置 SDXL 不可用，请在工作流列表检查已导入的模型。{exc}")
+                return _probe("workflow_unavailable", f"服务已连接。{exc}")
+            return _probe("ready", "服务已连接，SDXL 文生图工作流可用。")
+        return result
     if program.path:
-        return _probe("offline", "程序尚未连接，请点「启动连接」。")
+        return _probe("offline", "程序尚未连接，请点「启动」。")
     return _probe("invalid", "请先填写本机程序路径。")
 
 
@@ -548,9 +633,25 @@ def _await_connection(key: str, service: RunningService) -> None:
 
 
 def start_service(key: Any, out: Path) -> dict[str, Any]:
+    if key in ("OPENFILM_DESKTOP", "BLENDER_DESKTOP"):
+        if key == "OPENFILM_DESKTOP":
+            from little_crew.runtime.openfilm_plugin import _desktop
+            name, path = "OpenFilm", _desktop()
+        else:
+            from little_crew.agent.blender_plugin import executable
+            name, path = "Blender", executable()
+        if not path:
+            raise ValueError(f"未检测到 {name} 桌面程序。")
+        opened = open_editor(name, Path(path))
+        return _probe("ready", f"已请求打开 {name}。" if opened else f"{name} 已在运行。")
     value, program, _ = _connection(key)
+    if key == "BLENDER_ENDPOINT" and not value and program.path:
+        if local_service_setting(key, "")[0] == "env":
+            raise ValueError("此连接由部署环境管理。")
+        opened = open_editor("Blender", Path(_blender_path(program.path)))
+        return _probe("ready", "已请求打开 Blender。" if opened else "Blender 已在运行。")
     response = test_service(key)
-    if response["status"] in {"ready", "starting", "unauthorized"}:
+    if response["status"] in {"ready", "starting", "unauthorized", "workflow_unavailable"}:
         return response
     if key == "BLENDER_ENDPOINT" or not program.path:
         raise ValueError("请先配置本机程序路径。")
@@ -559,6 +660,8 @@ def start_service(key: Any, out: Path) -> dict[str, Any]:
         raise ValueError("当前连接地址由部署环境管理。")
     if value and not local_host(urlsplit(value).hostname or ""):
         raise ValueError("本机程序路径不能接管部署配置中的外部地址。")
+    if key == "COMFYUI_ENDPOINT" and value and not local_port_free(value):
+        raise ValueError("端口正在使用，未重复启动。请先确认 ComfyUI 地址。")
     service = launch(key, program, out)
     if service.failure:
         return _probe("start_failed", service.failure)
@@ -573,7 +676,8 @@ def _loopback(address: str) -> bool:
         return False
 
 
-def allow_api_origin(server: str, client: str, headers: Mapping[str, str], *, local_only: bool = False) -> bool:
+def allow_api_origin(server: str, client: str, headers: Mapping[str, str], *, local_only: bool = False,
+                     scheme: str = "http") -> bool:
     local = _loopback(server)
     if (local_only and not local) or (local and not _loopback(client)):
         return False
@@ -587,7 +691,7 @@ def allow_api_origin(server: str, client: str, headers: Mapping[str, str], *, lo
         origin = headers.get("Origin")
         if origin:
             source = urlsplit(origin)
-            if (source.scheme != "http" or source.netloc.lower() != authority.lower()
+            if (source.scheme != scheme or source.netloc.lower() != authority.lower()
                     or source.path or source.query or source.fragment):
                 return False
     except ValueError:
@@ -601,8 +705,8 @@ def allow_api_origin(server: str, client: str, headers: Mapping[str, str], *, lo
 
 def allow_settings_request(server: str, client: str, headers: Mapping[str, str], *, write: bool,
                            write_header: str = "X-Little-Crew-Settings",
-                           local_only: bool = True) -> bool:
-    if not allow_api_origin(server, client, headers, local_only=local_only):
+                           local_only: bool = True, scheme: str = "http") -> bool:
+    if not allow_api_origin(server, client, headers, local_only=local_only, scheme=scheme):
         return False
     if write:
         media_type = headers.get("Content-Type", "").split(";", 1)[0].strip().lower()

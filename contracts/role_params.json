@@ -460,7 +460,25 @@
     "camera_operator": {
       "group": "video"
     },
-    "audio_engineer": {
+    "previs": {
+      "group": "text"
+    },
+    "cover_designer": {
+      "group": "image"
+    },
+    "continuity_supervisor": {
+      "group": "text"
+    },
+    "technical_reviewer": {
+      "group": "text"
+    },
+    "film_editor": {
+      "group": "post"
+    },
+    "dialogue_editor": {
+      "group": "audio"
+    },
+    "composer": {
       "group": "audio"
     },
     "post_production": {

@@ -1,7 +1,10 @@
-import { lazy, Suspense, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type RefCallback } from "react";
+import { launchEditor, useExternalPreference, useProjectEditor } from "../shared/api/externalEditors";
+import { useBlenderPlugin } from "../shared/api/blender";
+import { lazy, Suspense, useState, useSyncExternalStore, type RefCallback } from "react";
 import { Play } from "lucide-react";
 import { flushSync } from "react-dom";
 import { readProjects, type SeriesProject } from "./workspace/projects";
+import { TaskCenter } from "../features/runs/TaskCenter";
 import { DesktopWindowControls } from "./DesktopWindowControls";
 
 const AssetLibrary = lazy(() => import("../features/canvas/SeriesAssetLibrary").then(({ SeriesAssetLibrary }) =>
@@ -70,12 +73,11 @@ export function workspaceDirectorHref(href: string, episodeContext?: URL, view =
   let projectId = params.get("project") ?? inheritedProject;
   let episodeId = params.get("episode") ?? (projectId === inheritedProject ? episodeContext?.searchParams.get("episode") : undefined);
   if (!projectId && !workspacePaths.has(surface.pathname) && !episodeContext) {
-    let remembered = new URLSearchParams();
-    try { remembered = new URLSearchParams(sessionStorage.getItem(lastEpisodeKey) || ""); } catch { /* Optional browser context. */ }
+    const remembered = rememberedWorkspaceEpisode();
     const projects = readProjects();
-    const project = projects.find(entry => entry.id === remembered.get("project")) ?? projects.find(entry => entry.episodes.length);
+    const project = projects.find(entry => entry.id === remembered.project) ?? projects.find(entry => entry.episodes.length);
     projectId = project?.id;
-    episodeId = project?.episodes.find(entry => entry.id === remembered.get("episode"))?.id ?? project?.episodes[0]?.id;
+    episodeId = project?.episodes.find(entry => entry.id === remembered.episode)?.id ?? project?.episodes[0]?.id;
   }
   const query = new URLSearchParams({ surface: surface.pathname + surface.search });
   if (view === "compact") query.set("view", view);
@@ -199,36 +201,6 @@ export function isWorkspaceEditing(url: URL) {
   return url.pathname === "/workspace/editing" || url.pathname === "/workspace" && url.searchParams.get("editing") === "1";
 }
 
-type DesktopMoveWindow = (dx: number, dy: number) => Promise<boolean>;
-
-export function startWindowDrag(event: ReactPointerEvent<HTMLDivElement>) {
-  if (event.button !== 0) return;
-  const move = (window as Window & { pywebview?: { api?: { move_window?: DesktopMoveWindow } } })
-    .pywebview?.api?.move_window;
-  if (!move) return;
-  event.preventDefault();
-  const target = event.currentTarget;
-  let lastX = event.screenX;
-  let lastY = event.screenY;
-  target.setPointerCapture(event.pointerId);
-  const onMove = (moveEvent: PointerEvent) => {
-    const dx = moveEvent.screenX - lastX;
-    const dy = moveEvent.screenY - lastY;
-    if (!dx && !dy) return;
-    lastX = moveEvent.screenX;
-    lastY = moveEvent.screenY;
-    void move(dx, dy).catch(() => undefined);
-  };
-  const finish = () => {
-    window.removeEventListener("pointermove", onMove);
-    window.removeEventListener("pointerup", finish);
-    window.removeEventListener("pointercancel", finish);
-  };
-  window.addEventListener("pointermove", onMove);
-  window.addEventListener("pointerup", finish);
-  window.addEventListener("pointercancel", finish);
-}
-
 export function AppNavigation({ actionHostRef }: { actionHostRef: RefCallback<HTMLDivElement> }) {
   const [library, setLibrary] = useState<{ project: SeriesProject; code: string }>();
   const href = useWorkspaceLocation();
@@ -256,47 +228,83 @@ export function AppNavigation({ actionHostRef }: { actionHostRef: RefCallback<HT
   canvas.searchParams.delete("showrunner");
   canvas.searchParams.delete("editing");
   const workspace = canvas.pathname + canvas.search;
+  const blenderPlugin = useBlenderPlugin();
+  const [directPrevis] = useExternalPreference("blender");
+  const [directEditing] = useExternalPreference("openfilm");
+  const projects = readProjects();
+  const remembered = rememberedWorkspaceEpisode();
+  const projectId = canvas.searchParams.get("project") ?? remembered.project;
+  const assetProject = projectId ? projects.find(project => project.id === projectId) : projects.find(project => project.episodes.length);
+  const episodeId = canvas.searchParams.get("episode") ?? remembered.episode;
+  const assetEpisode = assetProject?.episodes.find(episode => episode.id === episodeId) ?? assetProject?.episodes[0];
+  const editor = useProjectEditor(assetProject?.id);
+  const settings = "/settings" + (inWorkspace || back ? "?back=" + encodeURIComponent(from) : "");
+  const pluginSettings = (plugin: string) => settings + (settings.includes("?") ? "&" : "?") + "plugin=" + plugin;
+  const needsPrevis = !blenderPlugin.data?.enabled;
+  const needsEditor = !editor.available.openfilm && !editor.available.jianying;
   const items = [
     { id: "home", title: "首页", href: "/" },
     { id: "workspace", title: "工作台", href: workspace },
-    { id: "previs", title: "预演台", href: page === "previs" ? surface : workspacePrevisHref(workspace) },
-    { id: "editing", title: "剪辑台", href: page === "editing" ? surface : workspaceEditingHref(workspace) },
-    { id: "settings", title: "设置", href: inWorkspace ? "/settings?back=" + encodeURIComponent(surface) : "/settings" },
+    { id: "previs", title: "预演台", setup: needsPrevis,
+      href: needsPrevis ? pluginSettings("blender") : page === "previs" ? surface : workspacePrevisHref(workspace) },
+    { id: "editing", title: "剪辑台", setup: needsEditor,
+      href: needsEditor ? pluginSettings("editing") : page === "editing" ? surface : workspaceEditingHref(workspace) },
+    { id: "settings", title: "设置", href: settings },
   ];
 
-  const projects = readProjects();
-  let remembered = new URLSearchParams();
-  try { remembered = new URLSearchParams(sessionStorage.getItem(lastEpisodeKey) ?? ""); } catch { /* Optional browser context. */ }
-  const projectId = canvas.searchParams.get("project") ?? remembered.get("project");
-  const assetProject = projects.find(project => project.id === projectId) ?? projects.find(project => project.episodes.length);
-  const episodeId = canvas.searchParams.get("episode") ?? remembered.get("episode");
-  const assetEpisode = assetProject?.episodes.find(episode => episode.id === episodeId) ?? assetProject?.episodes[0];
   const fallbackAction = page === "previs" ? "渲染" : page === "editing" ? "导出" : "运行";
 
   const links = items.map(item => <a className="app-nav-link" key={item.id} href={director ? workspaceDirectorHref(item.href, route) : item.href}
       aria-current={item.id === page ? "page" : undefined}
+      title={item.setup ? item.id === "previs" ? "设置 Blender 白模预演" : "设置剪映或 OpenFilm" : undefined}
       onClick={event => {
         if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+        if (item.setup) {
+          event.preventDefault();
+          openWorkspaceLocation(director ? workspaceDirectorHref(item.href, route) : item.href);
+          return;
+        }
+        const tool = item.id === "previs" && directPrevis && blenderPlugin.data?.enabled ? "blender"
+          : item.id !== "editing" ? undefined : !editor.ready ? "choose-editor"
+          : editor.value === "jianying" ? "jianying" : directEditing ? "openfilm" : undefined;
+        if (tool) {
+          event.preventDefault();
+          if (!assetProject || !assetEpisode) { openWorkspaceLocation("/workspace"); return; }
+          const destination = new URL(workspace, location.origin);
+          destination.searchParams.delete("compare");
+          destination.searchParams.set("project", assetProject.id);
+          destination.searchParams.set("episode", assetEpisode.id);
+          const target = destination.pathname + destination.search;
+          if (page !== "workspace" || compare || projectId !== assetProject.id || episodeId !== assetEpisode.id)
+            openWorkspaceLocation(director ? workspaceDirectorHref(target, route) : target);
+          launchEditor(tool, assetEpisode.id, item.id === page ? url.searchParams.get("node") ?? undefined : undefined);
+          return;
+        }
         if (!director && (item.id !== "editing" || page !== "workspace" || compare)) return;
         event.preventDefault();
         if (item.id !== page) openWorkspaceLocation(director ? workspaceDirectorHref(item.href, route) : item.href);
       }}>{item.title}</a>);
 
+  const libraryLink = <button type="button" className="app-nav-link" disabled={!assetProject || !assetEpisode}
+    title={!assetEpisode ? "请先创建或选择项目" : undefined}
+    onClick={() => { if (assetProject && assetEpisode) setLibrary({ project: assetProject, code: assetEpisode.code }); }}>资产库</button>;
   return <>
-    {page !== "workspace" && <div className="app-nav-drag-fill" onPointerDown={startWindowDrag} aria-hidden="true" />}
     <nav className="app-nav" aria-label="主导航">
-      {links.slice(0, 2)}
-      <button type="button" className="app-nav-link" disabled={!assetProject || !assetEpisode}
-        title={!assetEpisode ? "请先创建或选择项目" : undefined}
-        onClick={() => { if (assetProject && assetEpisode) setLibrary({ project: assetProject, code: assetEpisode.code }); }}>资产库</button>
+      <div className="app-nav-side">
+        {links.slice(0, 2)}
+        {libraryLink}
+      </div>
       <div className="app-nav-action-slot">
         <div className="app-nav-action" ref={actionHostRef} />
         <button type="button" className="app-nav-primary app-nav-action-fallback" disabled><Play size={14} />{fallbackAction}</button>
       </div>
-      {links.slice(2)}
+      <div className="app-nav-side">
+        {links.slice(2)}
+      </div>
     </nav>
+    <TaskCenter navigate={openWorkspaceLocation} />
     <DesktopWindowControls />
-    {library && <Suspense fallback={null}><AssetLibrary key={library.project.id}
+    {library && <Suspense fallback={null}><AssetLibrary key={library.project.id} canvas={page === "workspace"}
       series={{ ...library.project, key: library.project.id }} episode={library.code} onClose={() => setLibrary(undefined)} /></Suspense>}
   </>;
 }

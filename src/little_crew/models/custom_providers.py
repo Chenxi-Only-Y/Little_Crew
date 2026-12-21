@@ -7,7 +7,8 @@
 所以提供一份**配置驱动的**入口：
 
 ```
-config/providers.custom.json   （入库；只写"变量名"，不写 key 值）
+config/providers.custom.json   （随项目分发的初始配置）
+config/providers.local.json    （源码工作区的用户设置；密钥独立保存）
         ↓  load_custom_providers()
    ModelSpec 列表  →  追加进 ModelRegistry
         ↓
@@ -39,6 +40,7 @@ from typing import Any, Iterable, Mapping
 
 #: 配置文件默认位置（相对仓库根）
 DEFAULT_PATH = Path("config") / "providers.custom.json"
+LOCAL_PROVIDERS_FILE = "providers.local.json"
 
 #: 可用环境变量改路径
 ENV_PATH = "LITTLE_CREW_PROVIDERS_FILE"
@@ -78,18 +80,28 @@ def _warn(msg: str) -> None:
 
 
 def resolve_path(path: str | Path | None = None) -> Path:
-    """配置文件路径：显式参数 > 环境变量 > LITTLE_CREW_CONFIG_DIR > 仓库根 `config/providers.custom.json`。"""
+    """供设置与 CLI 写入的供应商文件。源码工作区使用独立的本地文件。"""
     if path:
         return Path(path)
     env = str(os.environ.get(ENV_PATH) or "").strip()
     if env:
         return Path(env)
     cfg_dir = str(os.environ.get("LITTLE_CREW_CONFIG_DIR") or "").strip()
-    if cfg_dir:
-        return Path(cfg_dir).expanduser() / "providers.custom.json"
     from little_crew.config import repo_root
 
-    return repo_root() / DEFAULT_PATH
+    folder = Path(cfg_dir).expanduser() if cfg_dir else repo_root() / DEFAULT_PATH.parent
+    if not cfg_dir or (folder.name == "config" and (folder.resolve().parent / "src" / "little_crew").is_dir()):
+        return folder / LOCAL_PROVIDERS_FILE
+    return folder / DEFAULT_PATH.name
+
+
+def read_path(path: str | Path | None = None) -> Path:
+    """Load the initial catalog until the first local save, including empty saves."""
+    configured = resolve_path(path)
+    if (not path and not os.environ.get(ENV_PATH, "").strip()
+            and configured.name == LOCAL_PROVIDERS_FILE and not configured.exists()):
+        return configured.with_name(DEFAULT_PATH.name)
+    return configured
 
 
 def allow_unverified() -> bool:
@@ -178,6 +190,8 @@ def _provider_base(item: Mapping[str, Any]) -> dict[str, Any]:
         allowed_agents = ()
     else:
         raise ValueError("allowedAgents 必须是字符串数组")
+    if "insecureTls" in item and type(item["insecureTls"]) is not bool:
+        raise ValueError("供应商 insecureTls 须为布尔值")
     base = {
         "id": pid,
         "displayName": str(item.get("displayName") or (v.display_name if v else pid)),
@@ -222,19 +236,36 @@ def _provider_base(item: Mapping[str, Any]) -> dict[str, Any]:
 
 def _model_spec(provider: Mapping[str, Any], model: Mapping[str, Any]) -> Any:
     """把 (供应商, 模型) 组合成一个 `ModelSpec`。"""
-    from little_crew.models.providers_builtin import api_88_origin, protocol as _proto, provider_base_url
+    from little_crew.models.providers_builtin import API_88_AUDIO_MODELS, api_88_origin, protocol as _proto, provider_base_url
     from little_crew.models.spec import Backend, BackendKind, Capability, CostProfile, Maturity, ModelSpec
 
     ov = dict(model.get("overrides") or {})
     protocol = str(provider["protocol"])
     proto = _proto(protocol)
-    is_local = bool(ov.get("isLocal", "127.0.0.1" in provider["baseUrl"]
-                          or "localhost" in provider["baseUrl"]))
+    from urllib.parse import urlsplit
+    hostname = (urlsplit(provider["baseUrl"]).hostname or "").lower().rstrip(".")
+    is_local = ov.get("isLocal", hostname in {"localhost", "127.0.0.1", "::1"}) is True
+    if "insecureTls" in ov and type(ov["insecureTls"]) is not bool:
+        raise ValueError("模型 insecureTls 须为布尔值")
     kind_raw = str(ov.get("kind") or "http").lower()
     kind = {"http": BackendKind.HTTP, "comfyui": BackendKind.COMFYUI,
             "process": BackendKind.PROCESS}.get(kind_raw)
     if kind is None:
         raise ValueError(f"未知 kind {kind_raw!r}")
+
+    from little_crew.models.native_protocols import FAMILIES, TEXT, checked_base, native_path
+    wire = protocol if protocol in FAMILIES or protocol in ("anthropic.messages", "gemini.generate") else ""
+    task_name = str(model["task"])
+    remote = str(ov.get("requestModel") or model["id"])
+    if wire in FAMILIES:
+        route = native_path(wire, task_name, remote)
+        if is_local or provider.get("insecureTls") or ov.get("insecureTls") or kind != BackendKind.HTTP:
+            raise ValueError("原生模型需要安全的云端 HTTP 通道")
+        proto = {**_proto("openai.chat"), "path": route} if task_name in TEXT else dict(
+            path=route, body="{}", response="output", artifact=task_name.split(".")[0])
+        ov = {k: v for k, v in ov.items() if k in {"requestModel", "serialOnly", "capability"}}
+    elif wire and task_name in TEXT:
+        proto = {**_proto("openai.chat"), "path": proto["path"]}
 
     # 请求形状：显式模板优先，其次协议预设，最后报错
     path = str(ov.get("path") or (proto or {}).get("path") or "")
@@ -251,13 +282,17 @@ def _model_spec(provider: Mapping[str, Any], model: Mapping[str, Any]) -> Any:
     # 模板/路径里的 `{model}` 在**配置加载时**就烘成模型 id：
     # 模型名是配置的一部分，不该等到运行期再猜（IR 里没有 modelId 时会填空）。
     mid = str(model["id"])
-    path = path.replace("{model}", mid)
+    mid_wire = remote if wire else mid
+    path = path.replace("{model}", mid_wire)
     for pat in ('"{model}"', "{model}"):
-        body = body.replace(pat, json.dumps(mid) if pat == '"{model}"' else mid)
+        replacement = json.dumps(mid_wire) if pat == '"{model}"' else mid_wire
+        body = body.replace(pat, replacement)
         if body_json:
-            body_json = body_json.replace(pat, json.dumps(mid) if pat == '"{model}"' else mid)
+            body_json = body_json.replace(pat, replacement)
     task = _task_kind(task_raw)
-    endpoint = provider_base_url(provider["baseUrl"], protocol)
+    endpoint = checked_base(protocol, provider_base_url(provider["baseUrl"], protocol))
+    if wire == "bailian.native" and task_name in TEXT:
+        endpoint = endpoint.removesuffix("/api/v1") + "/compatible-mode/v1"
     if path.startswith("/v1/") and (origin := api_88_origin(endpoint)):
         endpoint = origin
 
@@ -288,21 +323,30 @@ def _model_spec(provider: Mapping[str, Any], model: Mapping[str, Any]) -> Any:
         artifact_kind=artifact,
         is_local_by_default=is_local,
         serial_only=ov.get("serialOnly") is True,
+        wire_protocol=wire,
         notes=str(provider["notes"]),
         allowed_agents=tuple(provider["allowedAgents"]),
         insecure_tls=bool(ov.get("insecureTls") or provider.get("insecureTls")),
         user_agent=str(ov.get("userAgent") or provider.get("userAgent") or ""),
     )
     lic = dict(provider["license"])
+    caps = _capability_kwargs(ov)
+    if task.domain == "video" and mid == "minimax-h3" and api_88_origin(endpoint):
+        lic["id"] = "minimax-h3"
+        caps["video_modes"] = tuple(mode for mode in caps.get("video_modes", ()) if mode != "video.r2v")
+    if (task.domain == "video" and kind == BackendKind.HTTP and api_88_origin(endpoint)
+            and mid in API_88_AUDIO_MODELS):
+        caps.setdefault("native_audio", True)
     return ModelSpec(
-        model_id=str(model["id"]),
+        model_id=(provider["id"] + ":" + mid if wire in FAMILIES else mid),
         display_name=f"{model['id']}（{provider['displayName']}）",
         provider_name=str(provider["displayName"]),
         task=task,
         backends=(be,),
-        capability=Capability(**_capability_kwargs(ov)),
+        capability=Capability(**caps),
         cost=CostProfile(kind="local" if is_local else "cloud"),
         license_id=str(lic.get("id") or provider["id"]),
+        license_verified=False if lic.get("verified") is False else None,
         maturity=Maturity.EXPERIMENTAL,
         notes=("**自定义供应商**（配置驱动，用户自备 key）· " + str(provider["notes"])).strip(),
     )
@@ -312,7 +356,7 @@ def load_custom_providers(path: str | Path | None = None) -> tuple[list[Any], li
     """读取配置文件，返回 `(规格列表, 问题列表)`。**坏条目跳过并说明原因**。"""
     from little_crew.models.spec import Capability, CostProfile, Maturity, ModelSpec
 
-    p = resolve_path(path)
+    p = read_path(path)
     problems: list[str] = []
     if not p.is_file():
         return [], []                      # 没有配置文件不是错误
@@ -336,8 +380,9 @@ def load_custom_providers(path: str | Path | None = None) -> tuple[list[Any], li
         except Exception as exc:                          # noqa: BLE001
             problems.append(f"第 {idx + 1} 条：{exc}，跳过")
             continue
+        from little_crew.models.native_protocols import FAMILIES
         for model in provider["models"]:
-            mid = str(model["id"])
+            mid = (provider["id"] + ":" if provider["protocol"] in FAMILIES else "") + str(model["id"])
             if mid in seen:
                 problems.append(f"模型 id 重复 {mid!r}，跳过（供应商 {provider['id']}）")
                 continue
@@ -368,7 +413,7 @@ def _capability_kwargs(item: Mapping[str, Any]) -> dict[str, Any]:
 
 def describe(path: str | Path | None = None) -> dict[str, Any]:
     """给 `doctor` 用的一句话状态。"""
-    p = resolve_path(path)
+    p = read_path(path)
     specs, problems = load_custom_providers(path)
     rows = []
     for s in specs:

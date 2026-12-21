@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>雨廊 · 动作节奏研究 05</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#10171f;color:#e7ecec;font:16px/1.72 system-ui,"Microsoft YaHei",sans-serif}main{max-width:1080px;padding:5vh 4vw 12vh;margin:auto}header,.controls,nav{display:flex;flex-wrap:wrap;gap:10px;align-items:center}header{justify-content:space-between}small,time{font:14px/1.6 ui-monospace,monospace;color:#95d7ce}h1{font-size:clamp(28px,5vw,48px);margin:.45em 0 .15em}p,aside{color:#b1bec9;margin:0 0 20px}video{width:100%;display:block;background:#080e14;border-radius:8px;max-height:66vh}button{background:#253341;color:#f8fbfc;padding:9px 15px;border:0;border-radius:6px;font:inherit;font-size:14px;cursor:pointer}button:hover,button[aria-pressed=true]{background:#b8ebe2;color:#112735}.controls{padding:12px 0}time{margin-left:auto}h2{margin:2em 0 .4em;font-size:21px}section{display:grid;gap:4vw;grid-template-columns:1.2fr 1fr;margin-top:1.4em}article{border-top:1px solid #334350;padding:16px 0}article strong{color:#f4c99f}a{color:#b0dfdb;text-underline-offset:4px}nav{gap:20px;margin-top:24px}footer{border-top:1px solid #334350;margin-top:26px;padding-top:20px}@media(max-width:720px){section{display:block}time{width:100%}video{max-height:60vh}}
+</style>
+<main>
+<header><small>LITTLE CREW　/　动作研究 05</small><small>本地预演　·　未接入生成模型</small></header>
+<h1>雨廊　两次交锋，一次相碰</h1>
+<p>青衣沈青在左，红衣贺川在右。先静音看一遍。谁先动，谁收住，第二次碰上了吗？</p>
+<video id="main" src="rain.mp4" poster="poster.jpg" controls playsinline muted preload="metadata" aria-label="雨廊全片，十六秒"></video>
+<div class="controls" data-video="main"><button data-t="0">追逐</button><button data-t="4">第一轮</button><button data-t="8">第二轮</button><button data-t="12">停手后</button><button data-speed>半速</button><button data-sound>打开声音</button><time></time></div>
+<h2>同一机位，换一种节奏</h2>
+<section>
+<div>
+<video id="ab" src="timing.mp4" controls muted playsinline preload="auto" aria-label="上方连续过渡，下方急停回弹，无声对比"></video>
+<div class="controls" data-video="ab"><button data-t="1.5">看相碰</button><button data-t="5.125">看错开</button><button data-step="-1">前一帧</button><button data-step="1">后一帧</button><button data-speed>半速</button><time></time></div>
+</div>
+<div><article><strong>A　上方 · 连续过渡</strong><br>从上一姿态直接匀速过渡到相碰，下一帧就开始分开。留意两人的动作是否像商量好了一起移动。</article>
+<article><strong>B　下方 · 蓄势与短停</strong><br>青衣先沉，突然前移。接触时两袖短暂停住，雨仍在下。青衣先收，红衣晚一步站稳。第二轮红衣先动，青衣让开，停在还隔着一段距离的位置。</article>
+<article>两版共用人物、机位、背景和主要落点。A 省去部分准备姿态、短停，采用线性过渡。B 改动姿态、节奏与余势，不能把差异归功于某一项参数。</article>
+<aside>对照片只取原片第 4–12 秒。点时间点会暂停，半速只改变播放速度。</aside></div></section>
+<footer>这是拍法演示。雨声、鼓点和布声为本地合成。顺序看不清时先回到双人全景，确认两个人各自的起点和落点。<nav><a href="main.json">分镜与实际编译文本</a><a href="alternative.json">简化拍法</a><a href="report.json">离线核验</a></nav></footer>
+</main>
+<script>
+const videos=[...document.querySelectorAll("video")];
+for(const bar of document.querySelectorAll(".controls")){
+ const v=document.getElementById(bar.dataset.video);
+ const frame=()=>Math.floor(v.currentTime*24+.0001);
+ const update=()=>{bar.querySelector("time").textContent=v.currentTime.toFixed(2)+" s　"+frame()+" 帧"};
+ v.addEventListener("timeupdate",update);update();
+ v.addEventListener("play",()=>videos.filter(x=>x!==v).forEach(x=>x.pause()));
+ bar.addEventListener("click",e=>{
+  let b=e.target.closest("button");if(!b)return;
+  if(b.hasAttribute("data-speed")){
+   v.playbackRate=v.playbackRate===1 ? .5 : 1;b.setAttribute("aria-pressed",v.playbackRate===.5);return
+  }
+  if(b.hasAttribute("data-sound")){v.muted=!v.muted;return}
+  v.pause();
+  const goal=b.dataset.t!==undefined?Number(b.dataset.t):(frame()+Number(b.dataset.step))/24;
+  v.currentTime=Math.min(Number.isFinite(v.duration)?v.duration-1/24:goal,Math.max(0,goal))+.0002;
+ });
+ v.addEventListener("volumechange",()=>{const b=bar.querySelector("[data-sound]");if(b)b.textContent=v.muted?"打开声音":"静音"});
+}
+</script></html>

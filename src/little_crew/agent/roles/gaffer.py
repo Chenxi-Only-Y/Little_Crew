@@ -24,7 +24,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from little_crew.agent.llm import LLMError, LlmClient
+from little_crew.agent.llm import LLMError, LlmClient, role_output
 from little_crew.agent.protocol import Budget, CallEnvelope, CallResult
 from little_crew.agent.crew_spec import AgentSpec, Department, ExecutionKind, Stage
 from little_crew.agent.shot_direction import LIGHT_RULES
@@ -92,7 +92,8 @@ class GafferLlm:
             "写「压住她的犹豫，只照亮手里的信」而不是「营造氛围」\n"
             "  · **不要写分镜、不要写景别、不要改剧情**"
         )
-        return prompt, _SYSTEM + "\n\n" + LIGHT_RULES
+        from little_crew.agent.directing import guide
+        return prompt, _SYSTEM + "\n\n" + LIGHT_RULES + "\n" + guide("gaffer", "stage-light")
 
     # ---- 调用 ----------------------------------------------------------
 
@@ -113,7 +114,7 @@ class GafferLlm:
 
         try:
             data = self.client.chat_json(prompt, system=system,
-                                         what="灯光方案")
+                                         what="灯光方案", **role_output(self.client, 16384))
         except LLMError as e:
             return CallResult.fail(f"F-LLM-{e.kind}",
                                    f"gaffer 调用失败: {e}",

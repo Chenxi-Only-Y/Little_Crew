@@ -125,8 +125,9 @@ def _atomic_write(path: str | Path, text: str) -> Path:
     """
     p = Path(str(path))
     p.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".tmp",
-                                    dir=str(p.parent))
+    # A valid 64-hex review filename can exceed MAX_PATH once a random suffix is added.
+    # Keep the temporary sibling short, including for a completed paid recheck.
+    fd, tmp_name = tempfile.mkstemp(prefix=".lc-", suffix=".tmp", dir=str(p.parent))
     tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:

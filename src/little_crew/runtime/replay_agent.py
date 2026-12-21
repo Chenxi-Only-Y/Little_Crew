@@ -75,6 +75,9 @@ def _restore(raw, payload_key: str):
             _ALIAS = {"shotId": "shot_id", "sceneId": "scene_id",
                       "shotSize": "shot_size",
                       "cameraMovement": "camera_movement",
+                      "cameraAngle": "camera_angle", "lensMm": "lens_mm", "angleDeg": "angle_deg",
+                      "cameraRecipe": "camera_recipe", "motionAmplitude": "motion_amplitude",
+                      "cutOnAction": "cut_on_action", "stylePreset": "style_preset", "colorPreset": "color_preset",
                       "durationSec": "duration_sec",
                       "createdAt": "created_at", "msgId": "msg_id",
                       "replyTo": "reply_to", "traceId": "trace_id"}
@@ -101,6 +104,7 @@ def _restore(raw, payload_key: str):
                     stage="storyboard",
                     episode_id=str(raw.get("episodeId") or ""),
                     shots=tuple(shots),
+                    scene_design=raw.get("sceneDesign") or raw.get("scene_design") or {},
                     total_seconds=float(raw.get("totalSeconds") or 0.0))
                 return {"shot.list": sl}
     except Exception:                                        # noqa: BLE001

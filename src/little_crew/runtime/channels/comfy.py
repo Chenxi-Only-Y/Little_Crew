@@ -37,6 +37,8 @@ WebSocket 用标准库 ``socket`` + 手写握手（RFC 6455 子集）。
 
 from __future__ import annotations
 
+from little_crew.agent import cancellation
+
 import base64
 import hashlib
 import json
@@ -49,7 +51,7 @@ import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Iterator, Mapping, Sequence
-from urllib.parse import urlparse
+from urllib.parse import quote, urlencode, urlparse
 
 from little_crew.models.spec import Backend, BackendKind
 from little_crew.runtime.channels.base import (
@@ -284,7 +286,7 @@ class ComfyChannel:
         if handle.status.terminal:
             return handle
         try:
-            hist = self._get_json(f"/history/{handle.channel_id}",
+            hist = self._get_json(f"/history/{quote(handle.channel_id, safe='')}",
                                   timeout=self.poll_timeout_s)
         except ChannelError as e:
             # 查询失败**不等于任务失败** —— 状态标记为 UNKNOWN，交由对账处理。
@@ -310,17 +312,12 @@ class ComfyChannel:
         if _n:
             key = str(getattr(handle, "channel_id", "") or "")
             self._comfy_cached[key] = self._comfy_cached.get(key, 0) + _n
-        if status.get("status_str") == "error" or status.get("completed") is False:
-            handle.status = JobStatus.FAILED
-            handle.error = ChannelError(
-                "F-EXEC-COMFY",
-                "ComfyUI 执行失败",
-                detail={"messages": status.get("messages")},
-            )
-            return handle
-
-        self._absorb_outputs(handle, entry.get("outputs") or {})
-        handle.status = JobStatus.SUCCEEDED
+        observed = self._handle_from_history(handle.channel_id, entry)
+        handle.status = observed.status
+        handle.error = observed.error
+        handle.artifacts = observed.artifacts
+        handle.raw = observed.raw
+        self._by_prompt[handle.channel_id] = handle
         return handle
 
     def watch(self, handle: JobHandle) -> Iterator[ProgressEvent]:
@@ -357,7 +354,7 @@ class ComfyChannel:
         idle = 0
         try:
             ws_msgs = ws.messages(deadline=deadline)
-            while True:
+            while not cancellation.cancelled():
                 try:
                     raw = next(ws_msgs)
                 except StopIteration:
@@ -422,12 +419,13 @@ class ComfyChannel:
     _WS_IDLE_LIMIT = 6
 
     def _watch_by_polling(self, handle: JobHandle) -> Iterator[ProgressEvent]:
-        while True:
+        while not cancellation.cancelled():
             handle = self.poll(handle)
             yield ProgressEvent(0, 0, "poll", f"状态 {handle.status.value}")
             if handle.status.terminal:
                 return
-            time.sleep(self.poll_interval_s)
+            if not cancellation.wait(self.poll_interval_s):
+                return
 
     # ---- 回收 ----------------------------------------------------------
 
@@ -439,37 +437,30 @@ class ComfyChannel:
 
     # ---- R2 中断 -------------------------------------------------------
 
+    def _queue_ids(self) -> tuple[set[str], set[str]]:
+        queue = self._get_json("/queue", timeout=5)
+        if not isinstance(queue, Mapping):
+            raise ChannelError("F-EXEC-COMFY", "ComfyUI 队列状态不可用")
+        pending = queue.get("queue_pending")
+        running = queue.get("queue_running")
+        if not isinstance(pending, list) or not isinstance(running, list):
+            raise ChannelError("F-EXEC-COMFY", "ComfyUI 队列格式无效")
+        for rows in (pending, running):
+            if any(not isinstance(row, (list, tuple)) or len(row) < 2 for row in rows):
+                raise ChannelError("F-EXEC-COMFY", "ComfyUI 队列包含无法识别的任务")
+        return {str(row[1]) for row in pending}, {str(row[1]) for row in running}
+
     def cancel(self, handle: JobHandle) -> None:
-        """先尝试从队列删除；仅当任务确认在执行队列中时才发 /interrupt。"""
+        """按编号删除排队任务。全局 interrupt 可能误停其他镜头。"""
         cid = str(getattr(handle, "channel_id", "") or "")
-        in_running = None
-        if cid:
-            try:
-                q = self._get_json("/queue", timeout=15)
-                if isinstance(q, Mapping):
-                    running_rows = q.get("queue_running") or ()
-                    in_running = any(
-                        isinstance(row, (list, tuple)) and len(row) > 1 and str(row[1]) == cid
-                        for row in running_rows
-                    )
-            except ChannelError:
-                in_running = None
-        if cid:
-            try:
-                self._post_json("/queue", {"delete": [cid]}, timeout=15)
-            except ChannelError:
-                pass
-        should_interrupt = (
-            in_running is True
-            or (in_running is None and getattr(handle, "status", None) is JobStatus.RUNNING)
-        )
-        if should_interrupt:
-            try:
-                self._post_json("/interrupt", {}, timeout=15)
-            except ChannelError as e:
-                raise ChannelError("F-EXEC-COMFY",
-                                   f"中断失败: {e.message}", retryable=True) from e
-        handle.status = JobStatus.CANCELLED
+        if not cid:
+            raise ChannelError("F-EXEC-COMFY", "任务没有可核对的 ComfyUI 编号")
+        pending, _ = self._queue_ids()
+        if cid not in pending:
+            raise ChannelError("F-EXEC-COMFY", "ComfyUI 当前无法按编号停止该任务")
+        self._post_json("/queue", {"delete": [cid]}, timeout=5)
+        # HTTP 受理只表示取消请求送达。保留任务编号，直到能从历史确认终态。
+        handle.status = JobStatus.UNKNOWN
 
     # ---- R3 对账 -------------------------------------------------------
 
@@ -515,6 +506,21 @@ class ComfyChannel:
             if not isinstance(entry, Mapping):
                 continue
             out[pid] = self._handle_from_history(pid, entry)
+        remaining = wanted.difference(out)
+        if remaining:
+            pending, running = self._queue_ids()
+            # 任务可能在第一次查历史和查队列之间完成。再查这些缺失项后才能重试。
+            for pid in remaining:
+                if pid in pending or pid in running:
+                    status = JobStatus.RUNNING if pid in running else JobStatus.PENDING
+                    out[pid] = JobHandle(job_id=pid, channel_id=pid, status=status)
+                    continue
+                latest = self._get_json(f"/history/{quote(pid, safe='')}", timeout=self.poll_timeout_s)
+                if not isinstance(latest, Mapping):
+                    raise ChannelError("F-EXEC-COMFY", "ComfyUI 历史状态不可用")
+                entry = latest.get(pid)
+                if isinstance(entry, Mapping):
+                    out[pid] = self._handle_from_history(pid, entry)
         return out
 
     def _handle_from_history(self, prompt_id: str,
@@ -529,9 +535,18 @@ class ComfyChannel:
         status = entry.get("status")
         status = status if isinstance(status, Mapping) else {}
         completed = bool(status.get("completed"))
-        sstr = str(status.get("status_str") or "")
+        sstr = str(status.get("status_str") or "").strip().lower()
+        messages = status.get("messages")
+        interrupted = isinstance(messages, (list, tuple)) and any(
+            isinstance(message, (list, tuple)) and message and message[0] == "execution_interrupted"
+            for message in messages
+        )
 
-        if completed and sstr == "success":
+        if interrupted or sstr in {"cancelled", "canceled", "interrupted"}:
+            st = JobStatus.CANCELLED
+        elif sstr in {"error", "failed"}:
+            st = JobStatus.FAILED
+        elif completed and sstr == "success":
             st = JobStatus.SUCCEEDED
         elif completed:
             st = JobStatus.FAILED
@@ -573,9 +588,9 @@ class ComfyChannel:
                             "videos": "video", "audio": "audio"}[key]
                     handle.artifacts.append(ArtifactRef(
                         kind=kind,
-                        uri=f"/view?filename={fn}"
-                            f"&subfolder={item.get('subfolder', '')}"
-                            f"&type={item.get('type', 'output')}",
+                        uri="/view?" + urlencode({"filename": fn,
+                                                  "subfolder": item.get("subfolder", ""),
+                                                  "type": item.get("type", "output")}),
                         extra={"filename": fn,
                                "subfolder": item.get("subfolder", ""),
                                "sourceNode": node_id},
@@ -597,7 +612,8 @@ class ComfyChannel:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            from little_crew.runtime import probe_http
+            with probe_http.opener().open(req, timeout=timeout) as resp:
                 payload = resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
             detail = ""

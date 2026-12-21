@@ -16,14 +16,14 @@ from little_crew.runtime.workflow_engines.text import _shot_characters
 if TYPE_CHECKING:
     from little_crew.runtime.node_workflow_roles import RoleRun
 
-_VISUAL_VERDICTS = ("pass", "revise", "reject")
+_VISUAL_VERDICTS = ("pass", "unverified", "revise", "reject")
 
 
 def _continuity(run: RoleRun) -> dict:
     from PIL import Image
 
     items = []
-    for path in run.payload["shot.image"]:
+    for path in run.payload.get("shot.image", []):
         with Image.open(path) as image:
             items.append({"width": image.width, "height": image.height, "format": image.format})
             image.verify()
@@ -39,8 +39,8 @@ def _continuity(run: RoleRun) -> dict:
                                around=run.node.get("reviewAroundShotId"), plan_node=run.payload.get("workflow.continuityPlanNode"))
         run.providers.append("continuity_supervisor/holding-rules")
         if any(pair.get("visualAttempted") for pair in pairs):
-            run.providers.append("continuity_supervisor/holding-vision")
-    return {"scope": "同场相邻镜头持物", "visualJudgment": "sampled" if any(pair.get("visualChecked") for pair in pairs)
+            run.providers.append("continuity_supervisor/boundary-vision")
+    return {"scope": "分镜开场、跨镜画面与持物", "visualJudgment": "sampled" if any(pair.get("visualChecked") for pair in pairs)
             else "unverified", "pairs": pairs, "aroundShotId": run.node.get("reviewAroundShotId"),
             "frames": items, "characterCount": len({sheet["name"] for sheet in characters if sheet.get("name")}),
             "shotCount": len(listing.shots) if listing else None}
@@ -78,7 +78,8 @@ def _compliance(run: RoleRun) -> dict:
     return {**audit, "reviewedSeconds": master["seconds"], "mediaChecks": checked, "mediaIssues": issues}
 
 
-def _review_visual_frames(run: RoleRun, frames: dict[str, str], checked: list[dict], *, verdict: bool = False) -> int:
+def _review_visual_frames(run: RoleRun, frames: dict[str, str], checked: list[dict], *, verdict: bool = False,
+                          sequences=None, clips_by_label=None) -> int:
     from PIL import Image
     from little_crew.agent.roles.compliance_officer import _json_of
 
@@ -86,7 +87,7 @@ def _review_visual_frames(run: RoleRun, frames: dict[str, str], checked: list[di
         return 0
     if not checked:
         raise ValueError("没有可用于视觉抽检的画面")
-    run.providers.append("review_board/visual-samples")
+    run.providers.append(f"{run.node['role']}/visual-samples")
     prompt = (
         "只检查实际看到的画面，找出构图遮挡、人物形体错误和渲染异常。"
         "pass 表示本画面可通过，revise 表示有可返工的问题，reject 表示严重缺陷导致画面不可用。"
@@ -101,12 +102,36 @@ def _review_visual_frames(run: RoleRun, frames: dict[str, str], checked: list[di
     limit = min(len(checked), 4)
     for index in range(limit):
         record = checked[index]
-        with Image.open(frames[record["label"]]) as image, BytesIO() as buffer:
-            image.thumbnail((768, 768))
-            image.convert("RGB").save(buffer, "PNG")
-            encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+        labels = (sequences or {}).get(record["label"], [record["label"]])
+        if len(labels) > 1:
+            from little_crew.runtime import motion_timeline, video_inspection
+            from little_crew.runtime.node_workflow_vision import audit_images
+            clip = (clips_by_label or {}).get(record["label"], {})
+            cuts = motion_timeline.boundaries(clip)
+            question = ("按时序抽帧，正常切镜不算跳位。疑似或计划切点（秒）"
+                        + str(cuts) + "。" + video_inspection.GUIDE)
+            if verdict and run.node.get("sourceText"):
+                question += "\n用户要求重点检查：" + run.node["sourceText"]
+            try:
+                result = audit_images(run.vision, [(s, Path(frames[s])) for s in labels], question,
+                                      what="镜头画面抽检", contract=video_inspection.contract(clip, len(labels)),
+                                      allow_recovery=False)
+                report = video_inspection.classify(result, labels, cuts)
+            except ValueError:
+                report = dict(verdict="unverified", findings=[], error="多帧意见缺少有效证据，请人工核对。")
+            findings = [f["sample"] + " · " + f["problem"] for f in report["findings"]]
+            if report.get("error"):
+                findings.append(report["error"])
+            record.update(samples=labels, motionReview=report, findings=findings, verdict=report["verdict"])
+            continue
+        images = []
+        for label in labels:
+            with Image.open(frames[label]) as image, BytesIO() as buffer:
+                image.thumbnail((768, 768))
+                image.convert("RGB").save(buffer, "PNG")
+                images.append(("image/png", base64.b64encode(buffer.getvalue()).decode("ascii")))
         response = _json_of(run.vision.chat_image(
-            prompt + SAMPLE_REVIEW_RULES, encoded, what="镜头画面抽检", temperature=0.2, json_mode=verdict))
+            prompt + SAMPLE_REVIEW_RULES, images[0][1], what="镜头画面抽检", temperature=0.2, json_mode=verdict))
         if not isinstance(response, dict) or not isinstance(response.get("findings"), list):
             raise ValueError("视觉模型没有返回可用的抽检结论")
         record["findings"] = [item[:180] for item in response["findings"][:5] if isinstance(item, str) and item.strip()]
@@ -119,7 +144,7 @@ def _review_visual_frames(run: RoleRun, frames: dict[str, str], checked: list[di
 
 
 def _review(run: RoleRun) -> dict:
-    """审片（2026-11-24 合并场记）：按节点产物分派。"""
+    """运行审片或合成前媒体检查。"""
     from little_crew.runtime import node_workflow_roles as _facade
 
     if run.output == "continuity.report":
@@ -130,7 +155,7 @@ def _review(run: RoleRun) -> dict:
         if not run.vision:
             raise ValueError("请为审片结论选择视觉模型")
     elif run.payload.get("shot.list"):
-        report = _facade.as_data(run.run("review.board", "review.verdict"))
+        report = _facade.as_data(run.run("review.board", "review.verdict", actor="review_board"))
         if not run.params.get("model"):
             report.pop("reviewerModel", None)
             report.pop("generatorModel", None)
@@ -147,6 +172,15 @@ def _review(run: RoleRun) -> dict:
         raise ValueError("请连接镜头表、首帧、视频、成片或场记报告")
     frames_by_label = {f"首帧 {index + 1}": str(path) for index, path in enumerate(frames)}
     media_issues = []
+    from little_crew.runtime.video_inspection import blocking_issue
+    from little_crew.runtime import motion_timeline
+    media_issues.extend(dict(problem="跨镜动作衔接", reason=note, severity="warning")
+                        for note in motion_timeline.continuity(clips))
+    for index, clip in enumerate(clips, 1):
+        if issue := blocking_issue(clip):
+            media_issues.append({"problem": f"片段 {index} 动态抽检退回", "reason": issue, "severity": "blocker"})
+        for note in (clip.get("motionAudit") or {}).get("notes", []):
+            media_issues.append({"problem": f"片段 {index} 音画提示", "reason": note, "severity": "warning"})
     reviewed_video = []
     if run.output == "review.precompose" and clips:
         try:
@@ -156,26 +190,43 @@ def _review(run: RoleRun) -> dict:
     if clips or master:
         root = run.directory(encode=True)
         with TemporaryDirectory(dir=root) as directory:
-            samples = {}
+            samples, sequences, clips_by_label = {}, {}, {}
             if master:
                 stills, issues = sample_video_frames(root, run.ffmpeg, master, Path(directory), "成片", (0.1, 0.5, 0.9))
                 samples.update(stills)
                 media_issues.extend(issues)
+            available = 4 - len(samples)
             for index, clip in enumerate(clips, 1):
-                stills, issues = sample_video_frames(root, run.ffmpeg, clip, Path(directory), f"片段 {index}", (0.5,))
+                positions = (0.5,)
+                if run.vision and index <= available:
+                    planned = (clip.get("motionAudit") or {}).get("positions")
+                    positions = (tuple(planned) if isinstance(planned, list) and 2 <= len(planned) <= 8
+                                 and all(type(t) in (int, float) and 0 <= t < 1 for t in planned)
+                                 else (0., .25, .5, .75, .9))
+                stills, issues = sample_video_frames(root, run.ffmpeg, clip, Path(directory), f"片段 {index}", positions)
+                if len(stills) > 1:
+                    sequences[next(iter(stills))] = list(stills)
+                    clips_by_label[next(iter(stills))] = clip
                 samples.update(stills)
                 media_issues.extend(issues)
             samples.update(frames_by_label)
             checked = _check_media_frames(samples, media_issues)
-            reviewed = _review_visual_frames(run, samples, checked, verdict=visual_verdict)
+            folded = {label for labels in sequences.values() for label in labels[1:]}
+            checked = [row for row in checked if row["label"] not in folded]
+            reviewed = _review_visual_frames(run, samples, checked, verdict=visual_verdict,
+                                             sequences=sequences, clips_by_label=clips_by_label)
     else:
         checked = _check_media_frames(frames_by_label, media_issues)
         reviewed = _review_visual_frames(run, frames_by_label, checked, verdict=visual_verdict)
-    if any(issue["severity"] == "blocker" for issue in media_issues):
+    if "reject" in (report.get("effectiveVerdict"), report.get("verdict")) or any(
+            issue["severity"] == "blocker" for issue in media_issues) or any(
+            row.get("verdict") == "reject" for row in checked):
         report["effectiveVerdict"] = "reject"
     elif visual_verdict:
         report["effectiveVerdict"] = max((entry["verdict"] for entry in checked if "verdict" in entry),
                                          key=_VISUAL_VERDICTS.index)
+    elif any(row.get("verdict") == "unverified" for row in checked):
+        report["effectiveVerdict"] = "unverified"
     elif run.output == "review.precompose" and not report:
         report["effectiveVerdict"] = "pass"
     media_issues.extend({"problem": entry["label"], "reason": finding,

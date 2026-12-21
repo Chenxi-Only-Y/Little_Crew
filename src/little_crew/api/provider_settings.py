@@ -4,7 +4,7 @@
 与自定义模型 API（任意兼容厂商 / 本机推理服务）。
 
 四条边界：
-1 **只登记凭据变量名**：`apiKeyEnv` 写进 `config/providers.custom.json`，
+1 **只登记凭据变量名**：`apiKeyEnv` 写进用户供应商配置，
    key 值写入仓库外的凭据文件（复用 `/v1/settings` 的 credentials 机制）；
 2 **不猜字段**：缺 baseUrl/protocol/模型 → 明确报错，不静默补默认值；
 3 **探测不越权**：拉取模型列表只允许 http/https，拒绝云元数据地址与重定向，
@@ -13,7 +13,8 @@
 """
 from __future__ import annotations
 
-import ipaddress
+from little_crew.runtime import probe_http
+from little_crew.models.native_protocols import FAMILIES, checked_base, check_model, REGIONS
 import json
 import re
 import socket
@@ -27,7 +28,7 @@ from typing import Any, Mapping
 from urllib.parse import urlsplit
 
 from little_crew.config import env_value
-from little_crew.models.custom_providers import TASK_ALIASES, resolve_path
+from little_crew.models.custom_providers import TASK_ALIASES, read_path, resolve_path
 from little_crew.models.providers_builtin import PROTOCOLS, VENDORS, api_88_origin, describe_vendors, provider_base_url, vendor as _vendor
 
 __all__ = ["read_providers", "save_provider", "probe_models"]
@@ -35,8 +36,6 @@ __all__ = ["read_providers", "save_provider", "probe_models"]
 _ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _KEY_ENV = re.compile(r"[A-Z][A-Z0-9_]{0,80}_API_KEY")
 _MAX_READ = 1024 * 1024
-_METADATA_HOSTS = {"metadata.google.internal", "metadata", "instance-data"}
-_METADATA_IPS = {"169.254.169.254", "fd00:ec2::254"}
 _LOCK = threading.Lock()
 _MODEL_OVERRIDES = {
     "size", "capability", "bodyTemplate", "responsePath", "responseB64Path",
@@ -60,35 +59,33 @@ def _url(value: Any, *, field: str = "API 地址") -> str:
     return text.rstrip("/")
 
 
-def _blocked_ip(address: ipaddress._BaseAddress) -> bool:
-    """Block link-local/metadata/unspecified/multicast IPs while allowing loopback and LAN."""
-    if address.is_loopback:
-        return False
-    mapped = getattr(address, "ipv4_mapped", None)
-    if mapped is not None and _blocked_ip(mapped):
-        return True
-    return (address.is_link_local or address.is_unspecified
-            or address.is_multicast or str(address) in _METADATA_IPS)
+def _credential_matches(name: str, base: str, protocol: str, providers) -> bool:
+    """An existing secret is usable only at its configured provider endpoint."""
+    def matches(url, scheme):
+        if origin := api_88_origin(base):
+            return api_88_origin(url) == origin
+        return provider_base_url(url.rstrip("/"), scheme) == provider_base_url(base, protocol)
 
-
-def _blocked(host: str) -> bool:
-    """拒绝云元数据地址；本机/内网地址允许（本地推理服务要用）。"""
-    name = str(host or "").strip().lower()
-    if name in _METADATA_HOSTS or name in _METADATA_IPS:
-        return True
-    try:
-        address = ipaddress.ip_address(name)
-    except ValueError:
-        return False
-    return _blocked_ip(address)
+    bound = False
+    for row in providers:
+        vendor = _vendor(row.get("vendor")) if row.get("vendor") else None
+        if (row.get("apiKeyEnv") or (vendor.key_env if vendor else None)) != name:
+            continue
+        bound = True
+        if matches(row.get("baseUrl") or (vendor.base_url if vendor else ""),
+                   row.get("protocol") or (vendor.protocol if vendor else "")):
+            return True
+    return not bound and any(v.key_env == name and v.base_url and matches(v.base_url, v.protocol)
+                             for v in VENDORS.values())
 
 
 def _file() -> tuple[Path, dict[str, Any]]:
     path = resolve_path()
-    if not path.is_file():
+    source = read_path()
+    if not source.is_file():
         return path, {"version": 2, "providers": []}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(source.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"供应商配置文件不可读：{type(exc).__name__}") from exc
     if not isinstance(data, dict):
@@ -132,10 +129,12 @@ def _normalize(raw: Mapping[str, Any], *, providers: list[Mapping[str, Any]]) ->
     protocol = str(raw.get("protocol") or (vendor.protocol if vendor else "")).strip()
     if protocol not in PROTOCOLS:
         raise ValueError(f"不支持的协议 {protocol!r}；可用：{sorted(PROTOCOLS)}")
-    base = provider_base_url(base, protocol)
+    base = checked_base(protocol, provider_base_url(base, protocol))
+    if protocol in FAMILIES and (raw.get("insecureTls") or raw.get("isLocal")):
+        raise ValueError("原生协议只允许安全云端连接")
     key_env = str(raw.get("apiKeyEnv") or (vendor.key_env if vendor else "")
                   or f"CUSTOM_{re.sub(r'[^A-Z0-9]', '_', pid.upper())}_API_KEY").strip()
-    if not _KEY_ENV.fullmatch(key_env):
+    if not _KEY_ENV.fullmatch(key_env) and not (vendor and key_env == vendor.key_env):
         raise ValueError("凭据变量名须形如 XXX_API_KEY（大写字母/数字/下划线）。")
     models_raw = raw.get("models")
     if not isinstance(models_raw, list) or not models_raw:
@@ -152,13 +151,42 @@ def _normalize(raw: Mapping[str, Any], *, providers: list[Mapping[str, Any]]) ->
             _task_kind(task)
         except ValueError as exc:
             raise ValueError(f"模型 {mid}：{exc}") from exc
+        if protocol in FAMILIES:
+            check_model(protocol, mid, task)
+            if len(pid) + len(mid) > 144:
+                raise ValueError("供应商和模型 ID 过长")
+            if protocol.startswith("bailian") and task.startswith("video.") and ".maas.aliyuncs.com/" not in base:
+                raise ValueError("百炼视频需要业务空间专属地址")
+            cap = item.get("capability", {})
+            if not isinstance(cap, dict):
+                raise ValueError("模型能力格式无效")
+            lo, hi = FAMILIES[protocol].duration
+            minimum, maximum = cap.get("min_duration_s", lo), cap.get("max_duration_s", hi)
+            if task.startswith("video.") and (type(minimum) is not int or type(maximum) is not int or
+                                                not lo <= minimum <= maximum <= hi):
+                raise ValueError(f"视频时长需在 {lo}–{hi} 秒范围内")
+            if task.startswith("video.") and (not isinstance(cap.get("video_modes", []), list) or
+                    any(m not in FAMILIES[protocol].tasks for m in cap.get("video_modes", []))):
+                raise ValueError("该厂商协议不支持选中的视频模式")
+            if any(key in item for key in _MODEL_OVERRIDES - {"capability", "serialOnly", "notes"}):
+                raise ValueError("原生模型不能覆盖地址、认证或请求模板")
+            if any(entry["id"] == mid for entry in models):
+                raise ValueError("同一连接的模型 ID 重复")
         model = {"id": mid, "task": task}
         for key in _MODEL_OVERRIDES:
             if key in item:
                 model[key] = item[key]
+        if "insecureTls" in model and type(model["insecureTls"]) is not bool:
+            raise ValueError("insecureTls 须为布尔值")
         if "serialOnly" in model and type(model["serialOnly"]) is not bool:
             raise ValueError(f"模型 {mid} 的 serialOnly 须为布尔值")
         capability = model.get("capability")
+        if isinstance(capability, Mapping):
+            for field in ("context_tokens","max_input_tokens","max_output_tokens"):
+                if field in capability and (type(capability[field]) is not int or not 1 <= capability[field] <= 10_000_000):
+                    raise ValueError("模型上下文和输入输出上限须为正整数，最多 1000 万")
+        if isinstance(capability, Mapping) and "native_audio" in capability and type(capability["native_audio"]) is not bool:
+            raise ValueError(f"模型 {mid} 的原生音频能力须为布尔值")
         if isinstance(capability, Mapping) and "video_modes" in capability:
             modes = capability["video_modes"]
             if not isinstance(modes, list) or any(mode not in _VIDEO_MODES for mode in modes):
@@ -182,6 +210,8 @@ def _normalize(raw: Mapping[str, Any], *, providers: list[Mapping[str, Any]]) ->
         "allowedAgents": allowed,
         "models": models,
     }
+    if "insecureTls" in raw and type(raw["insecureTls"]) is not bool:
+        raise ValueError("insecureTls 须为布尔值")
     if vid:
         provider["vendor"] = vid
     for key in ("notes", "insecureTls", "userAgent", "responseB64Path", "license"):
@@ -193,6 +223,8 @@ def _normalize(raw: Mapping[str, Any], *, providers: list[Mapping[str, Any]]) ->
 def _models_seen(providers: list[Mapping[str, Any]], *, skip_id: str = "") -> dict[str, str]:
     out: dict[str, str] = {}
     for provider in providers:
+        if provider.get("protocol") in FAMILIES:
+            continue
         if str(provider.get("id")) == skip_id:
             continue
         for model in provider.get("models") or ():
@@ -242,8 +274,13 @@ def _custom_rows() -> list[dict[str, Any]]:
             continue
         key_env = str(item.get("apiKeyEnv") or "")
         configured = bool(key_env and str(env_value(key_env, "") or "").strip())
+        missing = []
+        if api_88_origin(item.get("baseUrl") or ""):
+            from little_crew.runtime.video_88api import PROFILES
+            missing = [m["id"] for m in item.get("models", []) if isinstance(m, dict)
+                       and str(m.get("task", "")).startswith("video.") and m.get("id") and m["id"] not in PROFILES]
         rows.append({key: value for key, value in item.items() if key != "apiKey"}
-                    | {"keyConfigured": configured})
+                    | {"keyConfigured": configured, "unsupportedVideo": missing})
     return rows
 
 
@@ -251,6 +288,10 @@ def read_providers() -> dict[str, Any]:
     path, data = _file()
     vendors = describe_vendors()
     for row in vendors:
+        if family := FAMILIES.get(row["protocol"]):
+            row.update(tasks=family.tasks, discovery=bool(family.catalog), duration=family.duration)
+            if row["protocol"] in ("bailian.native", "bailian-image.native"):
+                row.update(regions=REGIONS)
         row["keyConfigured"] = bool(row.get("keyEnv") and str(env_value(row["keyEnv"], "") or "").strip())
     order = lambda row: (str(row.get("displayName") or "").lower(), str(row.get("id") or ""))
     vendors = sorted(vendors, key=order)
@@ -261,7 +302,10 @@ def read_providers() -> dict[str, Any]:
         "officialVendors": official,
         "protocols": [{"id": key, "path": value.get("path", ""),
                        "task": value.get("task", ""),
-                       "label": {"openai.chat": "OpenAI 兼容 · 对话",
+                       "tasks": FAMILIES[key].tasks if key in FAMILIES else None,
+                       **({"discovery": bool(FAMILIES[key].catalog), "duration": FAMILIES[key].duration}
+                          if key in FAMILIES else {}),
+                       "label": FAMILIES[key].label + " · 原生" if key in FAMILIES else {"openai.chat": "OpenAI 兼容 · 对话",
                                  "openai.images": "OpenAI 兼容 · 图像",
                                  "anthropic.messages": "Anthropic Messages",
                                  "gemini.generate": "Google Gemini",
@@ -292,9 +336,12 @@ def save_provider(body: Mapping[str, Any]) -> dict[str, Any]:
             _atomic_write(path, data)
             return read_providers()
         provider = _normalize(raw, providers=providers)
+        name = provider["apiKeyEnv"]
+        if (env_value(name, "") and not _credential_matches(name, provider["baseUrl"], provider["protocol"], providers)):
+            raise ValueError("该密钥已绑定其他服务。请使用独立的凭据变量名。")
         seen = _models_seen(providers, skip_id=provider["id"])
         duplicated = [m["id"] for m in provider["models"] if m["id"] in seen]
-        if duplicated:
+        if duplicated and provider["protocol"] not in FAMILIES:
             raise ValueError(f"模型 id 已被其他供应商占用：{duplicated[0]!r}")
         replaced = False
         for index, item in enumerate(providers):
@@ -328,25 +375,9 @@ def save_provider(body: Mapping[str, Any]) -> dict[str, Any]:
 def _fetch(url: str, headers: Mapping[str, str]) -> dict[str, Any]:
     parsed = urlsplit(url)
     hostname = parsed.hostname or ""
-    if _blocked(hostname):
+    if probe_http.blocked(hostname):
         raise ValueError("拒绝访问云元数据地址。")
-    try:
-        ipaddress.ip_address(hostname)
-    except ValueError:
-        try:
-            port = parsed.port or (443 if parsed.scheme == "https" else 80)
-            infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-        except socket.gaierror as error:
-            raise ValueError("无法解析服务地址。") from error
-        for info in infos:
-            addr_text = info[4][0].split("%", 1)[0]
-            try:
-                if _blocked_ip(ipaddress.ip_address(addr_text)):
-                    raise ValueError("拒绝访问云元数据地址。")
-            except ValueError as exc:
-                if "元数据" in str(exc):
-                    raise
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    opener = probe_http.opener()
     try:
         with opener.open(urllib.request.Request(url, headers=dict(headers)), timeout=6) as response:
             payload = response.read(_MAX_READ + 1)
@@ -360,6 +391,8 @@ def _fetch(url: str, headers: Mapping[str, str]) -> dict[str, Any]:
         if isinstance(error.reason, PermissionError):
             raise ValueError("当前小剧组进程没有访问该服务的网络权限。") from error
         raise ValueError("无法连接服务地址。") from error
+    except probe_http.AddressRejected:
+        raise
     except (OSError, ValueError) as error:
         raise ValueError(f"请求失败：{type(error).__name__}") from error
     if len(payload) > _MAX_READ:
@@ -368,11 +401,6 @@ def _fetch(url: str, headers: Mapping[str, str]) -> dict[str, Any]:
         return json.loads(payload.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise ValueError("接口返回的不是 JSON（可能不是兼容服务）。") from error
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
-        return None
 
 
 def _detected_model(item: Mapping[str, Any], known: Mapping[str, Any]) -> dict[str, Any]:
@@ -414,6 +442,14 @@ def _detected_model(item: Mapping[str, Any], known: Mapping[str, Any]) -> dict[s
             task = known_task
     vision = task == "vlm.judge" or (task.startswith("text") and (reports_vision or (not inputs and known.get("supportsVision"))))
     result = {"task": task, "supportsVision": bool(vision)}
+    info = item.get("model_info") if isinstance(item.get("model_info"),dict) else {}
+    for field, names in {"contextTokens":("context_window","context_length","context_tokens"),
+                         "maxInputTokens":("max_input_tokens","inputTokenLimit"),
+                         "maxOutputTokens":("max_output_tokens","outputTokenLimit","max_completion_tokens")}.items():
+        size = next((src[k] for src in (info,item,metadata) for k in names
+                     if type(src.get(k)) is int and 0 < src[k] <= 10_000_000),None)
+        if size:
+            result[field]=size
     if task in _VIDEO_MODES:
         result["videoModes"] = [mode for mode in _VIDEO_MODES if mode == task or mode in modes or mode in known.get("videoModes", ())]
     return result
@@ -425,13 +461,27 @@ def probe_models(body: Mapping[str, Any]) -> dict[str, Any]:
     if protocol not in PROTOCOLS:
         return {"ok": False, "error": f"不支持的协议 {protocol!r}"}
     try:
-        base = _url(body.get("baseUrl"))
+        base = checked_base(protocol, _url(body.get("baseUrl")))
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     key_env = str(body.get("apiKeyEnv") or "").strip()
-    key = str(body.get("apiKey") or "").strip() or (str(env_value(key_env, "") or "").strip() if key_env else "")
+    key = str(body.get("apiKey") or "").strip()
+    if key_env and not key:
+        valid_name = _KEY_ENV.fullmatch(key_env) or any(v.key_env == key_env for v in VENDORS.values())
+        if not valid_name:
+            return {"ok": False, "error": "无效的供应商凭据变量。"}
+        if _credential_matches(key_env, base, protocol, _file()[1].get("providers", [])):
+            key = str(env_value(key_env, "") or "").strip()
+        elif env_value(key_env, ""):
+            return {"ok": False, "error": "当前地址未绑定此密钥，请检查服务地址或直接填写新密钥。"}
     headers: dict[str, str] = {"Accept": "application/json"}
-    if origin := api_88_origin(base):
+    if protocol in FAMILIES:
+        from little_crew.api.native_catalog import directory
+        try:
+            data = directory(protocol, base, key, _fetch)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+    elif origin := api_88_origin(base):
         url = origin + "/v1/models"
         if key:
             headers["Authorization"] = f"Bearer {key}"
@@ -451,13 +501,16 @@ def probe_models(body: Mapping[str, Any]) -> dict[str, Any]:
     else:
         return {"ok": False, "error": "该协议暂不支持拉取模型列表。"}
     try:
-        data = _fetch(url, headers)
+        if protocol not in FAMILIES:
+            data = _fetch(url, headers)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     rows = data.get("data") if isinstance(data, dict) else None
     if not isinstance(rows, list):
         rows = data.get("models") if isinstance(data, dict) else None
     known = {row["id"]: row for row in _model_catalog(with_custom=True)}
+    if api_88_origin(base) and "88api-minimax-h3" in known:
+        known["minimax-h3"] = known["88api-minimax-h3"]
     detected: dict[str, dict[str, Any]] = {}
     for item in rows or ():
         if not isinstance(item, Mapping):
@@ -467,5 +520,9 @@ def probe_models(body: Mapping[str, Any]) -> dict[str, Any]:
             mid = mid.split("/", 1)[1]
         if mid and mid not in detected:
             detected[mid] = _detected_model(item, known.get(mid, {}))
-    ids = list(detected)[:500]
+            if api_88_origin(base) and mid == "minimax-h3":
+                detected[mid]["videoModes"] = ["video.t2v", "video.i2v"]
+                if detected[mid]["task"] not in detected[mid]["videoModes"]:
+                    detected[mid]["task"] = "video.t2v"
+    ids = list(detected) if protocol in FAMILIES else list(detected)[:500]
     return {"ok": True, "models": ids, "details": {mid: detected[mid] for mid in ids}, "count": len(detected)}

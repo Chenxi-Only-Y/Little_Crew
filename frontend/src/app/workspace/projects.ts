@@ -1,10 +1,12 @@
 import { projectsStorageKey } from "../../shared/workspaceStorage";
 import type { WorkflowTemplate } from "./workflowTemplates";
+import { nextInSeason, type Season } from "./seasons";
 
 export type ProjectEpisode = {
-  id: string; code: string; title: string; template?: WorkflowTemplate; runId?: string; script?: string; outputKey?: string;
+  id: string; code: string; title: string; seasonId?: string; template?: WorkflowTemplate; runId?: string; script?: string; outputKey?: string;
 };
-export type SeriesProject = { id: string; title: string; style?: string; workspaceRoot?: string; episodes: ProjectEpisode[] };
+export type SeriesProject = { id: string; title: string; seasons?: Season[]; style?: string; workspaceRoot?: string;
+  workspaceLayout?: "work"; episodes: ProjectEpisode[] };
 export function readProjects(): SeriesProject[] {
   try {
     const projects: unknown = JSON.parse(localStorage.getItem(projectsStorageKey) || "[]");
@@ -36,21 +38,12 @@ export function deleteSavedEpisode(projectId: string, episodeId: string) {
   const updated = { ...project, episodes };
   const projects = stored.map(entry => entry.id === projectId ? updated : entry);
   saveProjects(projects);
-  return { projects, project: updated, adjacent: episodes[index] ?? episodes[index - 1] };
+  const seasonId = project.episodes[index].seasonId ?? "S01";
+  const same = episodes.filter(entry => (entry.seasonId ?? "S01") === seasonId);
+  const position = project.episodes.slice(0, index).filter(entry => (entry.seasonId ?? "S01") === seasonId).length;
+  return { projects, project: updated, adjacent: same[position] ?? same[position-1] ?? episodes[index] ?? episodes[index-1] };
 }
 
 export function nextEpisodeCode(episodes: ProjectEpisode[] = []) {
-  const numbers = new Set(episodes.flatMap(({ code }) => {
-    const digits = /^E?(\d+)$/i.exec(code)?.[1];
-    return digits ? [BigInt(digits)] : [];
-  }));
-  let largest = 0n;
-  for (const number of numbers) if (number > largest) largest = number;
-  const format = (number: bigint) => `E${String(number).padStart(2, "0")}`;
-  const next = format(largest + 1n);
-  if (next.length <= 32) return next;
-
-  let available = 1n;
-  while (numbers.has(available)) available++;
-  return format(available);
+  return nextInSeason(episodes, "S01");
 }

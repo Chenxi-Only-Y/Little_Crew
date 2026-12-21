@@ -1,0 +1,36 @@
+.episode-log {
+  position:absolute; top:76px; right:16px; bottom:18px; width:min(430px,calc(100% - 32px));
+  display:flex; flex-direction:column; gap:12px; z-index:32; padding:18px;
+  border-radius:18px; background:#191c22; color:#f2f3f5; font-size:13px; line-height:1.6;
+  overflow:auto; user-select:text; overscroll-behavior:contain;
+}
+.episode-log header,.log-search,.log-target,.episode-log dl div {display:flex; gap:8px; align-items:center;}
+.episode-log header strong {font-size:17px;}
+.episode-log header span,.log-target span {flex:1; color:#bfc5ce;}
+.episode-log button,.log-search :is(select,input) {
+  border:none; background:#ffffff0d; border-radius:8px; padding:6px 9px; color:inherit;
+  display:inline-flex; align-items:center; gap:5px; font:inherit; cursor:pointer;
+}
+.log-search input {flex:1; min-width:0;cursor:text;}
+.log-search select {background:#292d36;max-width:38%;}
+.episode-log button:hover {background:#ffffff20;}
+.episode-log button:disabled {opacity:.45;cursor:default;}
+.log-index {display:flex; flex-wrap:wrap; gap:5px; overflow:auto; max-height:96px; flex-shrink:0;}
+.log-index button {font-variant-numeric:tabular-nums; min-width:35px; justify-content:center;}
+.log-index button[data-alert="true"] {color:#ffc17f;}
+.log-index button[aria-pressed="true"] {background:#efeff0;color:#191c22;}
+.episode-log section {overflow:auto; overflow-wrap:anywhere; min-height:150px; padding-right:4px;}
+.log-meta,.episode-log small,.episode-log dt {color:#aeb5c1; font-size:12px;}
+.episode-log :is(h3,h4,p,dl) {margin:0;}
+.episode-log h3 {font-size:16px;}
+.episode-log h4 {margin-top:18px;margin-bottom:6px;font-size:14px;}
+.episode-log p {color:#d0d3da; margin-bottom:4px;}
+.episode-log dl div {padding:6px 0;align-items:baseline;}
+.episode-log dt {width:36%;flex:none;}
+.episode-log dd {margin:0;}
+.episode-log dd button {display:block;color:#aeb5c1;font-size:12px;padding:0;background:none;}
+.log-issue {border-left:2px solid #dca563;padding-left:10px; margin-top:12px;}
+.log-issue[data-block="true"] {border-color:#ef8282;}
+.log-target,.episode-log details {margin-bottom:8px;}
+.episode-log summary {cursor:pointer;color:#bac3d5;}
+.episode-log details button {margin:4px;}

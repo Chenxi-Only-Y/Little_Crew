@@ -660,6 +660,9 @@ def _check_docs_numbering() -> list[str]:
     groups: dict[int, list[int]] = {}
     letters: list[str] = []
 
+    for script in docs.rglob("*.py"):
+        problems.append(f"可执行脚本应移至 tools/experiments，发现 {script.relative_to(ROOT)}")
+
     for p in sorted(docs.glob("*.md")):
         if p.name == "README.md":
             continue

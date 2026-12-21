@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from little_crew.agent.production_limits import MAX_EPISODE_SCRIPT, MAX_SHOT_TARGET
+
 import json
 import re
 from collections import defaultdict, deque
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import replace
 from functools import partial
 from time import perf_counter
@@ -67,20 +68,23 @@ def _load_engine_catalog() -> dict[str, Any]:
 
 
 ROLE_CONTRACTS = load_role_contracts()
-PARAM_TEXT = {"text": 12000, "title": 200, "model": 100, "prompt": 5000, "voice": 100,
+_ENGINE_CATALOG = _load_engine_catalog()
+FREE_CREATION = _ENGINE_CATALOG["freeCreation"]
+PARAM_TEXT = {"text": MAX_EPISODE_SCRIPT, "title": 200, "model": 100, "prompt": 5000, "voice": 100,
               "negativePrompt": 5000, "imageService": 100, "instruction": 5000, "motion": 10,
-              "videoModel": 100, "voiceModel": 30, "musicModel": 30, "viewGrid": 4, "promptModel": 100, "videoResolution": 12}
+              "videoModel": 200, "voiceModel": 200, "musicModel": 200, "viewGrid": 4, "promptModel": 100,
+              "videoResolution": 12, "videoInput": 4}
 TEMPERATURE_FIELDS = {"temperature", "visionTemperature", "promptTemperature"}
 EFFORT_FIELDS = {"reasoningEffort", "visionEffort", "promptEffort"}
 _CATALOG_NUMERIC = {
     key: (spec["min"], spec["max"])
-    for key, spec in _load_engine_catalog().get("numericControls", {}).items()
+    for key, spec in _ENGINE_CATALOG.get("numericControls", {}).items()
 }
 PARAM_NUMBERS = {
-    "shotBudget": (2, 80),
+    "shotBudget": (2, MAX_SHOT_TARGET),
     "maxLine": (10, 200),
     **_CATALOG_NUMERIC,
-    "shotNumber": (1, 200),
+    "shotNumber": (1, MAX_SHOT_TARGET),
     "visionTemperature": (0, 2),
     "promptTemperature": (0, 2),
     "maxTokens": (512, 65536),
@@ -91,9 +95,35 @@ WORKFLOW_LIMITS = (128, 512)
 ENGINE_WORKFLOW_LIMITS = (1024, 8192)
 
 
+_LEGACY_ROLE_OWNERS = {
+    ("storyboard_artist", "previs.layouts"): "previs",
+    ("post_production", "cover.image"): "cover_designer",
+    ("post_production", "episode.master"): "film_editor",
+    ("review_board", "continuity.report"): "continuity_supervisor",
+    ("review_board", "review.precompose"): "technical_reviewer",
+    ("audio_engineer", "shot.voice"): "dialogue_editor",
+    ("audio_engineer", "shot.music"): "composer",
+}
+
+
+def _node_role(node: dict) -> str | None:
+    role, output = node.get("role"), node.get("output")
+    if isinstance(role, str) and isinstance(output, str):
+        return _LEGACY_ROLE_OWNERS.get((role, output), role)
+    return None
+
+
 def _contract(node: dict) -> dict:
-    spec = ROLE_CONTRACTS.get(node.get("role"), {})
-    return spec | spec.get("variants", {}).get(node["output"], {})
+    spec = ROLE_CONTRACTS.get(_node_role(node), {})
+    contract = spec | spec.get("variants", {}).get(node["output"], {})
+    if node.get("freeCreation"):
+        free = FREE_CREATION.get(node.get("engine"))
+        if not free or free["artifact"] != node["output"]:
+            raise ValueError("自由创作的类型与产物不匹配")
+        return {**contract, "required": [], "optional": free["inputs"], "any": [], "many": free["many"]}
+    if node.get("role") == "camera_operator" and not node.get("engine"):
+        return {**contract, "required": [FRAME], "optional": [kind for kind in contract["optional"] if kind != FRAME]}
+    return contract
 
 
 def _validate_common_node(node: Any, by_id: dict) -> tuple[str, str | None, str | None, dict]:
@@ -103,15 +133,21 @@ def _validate_common_node(node: Any, by_id: dict) -> tuple[str, str | None, str 
     if not isinstance(node_id, str) or not node_id.strip() or len(node_id) > 100 or node_id in by_id:
         raise ValueError("节点 ID 无效或重复")
     role, output = node.get("role"), node.get("output")
+    if "freeCreation" in node and (
+        node["freeCreation"] is not True or ":manual-" not in node_id or not role
+        or not isinstance(node.get("engine"), str)
+        or FREE_CREATION.get(node["engine"], {}).get("artifact") != output
+    ):
+        raise ValueError("此节点不支持自由创作")
     if output == FRAME:
         frame = node.get("frame", "")
         if not isinstance(frame, str) or (frame and frame not in DEMO_FRAMES and not FRAME_ID.fullmatch(frame)):
             raise ValueError("首帧引用无效")
     if role is None:
-        if output != FRAME and (output not in (SOURCE, SCRIPT) or not isinstance(node.get("text"), str) or len(node["text"]) > 12000):
-            raise ValueError("文本来源须提供不超过 12000 字的原始故事或终稿剧本")
+        if output != FRAME and (output not in (SOURCE, SCRIPT) or not isinstance(node.get("text"), str) or len(node["text"]) > MAX_EPISODE_SCRIPT):
+            raise ValueError("文本来源须提供不超过 60000 字的原始故事或终稿剧本")
         return node_id, None, output, {}
-    spec = ROLE_CONTRACTS.get(role, {}) if isinstance(role, str) else {}
+    spec = ROLE_CONTRACTS.get(_node_role(node), {})
     # 2026-11-23：`legacyOutputs`（分镜师直接出首帧那一代）已随旧画布删除，
     # 现在只认契约声明的 `outputs`。
     if not spec or output not in spec["outputs"]:
@@ -126,7 +162,30 @@ def _validate_common_node(node: Any, by_id: dict) -> tuple[str, str | None, str 
     params = node.get("params", {})
     if not isinstance(params, dict):
         raise ValueError(f"节点 {node_id} 的参数必须为对象")
+    from little_crew.runtime.generation_intent import STRATEGIES
+
+    if "comfyInput" in params or "comfyStrength" in params:
+        from little_crew.runtime import comfy_inputs
+        if output != FRAME:
+            raise ValueError("ComfyUI 底图仅适用于图片或镜头首帧。")
+        comfy_inputs.options(params, professional=not node.get("freeCreation"))
     for key, value in params.items():
+        if key == "motionReference":
+            from little_crew.runtime.motion_reference import validate_binding
+            if output != "shot.video" or node.get("engine") != "video":
+                raise ValueError("动作参考仅用于视频节点")
+            validate_binding(value, params, node.get("referenceVideo"), node.get("adoptReference"))
+            continue
+        if key in ("comfyInput", "comfyStrength"):
+            continue
+        if key in ("promptStrategy", "promptVariant", "audioPolicy"):
+            valid = (node.get("engine") in ("image", "video") and (
+                key == "promptStrategy" and value in STRATEGIES or
+                key == "promptVariant" and type(value) is int and 1 <= value <= 3 or
+                key == "audioPolicy" and output == "shot.video" and value in ("auto", "silent", "native")))
+            if not valid:
+                raise ValueError(f"节点 {node_id} 的生成策略 {key} 无效")
+            continue
         if key in EFFORT_FIELDS and value in ("none", "low", "medium", "high", "max"):
             continue
         if key in PARAM_TEXT and isinstance(value, str) and len(value) <= PARAM_TEXT[key]:
@@ -155,8 +214,18 @@ def _validate_common_node(node: Any, by_id: dict) -> tuple[str, str | None, str 
             raise ValueError(f"节点 {node_id} 的白模编辑参数无效")
     if role == "camera_operator":
         seconds, fps = node.get("seconds", 2), node.get("fps", 24)
-        if type(seconds) not in (float, int) or not 1 <= seconds <= 6:
-            raise ValueError("视频时长须在 1–6 秒之间")
+        low, high = 1, 6
+        if node.get("freeCreation") and not node.get("adoptReference"):
+            from little_crew.runtime.canvas_models import REGISTRY_VIDEO, registered_video_choices
+
+            selection = params.get("videoModel", "")
+            if isinstance(selection, str) and selection.startswith(REGISTRY_VIDEO):
+                choice = next((row for row in registered_video_choices()
+                               if row["id"] == selection and row["configured"]), None)
+                if choice:
+                    low, high = choice["minDurationS"], choice["maxDurationS"]
+        if type(seconds) not in (float, int) or not low <= seconds <= high:
+            raise ValueError(f"视频时长须在 {low:g}–{high:g} 秒之间")
         if type(fps) is not int or fps not in (12, 24, 30):
             raise ValueError("视频帧率须为 12、24 或 30 FPS")
     return node_id, role, output, params
@@ -187,10 +256,14 @@ def validate_engine_node(node: Any, by_id: dict) -> str:
         raise ValueError(f"节点 {node_id} 不支持此创意提示词模型配置")
     for field, artifact in (("videoModel", "shot.video"), ("voiceModel", "shot.voice"), ("musicModel", "shot.music")):
         registered_video = field == "videoModel" and node.get("engine") == "video" and params.get(field, "").startswith(REGISTRY_VIDEO)
-        if field in params and (output != artifact or params[field] not in MEDIA_CHOICES[field] and not registered_video):
+        native_audio = field in ("musicModel", "voiceModel") and params.get(field, "").startswith("registry-audio:")
+        if field in params and (output != artifact or params[field] not in MEDIA_CHOICES[field] and not registered_video and not native_audio):
             raise ValueError(f"节点 {node_id} 不支持此执行模型")
     if "videoResolution" in params and (output != "shot.video" or node.get("engine") != "video"):
         raise ValueError("视频分辨率只能用于镜头视频节点")
+    if "videoInput" in params and (output != "shot.video" or node.get("engine") != "video"
+                                    or params["videoInput"] not in ("auto", "text")):
+        raise ValueError("视频取材方式须为自动或文生视频")
     return node_id
 
 
@@ -214,7 +287,7 @@ def validate_legacy_role_node(node: Any, by_id: dict) -> str:
     for field, artifact in (("videoModel", "shot.video"), ("voiceModel", "shot.voice"), ("musicModel", "shot.music")):
         if field in params and (output != artifact or params[field] not in MEDIA_CHOICES[field]):
             raise ValueError(f"节点 {node_id} 不支持此执行模型")
-    if "videoResolution" in params:
+    if {"videoResolution", "videoInput"} & params.keys():
         raise ValueError("视频分辨率只能用于镜头视频节点")
     return node_id
 
@@ -294,8 +367,10 @@ def _source(node: dict, engine: CrewOrchestrator, media_root: Path | None) -> An
     draft = engine.blackboard.value("script.draft")
     if node.get("engine"):
         from little_crew.runtime.voice_track import parse_dialogue
+        from little_crew.agent.manuscript import prose_dialogue
 
-        draft = replace(draft, scenes=tuple({**row, "dialogue": [
+        draft = replace(draft, scenes=tuple({**row, "dialogue": prose_dialogue(row["text"])
+            if row.get("heading", "").startswith("原文段落 ") else [
             {"character": line["character"], "line": line["text"]}
             for line in parse_dialogue(row.get("text", ""))
         ]} for row in draft.scenes))
@@ -303,6 +378,10 @@ def _source(node: dict, engine: CrewOrchestrator, media_root: Path | None) -> An
 
 
 def _role(run: RoleRun, contract: dict) -> Any:
+    if run.node.get("freeCreation"):
+        from little_crew.runtime.workflow_engines.free import create_media, create_text
+
+        return create_text(run) if run.output == "script.draft" else create_media(run)
     draft = run.payload.get(SCRIPT)
     if draft is not None and run.node.get("scene") is not None:
         scene_num = run.node["scene"]
@@ -316,7 +395,9 @@ def _role(run: RoleRun, contract: dict) -> Any:
         draft = replace(draft, scenes=rows)
     if draft is not None:
         run.payload.update({SCRIPT: draft, "script.draft": draft})
-    role = run.node["role"]
+    role = _node_role(run.node)
+    if role != run.node["role"]:
+        run.node = {**run.node, "role": role}
     if role in ROLE_RUNNERS:
         return ROLE_RUNNERS[role](run)
     return run.run(contract["capability"], run.output)
@@ -402,7 +483,10 @@ def _attach_local_inputs(run: RoleRun, brief: str, available: set[str]) -> None:
             characters = _characters_of(scene)
             if output == "previs.layouts" and not characters:
                 characters = ("占位角色",)
-            size = next((size for word, size in (("特写", "close"), ("全景", "wide"), ("远景", "wide")) if word in brief), "")
+            sizes = (("特写", "close"), ("全景", "wide"), ("远景", "wide"))
+            if output == FRAME:
+                sizes = (("插入镜头", "insert"), ("中近景", "medium_close"), *sizes)
+            size = next((size for word, size in sizes if word in brief), "")
             if not size and output == "previs.layouts" and (reference := run.reference_image()):
                 from PIL import Image
 
@@ -434,6 +518,21 @@ def _attach_local_inputs(run: RoleRun, brief: str, available: set[str]) -> None:
         payload.setdefault("shot.music", {"audio": url})
 
 
+def _reference_for_attempt(node, key, previous, *, force, explicit_images):
+    """Keep committed identities. An unapproved local casting attempt is not a lock."""
+    if not previous or key.get("locationId"):
+        return previous
+    if (force and node["output"] == "character.anchor_set" and node.get("episodeId")
+            and previous.get("episode") == node["episodeId"]
+            and not previous.get("approved") and not previous.get("pinned")
+            and not node.get("reuseSeriesDesign") and not key.get("change")
+            and not node.get("mediaRevision") and not explicit_images):
+        return None
+    if force or "design" in key and previous.get("approved"):
+        return {**previous, "exact": False}
+    return previous
+
+
 def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = None,
                           render_image: Callable[[dict], Path] | None = None,
                           cache_dir: Path | None = None,
@@ -441,10 +540,24 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
                           on_previs: Callable[[str, dict, int, int], None] | None = None,
                           before_node: Callable[[str], None] | None = None,
                           on_boundary: Callable[[], bool] | None = None,
+                          try_dispatch: Callable[[], bool | None] | None = None,
                           cancel: Callable[[], bool] | None = None,
+                          provider_board: str = "",
+                          provider_boundary: Callable[[str], bool | None] | None = None,
+                          on_receipt: Callable[[str, dict], None] | None = None,
+                          on_model: Callable[[str, str], None] | None = None,
                           limits: tuple[int, int] = WORKFLOW_LIMITS, allow_vision: bool = False,
                           series_assets: Mapping[str, dict] | None = None, series_dir: Path | None = None,
                           text_revisions: Mapping[str, Any] | None = None,
+                          restored_text: Mapping[str, dict] | None = None,
+                          restored_hashes: Mapping[str, str] | None = None,
+                          repair_storyboards: Mapping[str, dict] | None = None,
+                          media_revisions: Mapping[str, dict] | None = None,
+                          frame_patch: dict | None = None,
+                          review_interval: tuple[float, float] | None = None,
+                          frame_anchors: Mapping[str, dict] | None = None,
+                          repair_targets: frozenset[str] = frozenset(),
+                          batch_targets: frozenset[str] = frozenset(),
                           max_workers: int = 1) -> dict[str, Any]:
     nodes, edges = body.get("nodes"), body.get("edges", [])
     max_nodes, max_edges = limits
@@ -460,8 +573,16 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
 
     incoming, successors, order = _graph(by_id, edges)
     order = _scope(body, incoming, successors, order)
+    targets = batch_targets | repair_targets | ({body["target"]} if body.get("target") else set())
+    if any(by_id[key]["output"] == "episode.master" and (not body.get("reuseInputs") or key in targets)
+           for key in order):
+        from little_crew.runtime.editor_backend import require_enabled as require_film
+        require_film()
+    if any(by_id[key]["output"] == "previs.layouts" for key in order):
+        from little_crew.agent.blender_plugin import require_enabled
+        require_enabled()
     registry = build_registry()
-    ffmpeg = find_ffmpeg() if any(by_id[key]["output"] in {"shot.video", "episode.master", "shot.music",
+    ffmpeg = find_ffmpeg() if any(by_id[key]["output"] in {"shot.video", "episode.master", "shot.music", "shot.voice",
                                                            "review.precompose", "review.verdict", "compliance.report"}
                                   for key in order) else None
     values: dict[str, Any] = {}
@@ -472,12 +593,36 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
     text_revisions = text_revisions or {}
 
     def record(node_id: str, result: dict) -> None:
+        if (result.get("status") == "ready" and result.get("type") == "shot.list"
+                and isinstance(result.get("value"), dict) and result["value"].get("shots")):
+            from little_crew.runtime.shot_execution import storyboard
+            from little_crew.runtime.episode_continuity import hashes as shot_hashes
+            result["executionPlans"] = storyboard(result["value"]["shots"])
+            result["shotHashes"] = shot_hashes(result["value"]["shots"])
+        if result.get("status") == "ready" and hashes.get(node_id):
+            result["contentHash"] = hashes[node_id]
         results[node_id] = result
         if on_node is not None:
             on_node(node_id, result)
 
     def run_node(node_id: str) -> dict:
         node = by_id[node_id]
+        snapshot = (media_revisions or {}).get(node_id)
+        revision = node.get("mediaRevision") or (snapshot or {}).get("resumeRevision")
+        if revision:
+            if not snapshot or snapshot["type"] != node["output"]:
+                return {"status": "blocked", "error": "所采用的媒体版本未通过校验"}
+            value = snapshot["value"]
+            if node["output"] == "shot.video":
+                from little_crew.runtime import motion_timeline
+                value = motion_timeline.refresh(media_root, ffmpeg, value)
+            if "shotNumber" in value and node["params"].get("shotNumber"):
+                value = {**value, "shotNumber": node["params"]["shotNumber"]}
+            values[node_id] = value
+            hashes[node_id] = engine_node_cache.fingerprint(value, media_root)
+            return {"status": "ready", "type": node["output"], "value": value, "cacheHit": True,
+                    "mediaRevision": revision, "repairAttempt": snapshot["attempt"],
+                    "evidence": snapshot["evidence"], "costCny": 0, "seconds": 0}
         if node_id in text_revisions:
             value = text_revisions[node_id]
             values[node_id] = value
@@ -486,31 +631,72 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
             return {"status": "ready", "type": node["output"], "value": as_data(value), "textRevision": node["textRevision"],
                     "evidence": {"provider": node.get("role") or "uploaded-script", "engine": node.get("engine", "text"), "model": "用户编辑"},
                     "costCny": 0, "seconds": 0}
+        if restored_text and node_id in restored_text:
+            previous_text = restored_text[node_id]
+            hashes[node_id] = previous_text["contentHash"]
+            values[node_id] = previous_text["restored"]
+            return {"status": "ready", "type": node["output"], "value": previous_text["value"],
+                    "cacheHit": True, "costCny": 0, "seconds": 0, "evidence": previous_text.get("evidence") or {},
+                    "restoredFrom": previous_text["runId"]}
+        binding = node.get("sceneBinding")
+        if series_dir and media_root and binding and node["output"] == "previs.layouts" and node.get("inputMode") != "manual":
+            try:
+                with series_continuity.asset_slot(series_dir, "previs.layouts", {"identity": series_continuity.geometry_scope(binding)}):
+                    geometry = series_continuity.load_scene_geometry(series_dir, binding)
+                    reference = series_continuity.resolve(series_dir, media_root, "scene.image",
+                        series_continuity.reference_key("scene.image", binding["location"], binding=binding))
+                    node = {**node, "sharedSceneGeometry": geometry, "sharedSceneReference": reference}
+                    return execute_node(node_id, node, scene_store=series_dir)
+            except (OSError, ValueError, series_bible.LedgerLockTimeout) as exc:
+                return {"status": "failed", "error": f"读取系列白模失败：{exc}"}
         key = node.get("seriesReference")
+        # Explicit adoption is local to this node. It must neither resolve an older master
+        # nor promote the selected file to the shared geometry version.
+        if node.get("adoptReference") and node["output"] in {"scene.image", "prop.image"}:
+            return execute_node(node_id, node)
         if (not series_dir or not media_root or not key or not key["identity"]
-                or node.get("inputMode") == "manual" or node.get("seriesAssetId")):
+                or node.get("inputMode") == "manual" and not key.get("locationId") or node.get("seriesAssetId")):
             return execute_node(node_id, node)
         product = node["output"]
-        if (style := node["params"].get("prompt")) and series_continuity.name_key(style) != key["style"]:
+        if not node.get("reuseSeriesDesign") and (style := node["params"].get("prompt")):
             key = {**key, "style": series_continuity.name_key(style)}
+        if node.get("visualBible"):
+            from little_crew.runtime.series_profiles import reference_style
+            key = {**key, "style": reference_style(key["style"], node["visualBible"])}
         explicit_images = uploaded_images(node) or node.get("seriesReferenceIds")
+        four_view = None
+        if product == "character.anchor_set" and not node.get("adoptReference"):
+            for src in incoming[node_id].get("character.sheet", []):
+                library = as_data(values.get(src)) or {}
+                if library.get("characterSkill") in ("clean", "dream"):
+                    four_view = next((s.get("designCard") for s in library["sheets"]
+                                      if s["name"] == node["seriesLabel"]), None)
         brief = node.get("sourceText", "")
         # A supplied picture or a new design brief may establish a separate variant.
-        if explicit_images or brief or any(field in node["params"] for field in ("width", "height", "viewGrid")):
+        if not key.get("locationId") and (explicit_images or brief or any(field in node["params"] for field in ("width", "height", "viewGrid"))):
             key = {**key, "design": engine_node_cache.fingerprint(
                 {"brief": brief, "images": explicit_images, "params": {field: node["params"][field] for field in
                  ("width", "height", "viewGrid") if field in node["params"]}}, media_root)}
+        if four_view:
+            key = {**key, "design": engine_node_cache.fingerprint(
+                [key.get("design"), node.get("characterReferenceUse"), four_view], media_root)}
         try:
             with series_continuity.asset_slot(series_dir, product, key):
                 if on_boundary is not None and not on_boundary():
                     return {"status": "blocked", "error": "运行已停止"}
-                previous = None if explicit_images else series_continuity.resolve(
-                    series_dir, media_root, product, key, series_assets.values())
-                override = body.get("force") is True and node_id == body.get("target")
-                if previous and (override or "design" in key and previous.get("approved")):
-                    previous = {**previous, "exact": False}
+                previous = None if explicit_images and not key.get("locationId") else series_continuity.resolve(
+                    series_dir, media_root, product, key, series_assets.values(), brief=node.get("creationBrief", ""))
+                override = body.get("force") is True and node_id in targets
+                if four_view and previous:
+                    if not previous.get("approved"):
+                        previous = None
+                    elif (override or previous["value"]["sheet"].get("designCard") != four_view):
+                        previous = {**previous, "exact": False}
+                else:
+                    previous = _reference_for_attempt(node, key, previous, force=override, explicit_images=explicit_images)
                 result = execute_node(node_id, node, previous=previous)
-                if result["status"] == "ready" and (not previous or not previous["exact"]):
+                if result["status"] == "ready" and (not previous or not previous["exact"]
+                        or key.get("locationId") and not previous.get("pinned")):
                     try:
                         asset_library.archive(series_dir, media_root, node["episodeId"], [{
                             **result, "title": f"{series_continuity.LABELS[product]} · {node['seriesLabel']}"
@@ -521,9 +707,31 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
         except (OSError, ValueError, series_bible.LedgerLockTimeout) as exc:
             return {"status": "failed", "error": f"读取系列参考图失败：{exc}"}
 
-    def execute_node(node_id: str, node: dict, *, previous: dict | None = None) -> dict:
+    def execute_node(node_id: str, node: dict, *, previous: dict | None = None, scene_store: Path | None = None) -> dict:
         contract = _contract(node)
         wiring = incoming[node_id]
+        for src in wiring.get("character.anchor_set", []):
+            candidate = values.get(src)
+            if (isinstance(candidate, dict) and (candidate.get("fourView") or {}).get("status") == "candidate"
+                    and not any(not asset.get("removed") and candidate.get("image") in
+                                (asset.get("image"), asset.get("originImage")) for asset in series_assets.values())):
+                return {"status": "blocked", "error": "请先在角色参考图中点击「登记为角色定妆」，再继续制作。"}
+
+        def publish(value, result):
+            from little_crew.runtime.crew_selfcheck import inspect
+
+            inputs = {}
+            if node["output"] in ("production.schedule", "post.plan") and wiring.get("shot.list"):
+                inputs["shot.list"] = as_data(values[wiring["shot.list"][0]])
+            check = inspect(node, result.get("value"), inputs)
+            if check:
+                result["selfCheck"] = check
+                if check["status"] == "blocked":
+                    result.update(status="failed", error="交付自检未通过：" + check["detail"], retryable=False)
+                    return result
+            values[node_id] = value
+            return result
+
         brief, manual_inputs = _local_inputs(node)
         supplied = set(wiring) | manual_inputs
         series_asset = series_assets.get(node.get("seriesAssetId"))
@@ -542,23 +750,46 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
                     reason += "。请填写创作内容、上传此引擎支持的素材，或连接对应上游。"
             else:
                 reason = "上游产物待就绪：" + "、".join(failed)
-                if body.get("reuseInputs") and body.get("target") == node_id:
+                if body.get("reuseInputs") and node_id in targets:
                     reason += "。可先生成上游产物，或选择「补齐上游并运行」。"
             return {"status": "blocked", "error": reason}
         identity = node.get("shotIdentity")
+        if node.get("pairedShot") and not (identity and wiring.get("shot.list")):
+            return {"status": "blocked", "error": "两镜一条需要连接完整镜头表"}
         if identity and wiring.get("shot.list"):
             shot_list = values[wiring["shot.list"][0]]
             shot_index = node["params"]["shotNumber"] - 1
             if (not 0 <= shot_index < len(shot_list.shots)
-                    or engine_node_cache.shot_signature(shot_list.shots[shot_index]) != identity["signature"]
+                    # Old canvases store only the raw signature. Also bind derived inputs below.
+                    or (engine_node_cache.shot_signature(shot_list.shots[shot_index]) != identity["signature"]
+                        and engine_node_cache.shot_signature(shot_list.shots[shot_index],
+                            shot_list.shots[shot_index - 1] if shot_index else None) != identity["signature"])
                     or "props" in identity and identity["props"] != shot_prop_refs(shot_list.shots[shot_index].as_dict())):
                 return {"status": "blocked", "error": "镜头表已更新，请重新编排后运行"}
+            if pair := node.get("pairedShot"):
+                if (shot_index + 1 >= len(shot_list.shots)
+                        or shot_list.shots[shot_index + 1].shot_id != pair["id"]
+                        or engine_node_cache.shot_signature(shot_list.shots[shot_index + 1],
+                                                            shot_list.shots[shot_index]) != pair["signature"]):
+                    return {"status": "blocked", "error": "第二镜已变化，请更新分镜后运行"}
+        if (node["output"] in (FRAME, "shot.video") and wiring.get("shot.list")
+                and not (node.get("freeCreation") or node.get("adoptReference") or node.get("frame")
+                         or node.get("inputMode") == "manual")):
+            from little_crew.runtime.episode_continuity import preflight
+            from little_crew.runtime.shot_handoff import resolve_opening
+            listing = values[wiring["shot.list"][0]].shots
+            start_index = node.get("params", {}).get("shotNumber", 1) - 1
+            for pos in range(start_index, min(len(listing), start_index + (2 if node.get("pairedShot") else 1))):
+                try:
+                    preflight(resolve_opening(node, listing[pos].as_dict(), listing[pos-1].as_dict() if pos else None))
+                except ValueError as exc:
+                    return {"status": "blocked", "error": f"场记 · 第 {pos+1} 镜 · {exc}", "retryable": False}
         started = perf_counter()
         cache_key = ""
         preferred_anchors = []
         selected_anchors = [series_assets[key] for key in node.get("seriesReferenceIds", []) if key in series_assets]
         frame_refs = {}
-        if (series_assets and node.get("engine") and node["output"] == FRAME and node.get("inputMode") != "manual"
+        if (series_assets and node.get("engine") and not node.get("freeCreation") and node["output"] == FRAME and node.get("inputMode") != "manual"
                 and not (node.get("adoptReference") or node.get("frame") or wiring.get(FRAME))):
             shot_sources = wiring.get("shot.list")
             if shot_sources:
@@ -577,8 +808,39 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
             shots = values[shot_sources[0]].shots
             shot_index = node["params"]["shotNumber"] - 1
             if 0 <= shot_index < len(shots):
-                frame_refs = series_continuity.frame_references(series_dir, media_root, frame_plan, shots[shot_index],
-                    {key: [values[source] for source in ids] for key, ids in wiring.items()}, preferred_anchors)
+                try:
+                    frame_refs = series_continuity.frame_references(series_dir, media_root, frame_plan, shots[shot_index],
+                        {key: [values[source] for source in ids] for key, ids in wiring.items()}, preferred_anchors,
+                        brief=node.get("creationBrief", ""))
+                except ValueError as exc:
+                    return {"status": "blocked", "error": str(exc)}
+        if (node.get("creationBrief") and node["output"] in {"character.anchor_set", FRAME}
+                and not node.get("adoptReference") and node.get("inputMode") != "manual"):
+            sheets = []
+            wardrobe = (frame_plan or {}).get("wardrobe") or {}
+            if node["output"] == FRAME:
+                bound = [values[src] for src in wiring.get("character.anchor_set", [])]
+                sheets.extend(a.get("sheet") for a in [*bound, *preferred_anchors, *selected_anchors])
+                listing = values[shot_sources[0]].shots if shot_sources else ()
+                index = node["params"].get("shotNumber", 0) - 1
+                cast_names = listing[index].characters if 0 <= index < len(listing) else None
+            else:
+                title = node.get("seriesLabel") or node["params"].get("title")
+                cast_names = [title] if title else None
+                if title and (node.get("seriesReference") or {}).get("change"):
+                    wardrobe = cast_names
+                if previous:
+                    sheets.append(previous["value"].get("sheet"))
+                if series_asset:
+                    sheets.append(series_asset.get("sheet"))
+            for src in wiring.get("character.sheet", []):
+                library = as_data(values[src])
+                if isinstance(library, dict):
+                    sheets.extend(library.get("sheets") or [])
+            try:
+                series_continuity.character_preflight(node["creationBrief"], sheets, cast=cast_names, wardrobe=wardrobe)
+            except ValueError as exc:
+                return {"status": "blocked", "error": str(exc)}
         if cached_run:
             input_hashes = {key: [hashes[source] for source in ids] for key, ids in wiring.items()}
             try:
@@ -605,13 +867,68 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
                 except (OSError, ValueError):
                     return {"status": "failed", "error": "剪辑台视频素材已不可用，请检查后重新审核"}
             cache_node = node
+            if node["output"] == "continuity.report":
+                # The evidence embeds media URLs and node IDs, even for identical pixels.
+                cache_node = {**node, "boundarySources": [
+                    (source, values[source].get(field), incoming[source].get(FRAME, ()))
+                    for kind, field in ((FRAME, "image"), ("shot.video", "video"))
+                    for source in wiring.get(kind, ()) if isinstance(values[source], dict)
+                ]}
+            if (node["output"] in {FRAME, "shot.video"} and shot_sources
+                    and not (node.get("freeCreation") or node.get("adoptReference") or node.get("frame"))):
+                from little_crew.runtime.opening_continuity import opening_sensitive
+
+                items = values[shot_sources[0]].shots
+                idx = node.get("params", {}).get("shotNumber", 1) - 1
+                if 0 <= idx < len(items):
+                    span = items[idx:idx + (2 if node.get("pairedShot") else 1)]
+                    if node.get("continuityEdits") or any(opening_sensitive(shot.as_dict()) for shot in span):
+                        input_hashes["shot.opening"] = ["opening/v1"]
+                    if idx == 0 and node.get("openingState"):
+                        input_hashes["episode.opening"] = [engine_node_cache.fingerprint(node["openingState"], media_root)]
+                if 0 <= idx < len(items) and (node["output"] == FRAME or
+                        str(node.get("params", {}).get("videoModel", "")).startswith("registry-video:")):
+                    from little_crew.runtime.prompt_compiler import VERSION, VIDEO_VERSION
+                    input_hashes["shot.prompt"] = [VERSION if node["output"] == FRAME else VIDEO_VERSION]
+                if node["output"] == FRAME and 0 <= idx < len(items):
+                    direction = items[idx].as_dict().get("direction") or {}
+                    if any(k in direction for k in ("startState", "eyeline", "openingLight")):
+                        input_hashes["shot.composition"] = ["composition/v1"]
+                if 0 <= idx < len(items):
+                    from little_crew.runtime.shot_execution import prompt_affected
+                    from little_crew.runtime.shot_handoff import resolve_opening
+                    for pos in range(idx, min(len(items), idx + (2 if node.get("pairedShot") else 1))):
+                        effective = resolve_opening(node, items[pos].as_dict(), items[pos - 1].as_dict() if pos else None)
+                        if prompt_affected(effective, still=node["output"] == FRAME):
+                            input_hashes["shot.directing"] = ["directing/v1"]
+                        handoff = effective.get("handoff")
+                        if pos == idx and pos and handoff:
+                            if node["output"] == FRAME and handoff.get("startState"):
+                                input_hashes["shot.composition"] = ["composition/v1"]
+                            input_hashes["shot.handoff"] = [engine_node_cache.fingerprint(handoff, media_root)]
             if identity:
                 if "shot.list" in input_hashes:
                     input_hashes["shot.list"] = [identity["signature"]]
+                    if node["output"] in {"shot.image", "shot.video"}:
+                        # The stable graph identity predates camera/lighting fields. Include them
+                        # in the per-shot cache without invalidating stored storyboard identities.
+                        shot_data = values[wiring["shot.list"][0]].shots[node["params"]["shotNumber"] - 1].as_dict()
+                        camera = {key: shot_data.get(key) for key in (
+                            "cameraAngle", "angleDeg", "lensMm", "special", "motionAmplitude", "cameraRecipe",
+                            "lighting", "colorPreset", "stylePreset", "transition", "cutOnAction")}
+                        input_hashes["shot.camera"] = [engine_node_cache.fingerprint(camera, media_root)]
+                        if node.get("pairedShot"):
+                            other = values[wiring["shot.list"][0]].shots[node["params"]["shotNumber"]].as_dict()
+                            other_camera = {k: other.get(k) for k in camera}
+                            input_hashes["shot.camera"].append(engine_node_cache.fingerprint(other_camera, media_root))
                 cache_node = {**node, "params": {key: value for key, value in node["params"].items() if key != "shotNumber"}}
             if all(all(entries) for entries in input_hashes.values()):
+                # A confirmed patch is a new version of this node, not a separate cache namespace.
+                # The approved repair is forced. Its output must remain discoverable
+                # under the edited node key on a subsequent reuse-only continuity check.
                 cache_key = engine_node_cache.key_for(cache_node, input_hashes)
-                force_node = (body.get("force") is True and node_id in (body.get("target"), body.get("repairFrameNodeId"))
+                force_node = (bool(frame_patch and node_id == body.get("target")) or body.get("force") is True and (node_id in targets or
+                              node_id == body.get("repairFrameNodeId"))
                               and node_id not in body.get("recoveredReady", ()))
                 try:
                     hit = None if force_node else (
@@ -619,22 +936,43 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
                 except (OSError, ValueError) as exc:
                     return {"status": "failed", "error": f"节点缓存读取失败：{exc}"}
                 if hit is not None:
+                    if restored_hashes and node_id in restored_hashes and hit[1] != restored_hashes[node_id]:
+                        return {"status": "blocked", "error": "缓存已被另一版本替换，请核对原产物，未重新生成。"}
                     value, hashes[node_id], evidence = hit
+                    if node["output"] == "shot.video" and isinstance(value, dict):
+                        from little_crew.runtime import motion_timeline
+                        refreshed = motion_timeline.refresh(media_root, ffmpeg, value)
+                        if refreshed is not value:
+                            value = refreshed
+                            hashes[node_id] = engine_node_cache.fingerprint(value, media_root)
                     if identity and isinstance(value, dict) and value.get("shotNumber") != node["params"]["shotNumber"]:
                         value = {**value, "shotNumber": node["params"]["shotNumber"]}
                         hashes[node_id] = engine_node_cache.fingerprint(value, media_root)
-                    values[node_id] = value
-                    return {"status": "ready", "type": node["output"], "value": as_data(value),
-                            "cacheHit": True, "evidence": evidence, "costCny": 0, "seconds": 0}
-        if (body.get("reuseInputs") and node_id != body.get("target")
-                and node.get("role") is not None and not (previous and previous["exact"])):
+                    return publish(value, {"status": "ready", "type": node["output"], "value": as_data(value),
+                                           "cacheHit": True, "evidence": evidence, "costCny": 0, "seconds": 0})
+        if node_id in body.get("recoveredReady", ()) and node.get("role") is not None:
+            return {"status": "blocked", "error": "原任务已完成节点的缓存已失效，请核对原产物，未重新生成。"}
+        if (body.get("reuseInputs") and node_id not in targets
+                and node.get("role") is not None and not node.get("adoptReference")
+                and not (previous and previous["exact"])):
+            if node["output"] == "shot.list" and node_id in (repair_storyboards or {}) and cached_run:
+                # The frame consumer still checks the shot signature and prop identities.
+                from little_crew.runtime.workflow_text_artifacts import restore
+                try:
+                    listing = restore("shot.list", repair_storyboards[node_id])
+                    hashes[node_id] = engine_node_cache.fingerprint(listing, media_root)
+                except (KeyError, TypeError, ValueError, OSError):
+                    return {"status": "blocked", "error": "原返工镜头表不可用，请核对原任务"}
+                values[node_id] = listing
+                return {"status": "ready", "type": "shot.list", "value": as_data(listing), "cacheHit": True,
+                        "evidence": {"provider": "repair/original-storyboard"}, "costCny": 0, "seconds": 0}
             return {"status": "blocked", "error": "上游暂无可复用产物"}
         engine = CrewOrchestrator(registry=registry)
         providers: list[str] = []
         run: RoleRun | None = None
         try:
             if before_node is not None and not (
-                body.get("reuseInputs") and node.get("role") is None and node_id != body.get("target")
+                body.get("reuseInputs") and node.get("role") is None and node_id not in targets
             ):
                 before_node(node_id)
             pure_series = bool(
@@ -668,6 +1006,11 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
                     frame_id = wiring[FRAME][0]
                     original = values[frame_id]
                     payload["workflow.frame"] = original if isinstance(original, dict) else {}
+                if node["output"] == "cover.image" and wiring.get(FRAME):
+                    payload["workflow.coverReviews"] = [
+                        values[source].get("visualReview") if isinstance(values[source], dict) else None
+                        for source in wiring[FRAME]
+                    ]
                 if node["output"] == "continuity.report":
                     payload["workflow.continuityMedia"] = [
                         {**values[source], "nodeId": source,
@@ -684,6 +1027,8 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
                     payload["workflow.seriesReference"] = previous
                 if frame_refs:
                     payload["workflow.seriesFrame"] = frame_refs
+                if scene_store:
+                    payload["workflow.sceneStore"] = scene_store
                 if node.get("engine"):
                     payload["episodeId"] = node["episodeId"]
                     if node.get("shotCounts"):
@@ -704,15 +1049,28 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
                                                (("temperature", "visionTemperature"), ("reasoningEffort", "visionEffort"),
                                                 ("maxTokens", "visionMaxTokens")) if field in tuning}
                 run = RoleRun(engine, effective_node, payload, media_root, ffmpeg, render_image, providers, preview, vision)
-                if effective_node.get("engine"):
+                if frame_patch and node_id == body.get("target"):
+                    run.frame_patch = frame_patch
+                run.frame_anchor = (frame_anchors or {}).get(node_id)
+                if review_interval and node_id == body.get("target") and node["output"] == "shot.video":
+                    run.review_interval = review_interval
+                if effective_node.get("engine") and not effective_node.get("freeCreation"):
                     _attach_local_inputs(run, brief, manual_inputs)
                 for key, value in payload.items():
                     engine.blackboard.put(key, value, owner=(wiring.get(key) or [node_id])[0])
                 value = _role(run, contract)
+                if node.get("checkConsistency") and node["output"] in {"scene.image", "prop.image", "character.anchor_set"}:
+                    from little_crew.runtime.workflow_engines.image import review_generated_reference
+                    value = review_generated_reference(run, value)
+                if run.generation_details and isinstance(value, dict):
+                    value["generationDetails"] = run.generation_details
                 if run.creative_variants and isinstance(value, dict):
+                    value["creativeSelection"] = run.creative_index + 1
                     value["creativeVariants"] = run.creative_variants
             else:
                 value = _source(node, engine, media_root)
+        except process_runner.ProcessCancelled:
+            raise
         except ValueError as exc:
             return {"status": "failed", "error": str(exc)[:350]}
         except LLMError as exc:
@@ -722,17 +1080,21 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
                     "retryable": exc.retryable}
         except Exception as exc:  # keep failures isolated to dependent branches
             return {"status": "failed", "error": f"节点执行失败（{type(exc).__name__}）"}
-        values[node_id] = value
+        if scene_store and cache_key and not node.get("sharedSceneGeometry"):
+            stored_geometry = series_continuity.load_scene_geometry(scene_store, node["sceneBinding"])
+            if stored_geometry:
+                cache_key = engine_node_cache.key_for({**cache_node, "sharedSceneGeometry": stored_geometry}, input_hashes)
         result = {"status": "ready", "type": node["output"]}
         if not isinstance(value, Path):
             result["value"] = as_data(value)
+        publish(value, result)
         if cached_run:
             vision_model = node.get("visionModel")
             model = node.get("params", {}).get("model")
             if node["output"] not in REFERENCE_PROMPT_PRODUCTS | {"shot.image", "shot.video"}:
                 model = model or vision_model
             reused_series = "series/reused-reference" in providers
-            evidence = {"provider": node.get("role") or "uploaded-script", "engine": node.get("engine"),
+            evidence = {"provider": ("free." + node["engine"]) if node.get("freeCreation") else node.get("role") or "uploaded-script", "engine": node.get("engine"),
                         "implementations": providers, "model": "系列资产库" if reused_series else (
                             model or node.get("executionModel") or "local")}
             hashes[node_id] = ""
@@ -740,11 +1102,12 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
                 hashes[node_id] = engine_node_cache.fingerprint(value, media_root)
             except (OSError, ValueError, TypeError):
                 pass
-            if cache_key and hashes[node_id] and not reused_series:
+            if result["status"] == "ready" and cache_key and hashes[node_id] and not reused_series:
                 engine_node_cache.save(cache_dir, cache_key, value, hashes[node_id], evidence)
             params = node.get("params", {})
             metered = (model or vision_model or params.get("promptModel") or node.get("seriesRevision") or params.get("imageService", "").startswith(REGISTRY_IMAGE)
                        or params.get("videoModel", "").startswith(REGISTRY_VIDEO)
+                       or str(params.get("voiceModel") or params.get("musicModel")).startswith("registry-audio:")
                        or params.get("voiceModel") == "tts-http" or params.get("musicModel") == "cloud")
             result.update(cacheHit=False, evidence=evidence, costCny=None if metered and not reused_series else 0,
                           seconds=round(perf_counter() - started, 3))
@@ -752,8 +1115,39 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
 
     def run_node_cancelled(node_id: str) -> dict:
         """在节点执行期间绑定取消信号：ffmpeg/TTS 等子进程可被整组终止。"""
-        with process_runner.cancellation(cancel):
-            return run_node(node_id)
+        from little_crew.runtime.model_gateway import job_scope
+        from little_crew.agent.llm import collect_node_usage
+        from little_crew.runtime.episode_progress import account
+
+        with process_runner.cancellation(cancel), job_scope(
+                node_id, on_receipt, provider_boundary, on_model, board=provider_board):
+            started = perf_counter()
+            with collect_node_usage() as usage:
+                try:
+                    result = run_node(node_id)
+                except process_runner.ProcessCancelled:
+                    raise
+                except Exception as exc:
+                    # A node-local failure outside the role call (e.g. invalidated
+                    # media) must not stop siblings or publish a half-ready value.
+                    values.pop(node_id, None)
+                    hashes.pop(node_id, None)
+                    result = {"status": "failed", "error": f"节点输入或产物处理失败（{type(exc).__name__}）"}
+            node = by_id[node_id]
+            account(node, result, usage, perf_counter()-started)
+            clip = result.get("value")
+            if (media_root and ffmpeg and result.get("status") == "ready" and node["output"] == "shot.video"
+                    and not node.get("freeCreation") and not node.get("pairedShot")
+                    and isinstance(clip, dict) and clip.get("shotId") and not clip.get("shotIds")
+                    and (node.get("shotIdentity") or {}).get("id") == clip["shotId"]):
+                from little_crew.runtime.node_workflow_media import video_tail
+                try:
+                    if tail := video_tail(media_root, ffmpeg, clip.get("video")):
+                        result["tailFrame"] = tail
+                except process_runner.ProcessCancelled:
+                    # Tail extraction is optional. The clip has already been paid for.
+                    pass
+            return result
 
     if max_workers <= 1 or len(order) <= 1:
         for node_id in order:
@@ -765,44 +1159,11 @@ def execute_node_workflow(body: Mapping[str, Any], *, media_root: Path | None = 
                 return {"ok": False, "reason": "运行已停止", "nodes": results}
         return {"nodes": results}
 
-    upstream = {node_id: {source for ids in incoming[node_id].values() for source in ids} for node_id in order}
+    from little_crew.runtime import canvas_scheduler
     resources = {node_id: _node_resources(by_id[node_id]) for node_id in order}
-    pending = dict.fromkeys(order)
-    in_flight: dict[Future[dict], str] = {}
-    reserved: dict[str, int] = defaultdict(int)
-    capacity = {"engine:cloud-image": 2}
-    stopped = False
-    # Only this coordinator publishes results. Workers can read completed upstream values and write their own.
-    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="canvas-node") as workers:
-        while pending or in_flight:
-            if not stopped:
-                for node_id in tuple(pending):
-                    if len(in_flight) >= max_workers:
-                        break
-                    if not upstream[node_id] <= results.keys() or any(
-                        reserved[key] >= capacity.get(key, 1) for key in resources[node_id]
-                    ):
-                        continue
-                    if on_boundary is not None and not on_boundary():
-                        stopped = True
-                        break
-                    pending.pop(node_id)
-                    for key in resources[node_id]:
-                        reserved[key] += 1
-                    in_flight[workers.submit(run_node_cancelled, node_id)] = node_id
-            if not in_flight:
-                break
-            finished, _ = wait(in_flight, return_when=FIRST_COMPLETED)
-            for future in finished:
-                node_id = in_flight.pop(future)
-                for key in resources[node_id]:
-                    reserved[key] -= 1
-                try:
-                    record(node_id, future.result())
-                except process_runner.ProcessCancelled:
-                    stopped = True
-                    break
-    if stopped:
+    completed = canvas_scheduler.execute(order, incoming, resources, max_workers, run_node_cancelled,
+                                         record, on_boundary, try_dispatch)
+    if not completed:
         return {"ok": False, "reason": "运行已停止", "nodes": results}
     return {"nodes": results}
 
@@ -814,7 +1175,8 @@ def _node_resources(node: dict) -> set[str]:
         return {"engine:cloud-image"}
     if engine == "video" and params.get("videoModel", "").startswith(REGISTRY_VIDEO):
         return set()
-    if (engine == "voice" and params.get("voiceModel") == "tts-http"
+    if (str(params.get("voiceModel") or params.get("musicModel")).startswith("registry-audio:")
+            or engine == "voice" and params.get("voiceModel") == "tts-http"
             or engine == "music" and params.get("musicModel") == "cloud"):
         return set()
     return {f"engine:{engine}"} if engine in {"image", "previs", "video", "voice", "music", "compose"} else set()

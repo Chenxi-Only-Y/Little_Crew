@@ -1,15 +1,19 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { readJson, type Run, type RunState } from "../../shared/api/client";
 
 export const runLabels: Record<RunState, string> = {
-  pending: "排队中", running: "运行中", succeeded: "已交付", failed: "失败", unknown: "待核对",
+  pending: "排队中", running: "运行中", succeeded: "已完成", failed: "失败", unknown: "待核对", interrupted: "已中断",
 };
 
-export function useRuns() {
-  return useQuery({
-    queryKey: ["runs"],
-    queryFn: async () => (await readJson<{ runs: Run[] }>("/v1/runs")).runs,
+export function useRuns(archive: boolean) {
+  return useInfiniteQuery({
+    queryKey: ["runs", archive],
+    queryFn: ({ pageParam }) => readJson<{ runs: Run[]; nextOffset: number | null }>(
+      `/v1/runs?limit=10&offset=${pageParam}&archive=${archive ? 1 : 0}`,
+    ),
+    initialPageParam: 0,
+    getNextPageParam: page => page.nextOffset ?? undefined,
     retry: false, refetchInterval: 15000,
   });
 }
@@ -32,7 +36,7 @@ export function useRun(runId: string | undefined) {
       try {
         const payload = JSON.parse(event.data) as { stage?: string; state?: RunState };
         if (payload.stage) setProgress({ id: runId, stage: payload.stage });
-        if (payload.state && ["succeeded", "failed", "unknown"].includes(payload.state)) {
+        if (payload.state && ["succeeded", "failed", "unknown", "interrupted"].includes(payload.state)) {
           stream.close();
           void client.invalidateQueries({ queryKey: ["run", runId] });
           void client.invalidateQueries({ queryKey: ["runs"] });

@@ -5,7 +5,7 @@
 1 **schema 可读**：版本/分组/角色映射齐全，前后端读同一份文件。
 2 **落点合法**：每个字段的 `runtime.kind` 只能是
    episode.body / workflow.params / node.field / ir。
-3 **真的有人读**：episode.body 的 key 必须在 `api/server.py` 里被读取；
+3 **真的有人读**：episode.body 的 key 必须在 `api/api_handlers.py` 里被读取；
    workflow.params / node.field 的 key 必须在节点执行器/请求校验里被读取。
    —— 这一条是"假控件"的守门员：前端可以加控件，但 control 的 key 没人读就是红。
 4 **角色映射完整**：全部默认名册职位（15 位）都有参数组，组必须存在。
@@ -59,7 +59,7 @@ def main() -> int:
           "存在缺 runtime/kind 的字段")
 
     print(); print("B. 真的有人读（防假控件）")
-    server = _read("src/little_crew/api/server.py")
+    server = "\n".join(_read(f"src/little_crew/api/{name}.py") for name in ("api_handlers", "api_paths", "episode_routes"))
     node_fields = _read("src/little_crew/runtime/node_workflow.py")
     engines_dir = Path(__file__).resolve().parents[3] / "src/little_crew/runtime/workflow_engines"
     node_params = "\n".join([
@@ -139,7 +139,7 @@ def main() -> int:
           body.get("styleHint") == "写实电影感" and body.get("shotsTarget") == 8
           and body.get("cover") is True and body.get("scriptThreshold") == 0.5,
           str(body))
-    defaults = RP.node_defaults("audio_engineer")
+    defaults = RP.node_defaults("dialogue_editor")
     check("E2 ★★ 职业默认值取 workflow.params 的 default",
           defaults.get("maxLine") == 60, str(defaults))
     check("E3 ★★ 未映射的职业返回空默认值", RP.node_defaults("no_such_role") == {})

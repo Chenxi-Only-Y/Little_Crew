@@ -664,7 +664,7 @@ def _blackboard_wiring() -> None:
           and fb_blk.effective_verdict() is not Verdict.PASS,
           f"blocking={len(fb_blk.blocking_issues)} "
           f"verdict={fb_blk.effective_verdict().value}")
-    check("I8 降级处置写在 note 里（可审计）",
+    check("I8 缺少建议的阻断写在 note 里（可审计）",
           "BLOCKER" in fb_blk.note, fb_blk.note[:60])
 
 

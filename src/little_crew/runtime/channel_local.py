@@ -197,6 +197,35 @@ class CloudChannel(Channel):
                 if k not in ("path", "out_dir", "ffmpeg")}
         if self.model:
             body.setdefault("model", self.model)
+        from dataclasses import replace
+        from little_crew.agent import cancellation
+        from little_crew.models.registry import build_default_registry
+        from little_crew.models.routing import route_execution
+        from little_crew.models.spec import Backend, BackendKind, ModelSpec, TaskKind
+
+        model_id = str(body.get("model") or self.name)
+        spec = build_default_registry().get(model_id)
+        task = {"tts": TaskKind.AUDIO_TTS, "music": TaskKind.AUDIO_MUSIC,
+                "video": TaskKind.VIDEO_T2V, "image": TaskKind.IMAGE_T2I,
+                "text": TaskKind.TEXT_COMPLETE}.get(self.capability)
+        if task is None:
+            return {"ok": False, "error": "未登记的云端任务类型"}
+        if spec and task == TaskKind.TEXT_COMPLETE and spec.task.domain == "text":
+            task = spec.task
+        if self.capability == "video":
+            if body.get("video") or body.get("videos"):
+                task = TaskKind.VIDEO_REF2V
+            elif body.get("image") or body.get("images") or body.get("image_base64"):
+                task = TaskKind.VIDEO_I2V
+        backend = Backend(kind=BackendKind.HTTP, endpoint=endpoint, request_model=model_id)
+        spec = (replace(spec, backends=(backend,)) if spec else
+                ModelSpec(model_id, model_id, task, (backend,)))
+        if cancellation.cancelled():
+            return {"ok": False, "cancelled": True, "error": "已取消，未提交"}
+        try:
+            route_execution(spec, backend, task, channel="api")
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if key:

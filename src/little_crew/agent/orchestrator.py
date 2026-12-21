@@ -38,7 +38,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from little_crew.agent.messages import (
@@ -95,6 +95,7 @@ class StageOutcome:
     produced: tuple[str, ...] = ()
     message: Message | None = None
     error: str = ""
+    model_id: str = ""
     #: 该阶段的耗时（秒），供成本核算
     seconds: float = 0.0
 
@@ -847,8 +848,11 @@ class CrewOrchestrator:
                 self._record_ownership(key, agent_id)
                 if alias:
                     self._record_ownership(capability, agent_id)
+        model_id = next((row.get("servedModel") or row.get("requestedModel") for row in result.evidence
+                         if isinstance(row, Mapping) and row.get("kind") == "llm-call"
+                         and (row.get("servedModel") or row.get("requestedModel"))), "")
         return StageOutcome(stage=stage_name, agent_id=agent_id, ok=True,
-                            produced=produced, seconds=dt)
+                            produced=produced, seconds=dt, model_id=str(model_id))
 
     def _dependency_entry_ids(self, requires: Sequence[str]) -> tuple[str, ...]:
         """把「需要的能力名」解析成黑板上**已存在条目**的 `entry_id`。
@@ -953,6 +957,7 @@ class CrewOrchestrator:
         self, artifact_key: str, *, generator_id: str,
         payload: Mapping[str, Any] | None = None,
         reviewers: Sequence[str] | None = None,
+        generator_model: str = "",
     ) -> tuple[tuple[ReviewFeedback, ...], str]:
         """对某产物发起**并行双维审查**。返回 (审查意见, 作废原因)。
 
@@ -976,8 +981,8 @@ class CrewOrchestrator:
         # 剧评人与文风编辑**互不依赖**（各自读同一份剧本、各写自己的意见），
         # 串行纯属浪费时间。这里用线程池并发，但**不写黑板**：
         # `run_stage` 会写产物键，两路并发会互相覆盖 —— 所以走
-        # `_invoke_as`（无黑板副作用），从 CallResult.output 里直接取意见，
-        # 失败则整体退回原来的串行路径（行为不变，只是慢）。
+        # `_invoke_as`（无黑板副作用），从 CallResult.output 里直接取意见。
+        # 已发出审核请求后保留失败结果，避免回退串行时重复发起模型调用。
         #
         # `LITTLE_CREW_REVIEW_PARALLEL=0` 可强制串行（对比用）。
         import os as _os_rv
@@ -985,11 +990,11 @@ class CrewOrchestrator:
         if (len(rids) > 1
                 and (_os_rv.environ.get("LITTLE_CREW_REVIEW_PARALLEL") or "1") != "0"):
             _par = self._review_artifact_parallel(
-                rids, dict(payload or {}), artifact_key, generator_id)
+                rids, dict(payload or {}), artifact_key, generator_model)
             if _par is not None:
-                _reviews, _outs = _par
+                _reviews, _outs, error = _par
                 self._last_outcomes = tuple(_outs)
-                return tuple(_reviews), ""
+                return tuple(_reviews), error
 
         for rid in rids:
             spec = self._spec(rid)
@@ -1010,10 +1015,11 @@ class CrewOrchestrator:
             if fb is None:
                 fb = self.blackboard.value(cap)
             if isinstance(fb, ReviewFeedback):
-                reviews.append(fb)
+                reviews.append(replace(fb, generator_model=generator_model) if generator_model else fb)
             elif isinstance(fb, Mapping):
                 # 送信方就是这位审核者 —— dict 里没写 `from` 时用它兜底
-                reviews.append(ReviewFeedback.from_dict(fb, frm=rid))
+                parsed = ReviewFeedback.from_dict(fb, frm=rid)
+                reviews.append(replace(parsed, generator_model=generator_model) if generator_model else parsed)
             else:
                 self._last_outcomes = tuple(stage_outs)
                 return (), (f"审核者 {rid} 未产出可解析的审查意见"
@@ -1021,10 +1027,10 @@ class CrewOrchestrator:
         self._last_outcomes = tuple(stage_outs)
         return tuple(reviews), ""
 
-    def _review_artifact_parallel(self, rids, payload, artifact_key, generator_id):
-        """并发跑多个审核者；**全成功**才返回，任何异常返回 None 退回串行。
+    def _review_artifact_parallel(self, rids, payload, artifact_key, generator_model):
+        """并发跑多个审核者。已提交的审核失败后，向上层报告失败。
 
-        返回 `(reviews, outcomes)`；`None` 表示"并发这条路不可用"。
+        返回 `(reviews, outcomes, error)`。仅在发出任何调用之前才允许退回串行。
         """
         from little_crew.agent.scheduler import Scheduler, Task as SchedulerTask
 
@@ -1069,9 +1075,10 @@ class CrewOrchestrator:
                     raise RuntimeError(
                         str(getattr(_r, "error_message", "")
                             or getattr(_r, "error_code", "") or "审核失败"))
-                reviews.append(_one_from_result(str(r), _r))
-        except Exception:                                     # noqa: BLE001
-            return None
+                feedback = _one_from_result(str(r), _r)
+                reviews.append(replace(feedback, generator_model=generator_model) if generator_model else feedback)
+        except Exception as exc:                              # noqa: BLE001
+            return [], [], f"并发审查未完成：{exc}"
         outs = [StageOutcome(stage=artifact_key, agent_id=str(r), ok=True)
                 for r in rids]
 
@@ -1094,7 +1101,7 @@ class CrewOrchestrator:
             self._record_ownership(key, rid)
             if alias:
                 self._record_ownership(cap, rid)
-        return reviews, outs
+        return reviews, outs, ""
 
     # ---- 完整循环 ------------------------------------------------------
 
@@ -1174,7 +1181,7 @@ class CrewOrchestrator:
             # ---- 2) 并行双维审查 ----
             reviews, why = self.review_artifact(
                 "script.draft", generator_id=screenwriter,
-                payload={"script.draft": draft})
+                payload={"script.draft": draft}, generator_model=out.model_id)
             outcomes.extend(self._last_outcomes)
 
             if why:

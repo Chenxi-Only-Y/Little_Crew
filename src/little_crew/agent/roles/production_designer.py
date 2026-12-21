@@ -26,7 +26,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from little_crew.agent.llm import LLMError, LlmClient
+from little_crew.agent.llm import LLMError, LlmClient, role_output
 from little_crew.agent.protocol import Budget, CallEnvelope, CallResult
 from little_crew.agent.crew_spec import AgentSpec, Department, ExecutionKind, Stage
 from little_crew.agent.shot_direction import ART_RULES
@@ -102,7 +102,7 @@ class ProductionDesignerLlm:
             return CallResult.fail("F-RENDER", f"提示词构造失败: {e}")
         try:
             data = self.client.chat_json(prompt, system=system,
-                                         what="美术设定")
+                                         what="美术设定", **role_output(self.client, 16384))
         except LLMError as e:
             return CallResult.fail(f"F-LLM-{e.kind}",
                                    f"production_designer 调用失败: {e}",

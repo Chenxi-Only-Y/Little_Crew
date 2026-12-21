@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import math
 import re
-import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Mapping
@@ -72,9 +71,11 @@ def edit_layout(source: Mapping[str, Any], edit: Mapping[str, Any]) -> dict:
                 ) if key in actor},
             })
     layout = {**source, "shot": shot, "subjects": subjects}
+    shared_count = source.get("sharedObjectCount", 0)
     if "set" in edit:
-        layout["set"] = _props(edit["set"])
-    if "placement" in edit:
+        props = _props(edit["set"])
+        layout["set"] = ([*source["set"][:shared_count], *props[shared_count:]][:64] if shared_count else props)
+    if "placement" in edit and not shared_count:
         placement = edit["placement"]
         if not isinstance(placement, dict) or set(placement) != {"azimuth_deg", "distance"}:
             raise ValueError("场景基准无效")
@@ -109,8 +110,24 @@ def _canvas_layout(source: Any) -> dict:
     )
 
 
+def scene_geometry(series_dir: Path, binding: Mapping[str, Any], layout: dict | None = None) -> dict | None:
+    from little_crew.runtime.series_continuity import load_scene_geometry, save_scene_geometry
+
+    if (not isinstance(binding, dict) or not isinstance(binding.get("id"), str)
+            or not re.fullmatch(r"loc-[a-f0-9]{20}", binding["id"])
+            or type(binding.get("version")) is not int or not 1 <= binding["version"] <= 999):
+        raise ValueError("系列场景 ID 或版本无效")
+    if layout is None:
+        return load_scene_geometry(series_dir, binding)
+    clean = _canvas_layout(layout)
+    if not clean["set"]:
+        raise ValueError("请先添加场景的固定物件")
+    geometry = {"set": clean["set"], "placement": clean.get("placement") or {"azimuth_deg": 0, "distance": 5}}
+    return save_scene_geometry(series_dir, binding, geometry)
+
+
 def create_and_open_project(body: Mapping[str, Any], output_root: Path) -> dict:
-    from little_crew.config import blender_executable
+    from little_crew.agent.blender_plugin import require_enabled
     from little_crew.runtime.previs import open_blender_project, save_blender_project
     from little_crew.runtime.previs_http import blender_ready
 
@@ -127,7 +144,7 @@ def create_and_open_project(body: Mapping[str, Any], output_root: Path) -> dict:
                 pass  # Stale reference files should not block exporting the geometry.
     if len({layout["shotId"] for layout in layouts}) != len(layouts):
         raise ValueError("白模工程中的镜头编号须唯一")
-    blender = blender_executable() or shutil.which("blender") or ""
+    blender = require_enabled()
     if not blender_ready(blender):
         raise ValueError("请先在「设置 → 外置服务」中配置本机 Blender，然后从现有布局创建工程。")
     project = save_blender_project(layouts, blender=blender, output_root=output_root)
@@ -139,7 +156,8 @@ def create_and_open_project(body: Mapping[str, Any], output_root: Path) -> dict:
 
 
 def render_preview(body: Mapping[str, Any], media_root: Path) -> dict:
-    from little_crew.config import blender_endpoint, blender_executable
+    from little_crew.config import blender_endpoint
+    from little_crew.agent.blender_plugin import require_enabled
     from little_crew.runtime.previs import render_layout
 
     layout = _canvas_layout(body.get("layout"))
@@ -147,11 +165,10 @@ def render_preview(body: Mapping[str, Any], media_root: Path) -> dict:
     if blockers:
         message = blockers[0].get("message") or blockers[0].get("detail") or "白模布局未通过检查"
         raise ValueError(str(message))
-    if not blender_endpoint() and not blender_executable():
-        raise ValueError("请先在设置的外置服务中配置 Blender 白模连接")
+    executable = require_enabled()
     media_root.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=media_root) as directory:
-        result = render_layout(layout, blender="", out_root=directory)
+        result = render_layout(layout, blender="" if blender_endpoint() else executable, out_root=directory)
         if not result.get("ok"):
             raise ValueError(str(result.get("reason") or "Blender 白模渲染失败"))
         first, video = Path(result["first"]), Path(result["mp4"])

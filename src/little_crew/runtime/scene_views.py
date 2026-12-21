@@ -257,10 +257,10 @@ def _hash(s: str) -> str:
 
 def _cloud_key() -> str:
     try:
-        from little_crew.config import env_value
+        from little_crew.models.http_image import openai_image_backend, openai_image_key
 
-        return str(env_value("SUDORELAY_API_KEY", "") or "")
-    except Exception:                                        # noqa: BLE001
+        return openai_image_key(openai_image_backend("gpt-image-2.6-sunburst", authorize=False))
+    except ValueError:
         return ""
 
 
@@ -316,13 +316,16 @@ def _default_people_check(path: Path) -> str:
 
 
 def _default_t2i(prompt: str, dst: Path) -> dict:
-    key = _cloud_key()
-    if not key:
-        return {"ok": False, "error": "缺少 SUDORELAY_API_KEY"}
     t0 = time.time()
     try:
-        obj = _post_json("https://api.sudorelay.com/v1/images/generations",
-                         {"model": "gpt-image-2.6-sunburst", "prompt": prompt,
+        from little_crew.models.http_image import openai_image_backend, openai_image_key
+
+        backend = openai_image_backend("gpt-image-2.6-sunburst")
+        key = openai_image_key(backend)
+        if not key:
+            return {"ok": False, "error": f"缺少 {backend.api_key_env}"}
+        obj = _post_json(f"{backend.endpoint}{backend.path}",
+                         {"model": backend.request_model or "gpt-image-2.6-sunburst", "prompt": prompt,
                           "size": DEFAULT_SIZE, "n": 1}, key)
         if not _save_b64(obj, dst):
             return {"ok": False, "error": "响应里没有图片"}
@@ -332,20 +335,22 @@ def _default_t2i(prompt: str, dst: Path) -> dict:
 
 
 def _default_edit(ref: Path, prompt: str, dst: Path) -> dict:
-    """以参考图做 img2img（Sudorelay /images/edits）。"""
-    key = _cloud_key()
-    if not key:
-        return {"ok": False, "error": "缺少 SUDORELAY_API_KEY"}
+    """以参考图做 img2img（Images API /images/edits）。"""
     if not Path(ref).is_file():
         return {"ok": False, "error": f"参考图不存在：{ref}"}
     t0 = time.time()
     try:
         from little_crew import net
+        from little_crew.models.http_image import openai_image_backend, openai_image_key
 
+        backend = openai_image_backend("gpt-image-2.6-sunburst")
+        key = openai_image_key(backend)
+        if not key:
+            return {"ok": False, "error": f"缺少 {backend.api_key_env}"}
         data = Path(ref).read_bytes()
         raw = net.post_multipart(
-            "https://api.sudorelay.com/v1/images/edits",
-            {"model": "gpt-image-2.6-sunburst", "prompt": prompt,
+            f"{backend.endpoint}{backend.path.removesuffix('/generations')}/edits",
+            {"model": backend.request_model or "gpt-image-2.6-sunburst", "prompt": prompt,
              "size": DEFAULT_SIZE, "n": "1"},
             {"image": ("ref.png", data)},
             headers={"Authorization": f"Bearer {key}",
@@ -467,7 +472,7 @@ def generate(*, scene_cards: Mapping[str, Mapping[str, Any]],
                               not Path(_reuse_views[view]).is_file() for view in views)
                 if provider_ready or not missing:
                     candidates.append((candidate, missing))
-            reason = "缺少 SUDORELAY_API_KEY" if not provider_ready else ""
+            reason = "未配置云端图片 API 密钥" if not provider_ready else ""
             if candidates:
                 allocation = budget.allocate_scene((scene_keys or {}).get(sid) or sid, candidates)
                 reason = allocation.reason or reason

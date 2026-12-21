@@ -77,8 +77,8 @@ export function useHomeScroll(root: RefObject<HTMLElement | null>) {
         return;
       }
 
-      const firstScreenTop = screenTops[0] ?? 0;
-      const involvesHero = from < firstScreenTop - 1 || to < firstScreenTop - 1;
+      const heroEnd = screenTops[1] ?? window.innerHeight;
+      const involvesHero = from < heroEnd - 1 || to < heroEnd - 1;
       const duration = window.matchMedia("(prefers-reduced-motion: reduce)").matches
         ? reducedTurnDuration : involvesHero ? firstTurnDuration : turnDuration;
       const start = performance.now();
@@ -93,7 +93,7 @@ export function useHomeScroll(root: RefObject<HTMLElement | null>) {
     }
 
     function onWheel(event: WheelEvent) {
-      if (event.ctrlKey || !event.cancelable || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+      if (event.defaultPrevented || event.ctrlKey || !event.cancelable || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
       const to = destination(Math.sign(event.deltaY));
       if (!frame && to === undefined) return;
       event.preventDefault();
@@ -102,7 +102,7 @@ export function useHomeScroll(root: RefObject<HTMLElement | null>) {
 
     function onTouchStart(event: TouchEvent) {
       swipe = undefined;
-      if (event.touches.length !== 1) return;
+      if (event.defaultPrevented || event.touches.length !== 1) return;
       const touch = event.touches[0];
       swipe = { x: touch.clientX, y: touch.clientY, forward: destination(1), backward: destination(-1) };
     }
@@ -142,22 +142,22 @@ export function useHomeScroll(root: RefObject<HTMLElement | null>) {
       turnPage(screenTops[index], () => target.focus({ preventScroll: true }));
     }
 
-    window.addEventListener("wheel", onWheel, { passive: false });
-    window.addEventListener("touchstart", onTouchStart, { passive: true });
-    window.addEventListener("touchmove", onTouchMove, { passive: false });
-    window.addEventListener("touchend", onTouchEnd, { passive: true });
-    window.addEventListener("touchcancel", onTouchCancel);
+    landing.addEventListener("wheel", onWheel, { passive: false });
+    landing.addEventListener("touchstart", onTouchStart, { passive: true });
+    landing.addEventListener("touchmove", onTouchMove, { passive: false });
+    landing.addEventListener("touchend", onTouchEnd, { passive: true });
+    landing.addEventListener("touchcancel", onTouchCancel);
     window.addEventListener("resize", stopAnimation);
     window.addEventListener("resize", measureScreens);
     window.addEventListener("scroll", updateActive, { passive: true });
     window.addEventListener("popstate", stopAnimation);
     landing.addEventListener("click", onSectionLink);
     return () => {
-      window.removeEventListener("wheel", onWheel);
-      window.removeEventListener("touchstart", onTouchStart);
-      window.removeEventListener("touchmove", onTouchMove);
-      window.removeEventListener("touchend", onTouchEnd);
-      window.removeEventListener("touchcancel", onTouchCancel);
+      landing.removeEventListener("wheel", onWheel);
+      landing.removeEventListener("touchstart", onTouchStart);
+      landing.removeEventListener("touchmove", onTouchMove);
+      landing.removeEventListener("touchend", onTouchEnd);
+      landing.removeEventListener("touchcancel", onTouchCancel);
       window.removeEventListener("resize", stopAnimation);
       window.removeEventListener("resize", measureScreens);
       window.removeEventListener("scroll", updateActive);

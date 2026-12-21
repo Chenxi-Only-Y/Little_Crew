@@ -1,3 +1,4 @@
+import { Check } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 type MenuState = { select: HTMLSelectElement; rect: DOMRect };
@@ -90,6 +91,6 @@ export function CustomSelectLayer() {
     style={{ left, top, width, maxHeight, transform: above ? "translateY(-100%)" : undefined }}>
     {Array.from(select.options).map(option => <button type="button" role="option" key={`${option.index}-${option.value}`}
       aria-selected={option.selected} disabled={option.disabled} onMouseDown={event => event.preventDefault()}
-      onClick={() => choose(option)}>{option.text}</button>)}
+      onClick={() => choose(option)}>{option.text}{option.selected && select.dataset.selectionMark !== "none" && <Check size={16} aria-hidden="true" />}</button>)}
   </div>;
 }

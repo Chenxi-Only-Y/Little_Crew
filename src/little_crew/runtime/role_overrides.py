@@ -86,10 +86,13 @@ class _RoleClient(LlmClient):
         super().__init__(model_id, timeout_s=settings.get("timeout", 120),
                          max_retries=settings.get("retries", 2))
         self.role_prompt = str(settings.get("prompt", "")).strip()
+        self.production_brief = ""
         self.role_temperature = settings.get("temperature")
         self.model_parameters = {key: settings[key] for key in ("maxTokens", "reasoningEffort") if key in settings}
 
     def chat(self, prompt: str, **options: Any):
+        if self.production_brief:
+            prompt += "\n【制作数据】" + self.production_brief
         if self.role_prompt:
             prompt += "\n\n本职业本次追加要求（遵循上面的输出结构与审查要求）：\n" + self.role_prompt
         if self.role_temperature is not None:

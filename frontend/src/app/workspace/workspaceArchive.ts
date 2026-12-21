@@ -4,6 +4,7 @@ import { readProjects, type SeriesProject } from "./projects";
 type BoardArchive = { plan?: object; layout?: object; sessionId?: string };
 type Archive = { version: 1; projects: SeriesProject[]; boards: Record<string, BoardArchive> };
 const idPattern = /^[A-Za-z0-9_-]{1,72}$/;
+const episodeCodePattern = /^[\p{L}\p{N}_-]{1,32}$/u;
 const scratchBoard = "workspace-empty";
 export const archiveSizeLimit = 12 * 1024 * 1024;
 
@@ -46,14 +47,32 @@ function parseArchive(text: string): Archive {
   const boardIds = new Set([scratchBoard]);
   for (const project of raw.projects) {
     if (!item(project) || !Array.isArray(project.episodes) || projectIds.has(project.id) ||
-        (project.style !== undefined && typeof project.style !== "string")) {
+        (project.style !== undefined && typeof project.style !== "string") ||
+        (project.workspaceRoot !== undefined && typeof project.workspaceRoot !== "string") ||
+        (project.workspaceLayout !== undefined && project.workspaceLayout !== "work")) {
       throw new Error("备份内有无效或重复的项目。");
     }
     projectIds.add(project.id);
+    const seasons = new Set<string>();
+    if (project.seasons !== undefined) {
+      if (!Array.isArray(project.seasons) || !project.seasons.length) throw new Error("作品缺少季信息。");
+      for (const season of project.seasons) {
+        if (!item(season) || !/^S\d{2,8}$/.test(season.id) || seasons.has(season.id))
+          throw new Error("备份内有无效或重复的季。");
+        seasons.add(season.id);
+      }
+      if (!seasons.has("S01")) throw new Error("作品缺少第一季。");
+    }
+    const codes = new Set<string>();
     for (const episode of project.episodes) {
-      if (!object(episode) || typeof episode.code !== "string" || !idPattern.test(episode.code) ||
+      if (!object(episode) || typeof episode.code !== "string" ||
+          (!episodeCodePattern.test(episode.code) && !idPattern.test(episode.code)) ||
           !item(episode) || boardIds.has(episode.id)) throw new Error("备份内有无效或重复的分集。");
       boardIds.add(episode.id);
+      const season = episode.seasonId ?? "S01";
+      if (typeof season !== "string" || (season !== "S01" && (!seasons.has(season) || !episode.code.startsWith(season + "-"))) ||
+          codes.has(episode.code.toLowerCase())) throw new Error("备份内的集号重复或所属季无效。");
+      codes.add(episode.code.toLowerCase());
     }
   }
   for (const [id, board] of Object.entries(raw.boards)) {

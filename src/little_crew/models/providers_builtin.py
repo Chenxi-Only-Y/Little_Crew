@@ -27,14 +27,30 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 
+# 88API documents generate_audio for these exact Seedance routes. Do not infer
+# support from a display name or apply it to identically named third-party routes.
+API_88_AUDIO_MODELS = frozenset({
+    "doubao-seedance-2.0", "doubao-seedance-2.0-fast",
+    "doubao-seedance-2.0-mini", "doubao-seedance-2.5",
+})
+
+
 def api_88_origin(base_url: str) -> str | None:
-    url = urlsplit(base_url)
+    try:
+        url = urlsplit(base_url)
+    except ValueError:
+        return None
     if (url.scheme != "https" or url.path.rstrip("/") not in ("", "/v1")
             or url.query or url.fragment):
         return None
-    if url.netloc in {"88api.ai", "www.88api.ai", "api.88api.ai"}:
+    host = url.netloc.lower()
+    if host in {"88api.net", "www.88api.net", "api.88api.net"}:
+        return "https://api.88api.net"
+    if host == "us.88api.net":
+        return "https://us.88api.net"
+    if host in {"88api.ai", "www.88api.ai", "api.88api.ai"}:
         return "https://api.88api.ai"
-    if url.netloc == "us.88api.ai":
+    if host == "us.88api.ai":
         return "https://us.88api.ai"
     return None
 
@@ -437,3 +453,27 @@ _DISPLAY_NAMES = {
 for _vid, _display in _DISPLAY_NAMES.items():
     if _vid in VENDORS:
         VENDORS[_vid] = _replace(VENDORS[_vid], display_name=_display)
+
+
+# Keep compatible endpoints and their existing secret bindings unchanged.
+from little_crew.models.native_protocols import FAMILIES
+
+for _wire, _family in FAMILIES.items():
+    _vid = _wire.replace(".", "-")
+    PROTOCOLS[_wire] = dict(path="", body="", response="", artifact="", task="")
+    _key = _vid.upper().replace("-", "_") + "_API_KEY"
+    VENDORS[_vid] = Vendor(
+        id=_vid, display_name=_family.label + " · 原生", base_url=_family.base,
+        protocol=_wire, key_env=_key, notes=_family.note,
+        model_type=_family.tasks[0].split(".")[0],
+    )
+
+# Model IDs come from the connected account or the user's explicit selection.
+for _vid, _label, _base in (
+    ("hunyuan", "腾讯混元", "https://api.hunyuan.cloud.tencent.com/v1"),
+    ("stepfun", "阶跃星辰", "https://api.stepfun.com/v1"),
+    ("baichuan", "百川智能", "https://api.baichuan-ai.com/v1"),
+    ("nvidia-nim", "NVIDIA NIM", "https://integrate.api.nvidia.com/v1"),
+    ("cohere-compat", "Cohere · OpenAI 兼容", "https://api.cohere.ai/compatibility/v1"),
+):
+    VENDORS[_vid] = Vendor(_vid, _label, _base, "openai.chat", _vid.upper().replace("-", "_") + "_API_KEY")

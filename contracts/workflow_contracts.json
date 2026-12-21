@@ -23,6 +23,9 @@
     }
   },
   "screenwriter": {
+    "title": "编剧",
+    "department": "编剧组",
+    "summary": "根据原文和创作要求编写剧本，按审读意见修订。",
     "capability": "script.draft",
     "required": [],
     "optional": [
@@ -53,6 +56,9 @@
     "summary": "检查草稿的剧情结构和文风，汇总成一份策划意见交给编剧定稿。"
   },
   "production_designer": {
+    "title": "美术指导",
+    "department": "美术组",
+    "summary": "确定整部作品的画风、材质、配色和光影基调。",
     "capability": "art.direction",
     "required": [
       "script.final"
@@ -66,6 +72,9 @@
     "model": true
   },
   "scene_designer": {
+    "title": "场景设计师",
+    "department": "美术组",
+    "summary": "建立各场的空间结构与陈设，维护场景参考图。",
     "capability": "scene.design",
     "required": [
       "script.final"
@@ -86,6 +95,9 @@
     }
   },
   "character_designer": {
+    "title": "角色设计师",
+    "department": "美术组",
+    "summary": "制定角色外形、服饰与身份特征，制作定妆参考图。",
     "capability": "character.design",
     "required": [
       "script.final"
@@ -116,6 +128,9 @@
     "outputs": ["prop.image"]
   },
   "storyboard_artist": {
+    "title": "分镜师",
+    "department": "摄影组",
+    "summary": "按场次拆镜，安排景别、动作、机位和镜头时长。",
     "capability": "shot.list",
     "required": [
       "script.final"
@@ -130,21 +145,13 @@
     ],
     "outputs": [
       "shot.list",
-      "shot.breakdown",
-      "previs.layouts"
+      "shot.breakdown"
     ],
     "model": true,
-    "many": ["character.anchor_set"],
-    "scene": true,
-    "variants": {
-      "previs.layouts": {
-        "required": [
-          "shot.list"
-        ],
-        "optional": ["scene.image"],
-        "many": ["scene.image"]
-      }
-    }
+    "many": [
+      "character.anchor_set"
+    ],
+    "scene": true
   },
   "first_frame_designer": {
     "capability": "shot.first_frame",
@@ -173,6 +180,9 @@
     "summary": "从本集镜头表选取一镜，生成或采用该镜的首帧。"
   },
   "gaffer": {
+    "title": "灯光师",
+    "department": "摄影组",
+    "summary": "设计每场的主光、辅光、色温和明暗关系。",
     "capability": "lighting.plan",
     "required": [
       "scene.library"
@@ -187,50 +197,28 @@
     "model": true
   },
   "camera_operator": {
+    "title": "摄影师",
+    "department": "摄影组",
+    "summary": "根据分镜、取材方式与运镜要求制作视频片段。",
     "capability": "shot.video",
-    "required": [
-      "shot.image"
-    ],
+    "required": [],
     "optional": [
+      "shot.image",
       "shot.list",
-      "previs.layouts"
+      "previs.layouts",
+      "character.anchor_set",
+      "scene.image",
+      "prop.image"
     ],
+    "many": ["character.anchor_set", "prop.image"],
     "outputs": [
       "shot.video"
     ]
   },
-  "audio_engineer": {
-    "capability": "shot.voice",
-    "required": [
-      "script.final"
-    ],
-    "optional": [],
-    "outputs": [
-      "shot.voice",
-      "shot.music"
-    ],
-    "title": "音频师",
-    "department": "录音组",
-    "summary": "整理台词与配音时间，并按情绪和镜头节奏配乐。",
-    "variants": {
-      "shot.voice": {
-        "required": [
-          "script.final"
-        ],
-        "optional": [],
-        "any": [
-          "script.final"
-        ]
-      },
-      "shot.music": {
-        "required": [
-          "shot.list"
-        ],
-        "optional": []
-      }
-    }
-  },
   "post_production": {
+    "title": "后期统筹",
+    "department": "剪辑组",
+    "summary": "规划转场、字幕、音轨、特效和成片节奏。",
     "capability": "post.plan",
     "required": [
       "shot.list",
@@ -241,39 +229,18 @@
       "review.verdict"
     ],
     "outputs": [
-      "episode.master",
-      "post.plan",
-      "cover.image"
+      "post.plan"
     ],
     "variants": {
-      "post.plan": {"model": true},
-      "episode.master": {
-        "required": [
-          "shot.video"
-        ],
-        "optional": [
-          "shot.music",
-          "shot.voice",
-          "post.plan",
-          "review.precompose",
-          "review.verdict"
-        ],
-        "many": [
-          "shot.video"
-        ]
-      },
-      "cover.image": {
-        "required": [
-          "shot.image"
-        ],
-        "optional": [],
-        "many": [
-          "shot.image"
-        ]
+      "post.plan": {
+        "model": true
       }
     }
   },
   "compliance_officer": {
+    "title": "版权与合规",
+    "department": "制片组",
+    "summary": "核对素材授权、内容合规与署名要求。",
     "capability": "compliance.check",
     "required": [
       "episode.master"
@@ -289,6 +256,9 @@
     ]
   },
   "review_board": {
+    "title": "审片",
+    "department": "审片组",
+    "summary": "独立审查成片，标明需要修改的位置和依据。",
     "capability": "review.board",
     "required": [],
     "optional": [
@@ -299,36 +269,147 @@
       "continuity.report"
     ],
     "outputs": [
-      "review.precompose",
-      "review.verdict",
-      "continuity.report"
+      "review.verdict"
     ],
     "many": [
       "shot.image",
       "shot.video"
     ],
+    "model": true
+  },
+  "previs": {
+    "title": "白模预演师",
+    "department": "摄影组",
+    "summary": "使用白模验证人物站位、遮挡、空间和机位。",
+    "capability": "previs.layouts",
+    "required": [
+      "shot.list"
+    ],
+    "optional": [
+      "scene.image"
+    ],
+    "outputs": [
+      "previs.layouts"
+    ],
     "model": true,
-    "variants": {
-      "review.precompose": {
-        "required": ["shot.video"],
-        "optional": ["shot.list", "shot.image", "continuity.report"]
-      },
-      "continuity.report": {
-        "required": [
-          "shot.image"
-        ],
-        "optional": [
-          "character.sheet",
-          "character.anchor_set",
-          "shot.list",
-          "shot.video"
-        ],
-        "many": [
-          "shot.image",
-          "shot.video",
-          "character.anchor_set"
-        ]
-      }
-    }
+    "many": [
+      "scene.image"
+    ]
+  },
+  "cover_designer": {
+    "title": "封面设计师",
+    "department": "审片组",
+    "summary": "从成片选帧或按美术方案制作封面。",
+    "capability": "cover.select",
+    "required": [
+      "shot.image"
+    ],
+    "optional": [],
+    "outputs": [
+      "cover.image"
+    ],
+    "many": [
+      "shot.image"
+    ]
+  },
+  "film_editor": {
+    "title": "剪辑师",
+    "department": "剪辑组",
+    "summary": "组织时间线，剪辑镜头并对齐配音、字幕与配乐。",
+    "capability": "episode.master",
+    "required": [
+      "shot.video"
+    ],
+    "optional": [
+      "shot.music",
+      "shot.voice",
+      "post.plan",
+      "review.precompose",
+      "review.verdict"
+    ],
+    "outputs": [
+      "episode.master"
+    ],
+    "many": [
+      "shot.video"
+    ]
+  },
+  "continuity_supervisor": {
+    "title": "场记",
+    "department": "美术组",
+    "summary": "核对镜头衔接、人物状态和道具位置，记录返工依据。",
+    "capability": "continuity.check",
+    "required": [],
+    "optional": [
+      "shot.image",
+      "character.sheet",
+      "character.anchor_set",
+      "shot.list",
+      "shot.video"
+    ],
+    "outputs": [
+      "continuity.report"
+    ],
+    "many": [
+      "shot.image",
+      "shot.video",
+      "character.anchor_set"
+    ],
+    "model": true,
+    "any": [
+      "shot.image",
+      "shot.video"
+    ]
+  },
+  "technical_reviewer": {
+    "title": "合成前检查员",
+    "department": "审片组",
+    "summary": "合成前核对镜头、媒体完整性和技术指标。",
+    "capability": "review.precompose",
+    "required": [
+      "shot.video"
+    ],
+    "optional": [
+      "shot.list",
+      "shot.image",
+      "continuity.report"
+    ],
+    "outputs": [
+      "review.precompose"
+    ],
+    "many": [
+      "shot.image",
+      "shot.video"
+    ],
+    "model": true
+  },
+  "dialogue_editor": {
+    "title": "对白剪辑师",
+    "department": "录音组",
+    "summary": "整理对白断句、语速和停顿，输出对白音轨。",
+    "capability": "shot.voice",
+    "required": [
+      "script.final"
+    ],
+    "optional": [],
+    "outputs": [
+      "shot.voice"
+    ],
+    "any": [
+      "script.final"
+    ]
+  },
+  "composer": {
+    "title": "作曲师",
+    "department": "录音组",
+    "summary": "按情绪和节奏设计配乐并输出音乐轨。",
+    "capability": "shot.music",
+    "required": [
+      "shot.list"
+    ],
+    "optional": [],
+    "outputs": [
+      "shot.music"
+    ]
   }
 }

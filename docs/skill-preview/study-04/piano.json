@@ -1,0 +1,558 @@
+{
+  "title": "半边琴凳",
+  "episodeId": "E01",
+  "premise": "成年姐弟曾一起练琴。一次争执后，弟弟带着琴谱回来。",
+  "seconds": 60,
+  "continuity": [
+    {"from": "K02", "into": "K03", "kind": "跳时", "carry": "另一天，方宁独坐左侧，琴凳右侧空着。", "keep": ["琴凳后侧", "窗户在画左"]},
+    {"from": "K05", "into": "K06", "kind": "连续", "carry": "方宁坐在琴凳正中，脚步来自画右的门外。", "keep": ["琴凳正中", "门外脚步"]},
+    {"from": "K08", "into": "K09", "kind": "连续", "carry": "方宁坐正中，谱在架上。方远站在右侧，右手勾着右肩包带，目光朝左下。", "keep": ["谱在架上", "正中", "右肩包带", "左下方"]}
+  ],
+  "plan": {
+    "tone": "克制的日常戏，窗始终在琴的左边。",
+    "pacing": "先让人学会两低一高，第二场缺拍，第三场等人表态，结尾把时间还给两人的合奏。",
+    "motifs": [
+      "琴凳右半边的位置",
+      "两个低音之后的一个高音"
+    ],
+    "scenes": [
+      {
+        "sceneId": "S01",
+        "role": "铺垫",
+        "priority": 3,
+        "avgTarget": "中性",
+        "focus": "姐弟各坐半边。姐姐的两个低音后，弟弟接一个高音。",
+        "shotBudget": 2,
+        "sceneSeconds": 12,
+        "allowLong": false
+      },
+      {
+        "sceneId": "S02",
+        "role": "过场",
+        "priority": 2,
+        "avgTarget": "偏短",
+        "focus": "高音没有来，姐姐挪到正中。",
+        "shotBudget": 3,
+        "sceneSeconds": 13,
+        "allowLong": false
+      },
+      {
+        "sceneId": "S03",
+        "role": "高潮",
+        "priority": 5,
+        "avgTarget": "中性",
+        "focus": "弟弟进来还谱，说完仍站在琴凳右边。",
+        "shotBudget": 3,
+        "sceneSeconds": 16,
+        "allowLong": false
+      },
+      {
+        "sceneId": "S04",
+        "role": "抒情",
+        "priority": 4,
+        "avgTarget": "偏长",
+        "focus": "姐姐向画左挪开。弟弟看见空位，坐下，接上开场的高音。",
+        "shotBudget": 3,
+        "sceneSeconds": 19,
+        "allowLong": true
+      }
+    ]
+  },
+  "notes": [
+    {
+      "sceneId": "S01",
+      "title": "从前的默契",
+      "world": "午后，镜头背向门口，面向钢琴。窗在左，门在右。",
+      "question": "谁给出信号，谁接住？",
+      "choice": "让观众学会这段节奏。"
+    },
+    {
+      "sceneId": "S02",
+      "title": "少了一个人",
+      "world": "另一天，窗外转阴。保持空间和琴凳不变。",
+      "question": "高音没响时，姐姐在等谁？",
+      "choice": "三次短切让等待落空。"
+    },
+    {
+      "sceneId": "S03",
+      "title": "还谱",
+      "world": "接上场。弟弟的谱从左手落到谱架，背包一直在右肩。",
+      "question": "他说完为何还不离开？",
+      "choice": "先跟进门的人，再看没有回应的姐姐。"
+    },
+    {
+      "sceneId": "S04",
+      "title": "让出半边",
+      "world": "同一时间，沿用阴天窗光。让暖色来自两个人衣袖靠近。",
+      "question": "哪一个动作让人相信邀约成立？",
+      "choice": "留住移座、决定、回应。不给解释性对白。"
+    }
+  ],
+  "shots": [
+    {
+      "ref": "K01",
+      "title": "两人并坐",
+      "change": "建立",
+      "shot": {
+        "sceneId": "S01",
+        "durationSec": 7,
+        "characters": [
+          "方宁",
+          "方远"
+        ],
+        "transition": "cut",
+        "cutOnAction": false,
+        "shotSize": "two_shot",
+        "cameraMovement": "static",
+        "cameraAngle": "eye_level",
+        "lensMm": 35,
+        "motionAmplitude": "small",
+        "action": "sit",
+        "description": "琴房里，方宁坐在长琴凳左边，方远坐右边，两人背对镜头面向钢琴。机位在琴凳后侧，窗户在画左。",
+        "direction": {
+          "startState": "两人各坐半边，手停在键上。",
+          "beats": [
+            {
+              "startSec": 0,
+              "endSec": 4,
+              "action": "方宁在左侧按下两个低音",
+              "sound": "两声短促的低音"
+            },
+            {
+              "startSec": 4,
+              "endSec": 7,
+              "action": "方远的右手在高音区接下一音，方宁随之偏头",
+              "sound": "一个清楚的高音"
+            }
+          ],
+          "endState": "两人坐着，方宁偏头，方远右手按住琴键。",
+          "cutReason": "听清应答后再看动作。",
+          "continuesPrevious": false
+        }
+      }
+    },
+    {
+      "ref": "K02",
+      "title": "四手",
+      "change": "巩固",
+      "shot": {
+        "sceneId": "S01",
+        "durationSec": 5,
+        "characters": [
+          "方宁",
+          "方远"
+        ],
+        "transition": "cut",
+        "cutOnAction": false,
+        "shotSize": "insert",
+        "cameraMovement": "static",
+        "cameraAngle": "eye_level",
+        "lensMm": 65,
+        "motionAmplitude": "small",
+        "action": "sit",
+        "description": "从琴凳后方越肩看两人手和琴键，方远的右手还压着高音键。",
+        "direction": {
+          "startState": "方远右手按住高音键，方宁的手在左。",
+          "beats": [
+            {
+              "startSec": 0,
+              "endSec": 2,
+              "action": "方远松键，方宁再弹两下",
+              "sound": "两个低音"
+            },
+            {
+              "startSec": 2,
+              "endSec": 5,
+              "action": "方远右手接上，双手同时抬离琴键",
+              "sound": "高音和尾响"
+            }
+          ],
+          "endState": "四手离开琴键。",
+          "cutReason": "待音尾消失，跳到另一天。",
+          "continuesPrevious": true
+        }
+      }
+    },
+    {
+      "ref": "K03",
+      "title": "空位",
+      "change": "缺拍",
+      "shot": {
+        "sceneId": "S02",
+        "durationSec": 4,
+        "characters": [
+          "方宁"
+        ],
+        "transition": "cut",
+        "cutOnAction": false,
+        "shotSize": "full",
+        "cameraMovement": "static",
+        "cameraAngle": "eye_level",
+        "lensMm": 35,
+        "motionAmplitude": "small",
+        "action": "sit",
+        "description": "阴天琴房，琴凳后侧固定构图，方宁坐在左侧，右侧空着，窗户在画左。",
+        "direction": {
+          "startState": "琴凳右侧空着，方宁抬手。",
+          "beats": [
+            {
+              "startSec": 0,
+              "endSec": 2,
+              "action": "方宁照旧敲两下",
+              "sound": "两个相同的低音"
+            },
+            {
+              "startSec": 2,
+              "endSec": 4,
+              "action": "右侧没有人，方宁的手悬在半空",
+              "sound": "只剩窗外雨声"
+            }
+          ],
+          "endState": "她的手悬着，右侧仍空。",
+          "cutReason": "在该听见高音的位置，切向无人弹的琴键。",
+          "continuesPrevious": false
+        }
+      }
+    },
+    {
+      "ref": "K04",
+      "title": "没有回答",
+      "change": "落空",
+      "shot": {
+        "sceneId": "S02",
+        "durationSec": 4,
+        "characters": [
+          "方宁"
+        ],
+        "transition": "cut",
+        "cutOnAction": false,
+        "shotSize": "insert",
+        "cameraMovement": "static",
+        "cameraAngle": "eye_level",
+        "lensMm": 65,
+        "motionAmplitude": "small",
+        "action": "sit",
+        "description": "琴键右段，左缘是方宁停在键上方的手。",
+        "direction": {
+          "startState": "手悬着，右侧琴键无人触碰。",
+          "beats": [
+            {
+              "startSec": 0,
+              "endSec": 2,
+              "action": "右侧琴键仍静止",
+              "sound": "雨声持续"
+            },
+            {
+              "startSec": 2,
+              "endSec": 4,
+              "action": "方宁把手收回膝上，手从画面左缘退出"
+            }
+          ],
+          "endState": "手已离开琴键。",
+          "cutReason": "手离开后回到琴凳。",
+          "continuesPrevious": true
+        }
+      }
+    },
+    {
+      "ref": "K05",
+      "title": "占住正中",
+      "change": "封闭",
+      "shot": {
+        "sceneId": "S02",
+        "durationSec": 5,
+        "characters": [
+          "方宁"
+        ],
+        "transition": "cut",
+        "cutOnAction": false,
+        "shotSize": "full",
+        "cameraMovement": "static",
+        "cameraAngle": "eye_level",
+        "lensMm": 35,
+        "motionAmplitude": "small",
+        "action": "sit",
+        "description": "后侧可见琴凳全长，方宁坐在左端，手已经放下。",
+        "direction": {
+          "startState": "方宁坐左端，手放在膝上。",
+          "beats": [
+            {
+              "startSec": 0,
+              "endSec": 3,
+              "action": "方宁挪到琴凳正中",
+              "sound": "凳脚轻响"
+            },
+            {
+              "startSec": 3,
+              "endSec": 5,
+              "action": "她停稳，身后右边传来脚步",
+              "sound": "门外脚步由远及近"
+            }
+          ],
+          "endState": "方宁坐在琴凳正中。",
+          "cutReason": "先给声音再交代来人。",
+          "continuesPrevious": true
+        }
+      }
+    },
+    {
+      "ref": "K06",
+      "title": "来人",
+      "change": "靠近",
+      "shot": {
+        "sceneId": "S03",
+        "durationSec": 5,
+        "characters": [
+          "方远"
+        ],
+        "transition": "cut",
+        "cutOnAction": false,
+        "shotSize": "medium_full",
+        "cameraMovement": "truck_left",
+        "cameraAngle": "eye_level",
+        "lensMm": 35,
+        "motionAmplitude": "small",
+        "action": "walk",
+        "description": "琴房右侧门口，方远跨过门槛，右手勾住右肩包带，左手拿着合起的琴谱。",
+        "direction": {
+          "startState": "方远从右侧进入，左手持谱。",
+          "beats": [
+            {
+              "startSec": 0,
+              "endSec": 2,
+              "action": "他一进门就向画左走，目光落在钢琴上",
+              "sound": "脚步越过门槛"
+            },
+            {
+              "startSec": 2,
+              "endSec": 5,
+              "action": "方远继续向左，停在琴凳右端旁，背包留在右肩",
+              "sound": "两步脚步声"
+            }
+          ],
+          "endState": "方远站在琴凳右侧，左手持谱，右手勾着包带。",
+          "cutReason": "跟到琴边即停，交代姐弟站坐差。",
+          "continuesPrevious": true
+        }
+      }
+    },
+    {
+      "ref": "K07",
+      "title": "一句话",
+      "change": "试探",
+      "shot": {
+        "sceneId": "S03",
+        "durationSec": 5,
+        "characters": [
+          "方宁",
+          "方远"
+        ],
+        "transition": "cut",
+        "cutOnAction": false,
+        "shotSize": "two_shot",
+        "cameraMovement": "static",
+        "cameraAngle": "eye_level",
+        "lensMm": 35,
+        "motionAmplitude": "small",
+        "action": "stand",
+        "description": "琴凳后侧，方宁坐在正中，方远站在右侧，左手拿谱。",
+        "direction": {
+          "startState": "方远在右边站定，方宁仍坐正中。",
+          "beats": [
+            {
+              "startSec": 0,
+              "endSec": 2,
+              "action": "方远举起左手的谱",
+              "speaker": "方远",
+              "line": "我来还谱。"
+            },
+            {
+              "startSec": 2,
+              "endSec": 5,
+              "action": "方远左手将合起的琴谱放上谱架，左手收回",
+              "sound": "纸边碰到木架"
+            }
+          ],
+          "endState": "谱在架上，方远左手已空，右手勾着背包带。",
+          "cutReason": "留住放下琴谱的声音。",
+          "continuesPrevious": true
+        }
+      }
+    },
+    {
+      "ref": "K08",
+      "title": "还站着",
+      "change": "迟疑",
+      "shot": {
+        "sceneId": "S03",
+        "durationSec": 6,
+        "characters": [
+          "方远"
+        ],
+        "transition": "cut",
+        "cutOnAction": false,
+        "shotSize": "medium_close",
+        "cameraMovement": "push_in",
+        "cameraAngle": "eye_level",
+        "lensMm": 55,
+        "motionAmplitude": "small",
+        "action": "stand",
+        "description": "在琴凳右侧拍方远的侧脸和右肩背包带，他朝画左下方看。",
+        "direction": {
+          "startState": "方远仍站着，右手勾着背包带。",
+          "beats": [
+            {
+              "startSec": 0,
+              "endSec": 3,
+              "action": "他朝门的方向侧了侧头",
+              "sound": "窗外雨声"
+            },
+            {
+              "startSec": 3,
+              "endSec": 6,
+              "action": "右手收紧背包带，目光又落向画左下方"
+            }
+          ],
+          "endState": "方远站在凳边，右手勾着右肩包带，望向左下方。",
+          "cutReason": "等他把视线交回去，才看姐姐。",
+          "continuesPrevious": true
+        }
+      }
+    },
+    {
+      "ref": "K09",
+      "title": "让出半边",
+      "change": "邀请",
+      "shot": {
+        "sceneId": "S04",
+        "durationSec": 6,
+        "characters": [
+          "方宁",
+          "方远"
+        ],
+        "transition": "cut",
+        "cutOnAction": false,
+        "shotSize": "full",
+        "cameraMovement": "static",
+        "cameraAngle": "eye_level",
+        "lensMm": 35,
+        "motionAmplitude": "small",
+        "action": "sit",
+        "description": "从琴凳后侧看，方宁坐在琴凳中央，方远站在右边，右手勾着包带，琴谱已经在架上。",
+        "direction": {
+          "startState": "方宁仍坐正中，琴谱在架上。方远站在凳边，右手勾着右肩包带，望向左下方。",
+          "beats": [
+            {
+              "startSec": 0,
+              "endSec": 2,
+              "action": "方宁看着谱架，两人都没动",
+              "sound": "窗外雨声"
+            },
+            {
+              "startSec": 2,
+              "endSec": 4,
+              "action": "她往画左挪开半个身位，露出右侧一段凳面",
+              "sound": "凳脚轻响"
+            },
+            {
+              "startSec": 4,
+              "endSec": 6,
+              "action": "她望着琴键，留出的位置没有人坐"
+            }
+          ],
+          "endState": "方宁坐左侧，右侧空出，方远还站着。",
+          "cutReason": "空位出现后才给弟弟的反应。",
+          "continuesPrevious": true
+        }
+      }
+    },
+    {
+      "ref": "K10",
+      "title": "放下背包",
+      "change": "决定",
+      "shot": {
+        "sceneId": "S04",
+        "durationSec": 5,
+        "characters": [
+          "方远"
+        ],
+        "transition": "cut",
+        "cutOnAction": false,
+        "shotSize": "full",
+        "cameraMovement": "tilt_down",
+        "cameraAngle": "eye_level",
+        "lensMm": 45,
+        "motionAmplitude": "small",
+        "action": "stand",
+        "description": "方远站在琴凳右端旁，右手仍勾住右肩背包带，右侧凳面空着。",
+        "direction": {
+          "startState": "方远低头望向空出来的凳面。",
+          "beats": [
+            {
+              "startSec": 0,
+              "endSec": 2,
+              "action": "他用右手把背包带从右肩滑下，握在手中"
+            },
+            {
+              "startSec": 2,
+              "endSec": 5,
+              "action": "他用右手将背包放在琴凳右侧的地上，松开手",
+              "sound": "背包轻轻落地"
+            }
+          ],
+          "endState": "背包落在琴凳右侧地上，方远仍站在右边。",
+          "cutReason": "从放下的背包回到原构图。",
+          "continuesPrevious": true
+        }
+      }
+    },
+    {
+      "ref": "K11",
+      "title": "接回一拍",
+      "change": "回应",
+      "shot": {
+        "sceneId": "S04",
+        "durationSec": 8,
+        "characters": [
+          "方宁",
+          "方远"
+        ],
+        "transition": "cut",
+        "cutOnAction": false,
+        "shotSize": "two_shot",
+        "cameraMovement": "static",
+        "cameraAngle": "eye_level",
+        "lensMm": 35,
+        "motionAmplitude": "small",
+        "action": "sit_down",
+        "description": "琴凳后侧双人构图，方宁已在左端，方远在右侧准备坐下，谱在架上，背包在右侧地面。",
+        "direction": {
+          "startState": "方宁坐左侧，方远在空位旁站着。",
+          "beats": [
+            {
+              "startSec": 0,
+              "endSec": 3,
+              "action": "方远坐到右侧，手放到琴键上",
+              "sound": "琴凳微响"
+            },
+            {
+              "startSec": 3,
+              "endSec": 5,
+              "action": "方宁按下两个低音，手停住",
+              "sound": "两个低音"
+            },
+            {
+              "startSec": 5,
+              "endSec": 8,
+              "action": "方远右手接上一个高音，两个人都没有回头",
+              "sound": "一个清楚的高音，留住尾响"
+            }
+          ],
+          "endState": "两人各坐半边，面向钢琴。",
+          "cutReason": "让高音自己结束这一集。",
+          "continuesPrevious": true
+        }
+      }
+    }
+  ]
+}

@@ -1,5 +1,5 @@
 .previs-page {
-  --previs-gutter: clamp(6px, 1vw, 14px);
+  --previs-gutter: var(--lc-workspace-inset);
   --previs-tool-size: clamp(22px, calc((100dvh - var(--workspace-tools-top) - var(--lc-nav-height) - 66px) / 10), 36px);
   --previs-offset: 62px;
   position: relative;
@@ -7,8 +7,8 @@
   flex-direction: column;
   height: 100dvh;
   overflow: hidden;
-  padding: calc(var(--workspace-tools-top) + var(--lc-nav-height) + 9px) var(--previs-gutter) var(--previs-gutter);
-  background: var(--lc-obsidian);
+  padding: calc(var(--workspace-tools-top) + var(--lc-nav-height) + 16px) var(--previs-gutter) var(--previs-gutter);
+  background: transparent;
   color: var(--lc-color-text);
 }
 .previs-content {
@@ -29,8 +29,8 @@
   white-space: nowrap;
 }
 .previs-node-control { width: min(100%, 315px); }
-.previs-shot-control { max-width: 295px; }
-.previs-shot-control select { flex: 1; text-overflow: ellipsis; }
+.previs-shot-control { max-width: 295px; justify-self: start; }
+.previs-shot-control select { text-overflow: ellipsis; }
 .previs-page :is(input[type="number"], input[type="text"], select) {
   width: 100%;
   min-width: 0;
@@ -57,7 +57,7 @@
   text-align: center;
 }
 .previs-page-empty :is(h2, p), .previs-page-error { margin: 0; }
-.previs-page-empty h2 { font-size: 19px; }
+.previs-page-empty h2 { font-size: 18px; }
 .previs-page-empty p { color: var(--lc-color-muted); font-size: 13px; }
 .previs-page-empty > svg { color: var(--lc-color-focus); }
 .previs-editor { position: relative; flex: 1; min-width: 0; min-height: 0; }
@@ -67,25 +67,22 @@
   grid-template-columns: minmax(120px, 1fr) auto minmax(max-content, 1fr);
   align-items: center;
   gap: 8px 14px;
-  padding: 8px 11px;
-  border-radius: 12px;
-  border: 0;
-  background: var(--lc-obsidian-panel);
-  box-shadow: none;
+  padding: 0; pointer-events: none;
 }
+.previs-topbar > * { pointer-events: auto; }
 .previs-header-actions { justify-self: end; display: flex; align-items: center; gap: 6px; }
 .previs-header-actions .button { border-radius: 8px; white-space: nowrap; }
 .previs-live .previs-topbar { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-.previs-live-progress { display: grid; justify-self: end; gap: 6px; width: min(100%, 245px); }
+.previs-live-progress { display: grid; justify-self: end; gap: 8px; width: min(100%, 248px); }
 .previs-live-progress progress { width: 100%; height: 4px; accent-color: var(--lc-color-focus); }
-.previs-live-status { margin: 0; color: #bce8e2; font-size: 12px; font-variant-numeric: tabular-nums; }
+.previs-live-status { margin: 0; color: var(--lc-color-text); font-size: 12px; font-variant-numeric: tabular-nums; }
 .previs-stage {
   position: absolute;
   inset: 0;
   display: grid;
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   overflow: hidden;
-  background: var(--lc-obsidian);
+  background: transparent;
 }
 .previs-scene-stage, .previs-result { display: grid; min-width: 0; min-height: 0; }
 .previs-scene-stage[hidden] { display: none; }
@@ -131,13 +128,13 @@
 .previs-viewport canvas[data-tool="r"], .previs-viewport canvas[data-tool="s"] { cursor: crosshair; }
 .previs-viewport-toolbar {
   position: absolute; z-index: 5; top: 50%; left: 11px; transform: translateY(-50%);
-  display: grid; gap: 2px; width: var(--previs-tool-size);
+  display: grid; gap: 2px; width: max-content; padding: 5px;
 }
 .previs-tool-actions { display: grid; gap: 2px; margin-top: 7px; }
 .previs-tool-button.button {
   position: relative; display: grid; place-items: center;
   width: var(--previs-tool-size); height: var(--previs-tool-size); min-width: 0; min-height: 0;
-  padding: 0; border-radius: 7px; background: transparent;
+  padding: 0; border-radius: 50%; background: transparent;
 }
 .previs-tool-button.button:hover, .previs-tool-button.button:focus-visible { background: #ffffff1a; }
 .previs-tool-button.button[aria-pressed="true"] { color: var(--lc-button-solid-ink); background: var(--lc-button-solid); }
@@ -154,15 +151,18 @@
 .previs-header-actions .button[aria-pressed="true"] { color: var(--lc-button-solid-ink); background: var(--lc-button-solid); }
 .previs-view-switch {
   position: absolute; top: 72px; right: 11px; display: flex; align-items: center; gap: 3px;
-  padding: 4px; border-radius: 10px;
-  border: 0; box-shadow: none; background: var(--lc-obsidian-panel);
+  padding: 0;
 }
 .previs-view-switch select { width: auto; min-height: 28px; }
+.previs-page :is(.previs-view-switch, .previs-shot-control) select {
+  width: auto; max-width: 100%;
+  padding: 4px 24px 4px 6px; border: 0; background: transparent var(--lc-chevron) no-repeat right 4px center;
+}
 .previs-view-switch .button { padding: 4px 7px; min-height: 28px; }
 .previs-viewport-hint {
-  position: absolute; bottom: 11px; left: 50%; transform: translateX(-50%);
-  width: max-content; max-width: calc(100% - 26px); text-align: center; padding: 5px 9px;
-  border-radius: 7px; background: #10161deb; color: var(--lc-color-muted); font-size: 11px; pointer-events: none;
+  position: absolute; bottom: 8px; left: 0;
+  width: max-content; max-width: calc(50% - 48px); padding: 4px 8px;
+  border-radius: 6px; background: var(--lc-obsidian); color: var(--lc-color-muted); font-size: 11px; pointer-events: none;
 }
 .engine-inspector.previs-input-dock {
   z-index: 6; inset-block: auto 38px; inset-inline-start: 50%;
@@ -173,7 +173,7 @@
 .previs-inspector, .previs-setup {
   position: absolute; top: 118px; right: 12px; z-index: 3;
   width: min(300px, calc(100% - var(--previs-offset) - 12px)); max-height: calc(100% - 151px); overflow: auto;
-  padding: 11px; border: 0; border-radius: 9px; background: var(--lc-obsidian-panel); box-shadow: 0 7px 21px #0005;
+  padding: 16px; border: 0; border-radius: var(--lc-radius-panel); background: var(--lc-glass-menu); backdrop-filter: var(--lc-frost);
 }
 .previs-setup { z-index: 5; display: grid; gap: 12px; width: min(450px, calc(100% - var(--previs-offset) - 12px)); }
 .previs-inspector header, .previs-setup header, .previs-reference-overlay figcaption { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -240,3 +240,19 @@
   .previs-view-switch { top: 145px; }
   .previs-inspector, .previs-setup { top: 184px; max-height: calc(100% - 205px); }
 }
+
+.previs-live-progress progress { appearance: none; background: var(--lc-slate-700); overflow: hidden; border-radius: 2px; }
+.previs-live-progress progress::-webkit-progress-bar { background: transparent; }
+.previs-live-progress progress::-webkit-progress-value { background: var(--lc-button-solid); }
+
+@media (max-width: 800px) {
+  .previs-viewport-hint { top: 8px; bottom: auto; left: 50%; transform: translateX(-50%); max-width: calc(100% - 16px); }
+}
+
+.blender-link { position:relative }
+.blender-monitor { position:absolute; z-index:10; right:0; top:calc(100% + 8px); width:min(320px,65vw);
+  display:grid; gap:10px; padding:12px; border-radius:14px; background:#1c1d21; color:#f5f5f7;
+  font-size:13px; box-shadow:0 10px 32px #0004; white-space:normal; overflow-wrap:anywhere }
+.blender-monitor > div { display:flex; align-items:center; justify-content:space-between; gap:8px }
+.blender-monitor img { width:100%; border-radius:6px }
+.blender-monitor small { color:#c1c4cc; font-size:12px; line-height:1.6 }

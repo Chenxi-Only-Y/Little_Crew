@@ -196,7 +196,6 @@ def main(argv: list[str] | None = None) -> int:
     else:
         # local-gen HTTP 通道：IR 只用来取提示词与尺寸，不编译成图
         from little_crew.models.registry import build_default_registry
-        from little_crew.models.spec import BackendKind
         _spec = build_default_registry().get("z-image-turbo")
         zbe = next(b for b in _spec.backends if b.kind is BackendKind.HTTP)
         print(f"  引擎：Z-Image-Turbo（中文原生）")
@@ -215,6 +214,20 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     # ---------- 5. 真实出图 ----------
+    from little_crew.agent import cancellation
+    from little_crew.compiler.router import route_execution
+    from little_crew.models.registry import build_default_registry
+    from little_crew.models.spec import TaskKind
+
+    try:
+        if args.engine == "sdxl":
+            spec = build_default_registry().get("sdxl-base")
+            route_execution(spec, spec.backend(BackendKind.COMFYUI), TaskKind.IMAGE_T2I)
+        else:
+            zbe = route_execution(_spec, zbe, TaskKind.IMAGE_T2I, channel="local")
+    except ValueError as exc:
+        print(exc)
+        return 1
     print("\n【5】提交并出图")
     print("-" * 78)
 
@@ -243,6 +256,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         outs = []
         for g in irs:
+            if cancellation.cancelled():
+                break
             txt = next(n for n in g["nodes"] if n["id"] == "n_prompt")["params"]["text"]
             neg = next(n for n in g["nodes"] if n["id"] == "n_neg")["params"]["text"]
             lat = next(n for n in g["nodes"] if n["id"] == "n_latent")["params"]

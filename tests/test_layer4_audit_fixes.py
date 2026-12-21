@@ -224,6 +224,19 @@ def test_checkpoint_reconcile_requires_download_before_succeeded(tmp_path):
     assert cache.lookup(ir_hash="ir1", catalog_hash="", rule_version="").hit is False
 
 
+def test_http_submission_without_remote_id_cannot_be_reissued_after_restart(tmp_path):
+    from little_crew.runtime.checkpoint import JobState, RenderCheckpoint
+
+    checkpoint = RenderCheckpoint(tmp_path)
+    assert checkpoint.claim_http_submission("shot-1", "request-hash", engine="https://fixture.invalid")
+
+    restored = RenderCheckpoint(tmp_path)
+    assert restored.get("shot-1").state is JobState.UNKNOWN
+    assert not restored.claim_http_submission("shot-1", "request-hash", engine="https://fixture.invalid")
+    assert restored.reconcile_now(None, job_ids=("shot-1",)) == {"shot-1": JobState.UNKNOWN}
+    assert restored.get("shot-1").channel_id == ""
+
+
 def test_backup_folders_tts_and_voice_safety(tmp_path):
     from little_crew.runtime import tts_sapi, voice_track, workspace_backup, workspace_folders
 

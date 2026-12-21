@@ -218,8 +218,6 @@ def _badge(agent: str, st: dict[str, Any]) -> tuple[str, str]:
         return ("ok", "已排期") if st.get("schedule") else ("idle", "未参与")
     if agent in ("compliance_officer", "review_board"):
         return ("ok", "已核") if st.get("ok") else ("idle", "未参与")
-    # 2026-11-24 职业合并：白模预演（previs）归分镜师、质检（场记）归审片，
-    # 它们不再是有独立节点的职位 —— 状态并进 storyboard_artist / review_board。
     return ("idle", "未参与")
 
 
@@ -231,8 +229,7 @@ def _artifacts_for(agent: str, workdir: Path,
     因为一行缩略图里放一段文字没有信息量。
     """
     out: list[tuple[str, Path]] = []
-    if agent == "storyboard_artist":
-        # 2026-11-24 职业合并：白模预演归分镜师 —— 它的可见产物是白模控制图。
+    if agent == "previs":
         for d in sorted((workdir / "previs").glob("*")):
             if not d.is_dir():
                 continue
@@ -251,11 +248,11 @@ def _artifacts_for(agent: str, workdir: Path,
             f = resolve_artifact(workdir, arts[0])
             if f is not None:
                 out.append((str(s.get("shotId") or ""), f))
-    elif agent == "post_production":
+    elif agent == "film_editor":
         m = workdir / "delivery" / "episode.master.mp4"
         if m.is_file():
             out.append(("成片", m))
-        # 2026-11-24 职业合并：封面归后期统筹（隐藏 provider cover_designer 产出）。
+    elif agent == "cover_designer":
         for name in ("cover.png", "cover_v1.png"):
             f = workdir / "delivery" / name
             if f.is_file():
@@ -499,8 +496,7 @@ def build_console(workdir: Path, *, editable: bool = False) -> Path:
             "arts": [{"label": lbl, "src": src}
                      for lbl, src in arts_by_agent.get(n["id"], [])],
             # 只有"一镜一图"的职位能在图上改（改的是那一镜的布局）。
-            # 2026-11-24 职业合并：白模预演归分镜师，可编辑的仍是分镜节点。
-            "canEdit": n["id"] in ("storyboard_artist", "cinematographer"),
+            "canEdit": n["id"] in ("previs", "cinematographer"),
         }
 
     ok = st.get("ok")

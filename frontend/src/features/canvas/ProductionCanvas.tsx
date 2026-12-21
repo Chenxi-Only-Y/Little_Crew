@@ -1,9 +1,11 @@
+import { consumeAsset, isAssetDrag, type DragMedia } from "./assetDrag";
 import {
   type FitViewOptions, type OnConnectEnd,
-  Background, BackgroundVariant, Handle, MarkerType, MiniMap, Position as Port, ReactFlow, ReactFlowProvider, SelectionMode,
+  Background, BackgroundVariant, Handle, MarkerType, MiniMap, Position as Port, ReactFlow, ReactFlowProvider, SelectionMode, ViewportPortal,
   useConnection, useNodesInitialized, useNodesState, useReactFlow, useUpdateNodeInternals, type Node, type NodeProps,
 } from "@xyflow/react";
-import { ArrowUpRight, Boxes, Clapperboard, Crosshair, Eye, EyeOff, FileText, Focus, Map as MapIcon, Maximize2, Minus, Pencil, Play, Plus, ImageIcon, Music, Redo2, Undo2, Waves, Video, ShieldCheck, X } from "lucide-react";
+import { ArrowUpRight, Boxes, Clapperboard, CircleAlert, Eye, EyeOff, FileText, Focus, LoaderCircle, Map as MapIcon, Maximize2, Minus, Pencil, Play, Plus, ImageIcon, Music, Redo2, Undo2, Waves, Video, ShieldCheck, X } from "lucide-react";
+import { ClipboardList } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, memo, type PointerEvent, type ReactNode } from "react";
 import { MediaPreview } from "../../shared/media/MediaPreview";
 import { Button, Modal } from "../../shared/ui/primitives";
@@ -21,6 +23,7 @@ type EngineActions = {
   onDelete?: () => void;
   onRun?: () => void;
   previsHref?: string;
+  onOpenBlender?: () => void;
   onOpenTimeline?: () => void;
 };
 
@@ -41,6 +44,8 @@ type GraphNode = Node<{
 type CanvasProps = {
   getFitPadding: () => FitViewOptions["padding"];
   board: Board;
+  crewLines?: readonly import("./CrewPanel").CrewLine[];
+  previewNodes?: ReadonlyArray<Pick<BoardItem, "id" | "title" | "position">>;
   display?: ReturnType<typeof groupWorkflow>;
   selected: string | null;
   onSelect: (id: string | null) => void;
@@ -60,11 +65,15 @@ type CanvasProps = {
   readOnly?: boolean;
   allowConnections?: boolean;
   allowLinkRemoval?: boolean;
+  onAssetDrop?: (media: DragMedia, position: Position, node?: string) => void;
   onCreateAt?: (position: Position, anchor: Position) => void;
   onMoveNode?: (id: string, position: Position) => void;
   createdNodeId?: string;
   fitRevision?: string;
   focusRequest?: { id: string };
+  onLocateIssue?: () => void;
+  onContinuity?: () => void;
+  continuityOpen?: boolean;
   pickingReference?: boolean;
   onAddDownstream?: (id: string, position: Position, anchor: Position) => void;
   emptyHint?: string;
@@ -120,6 +129,10 @@ function ProductionNodeView({ id, data, selected }: NodeProps<GraphNode>) {
   const expanded = !!detail;
   useEffect(() => { updateNodeInternals(id); }, [id, item.id, group?.members.length, shakeId, showInput, terminal, expanded, updateNodeInternals]);
   const summary = item.workflowCard;
+  const engineState = engineRunning ? "运行中" : item.status === "failed" ? "需处理"
+    : summary?.issue ? "上次失败" : item.workflowPreview
+      ?? (item.versionBadge === "待更新" ? item.versionBadge : undefined);
+  const engineIssue = !engineRunning && (item.status === "failed" || !!summary?.issue);
   const planToggle = item.toggle && <button type="button" role="switch" aria-checked={!item.skipped}
     className={"plan-toggle nodrag nopan" + (item.skipped ? " plan-toggle--off" : "")}
     title={item.toggle + (item.skipped ? " · 已跳过，点击启用" : " · 运行开关，点击关闭")}
@@ -131,20 +144,24 @@ function ProductionNodeView({ id, data, selected }: NodeProps<GraphNode>) {
     className="workflow-media-open nodrag nopan" aria-label={`完整查看${title}`} title="完整查看产物"
     onClick={event => { event.stopPropagation(); openArtifact(item.id); }}><Maximize2 size={13} /></button>;
   const previsHref = engineActions?.previsHref;
-  const textPreview = (item.engineId === "text" || item.engineId === "review") && item.status === "ready"
-    && (summary?.metric || summary?.detail);
+  const textPreview = (item.engineId === "text" || item.engineId === "review")
+    && (item.status === "ready" || !!item.document?.trim());
   const preview = item.media ? <MediaPreview key={item.media.video || item.media.image} media={item.media}
-    compact={item.kind !== "scene"} inlineControls={!!(previsHref || engineActions?.onOpenTimeline)} />
+    compact={item.kind !== "scene"} inlineControls={!!(previsHref || engineActions?.onOpenTimeline)} fitContent={!!item.engineTitle} />
     : item.workflowAudio ? <audio className="nodrag nopan" src={item.workflowAudio} controls preload="none" aria-label={title} />
     : textPreview ? <button type="button" className="engine-text-preview nodrag nopan" aria-label={`查看${title}完整产物`}
       onClick={event => { event.stopPropagation(); engineActions?.onViewDocument?.(); }}>
       {summary?.metric && <strong>{summary.metric}</strong>}
-      {summary?.detail && <span>{summary.detail}</span>}
+      <span>{summary?.detail || item.document || "查看产物"}</span>
     </button>
+    : item.engineTitle ? <div className="graph-placeholder engine-blank" aria-hidden="true">
+      <Icon size={22} />
+      {!engineState && <span>{item.artifactType ? statusLabel[item.status] : "选择产物"}</span>}
+    </div>
     : <div className={"graph-placeholder" + (item.kind === "data" && group ? " graph-placeholder--document" : "")}><Icon size={23} />
       <span>{item.upload?.name || item.workflowPreview || item.document?.slice(0, 110)
         || (item.engineTitle && !item.artifactType ? "待选产物" : statusLabel[item.status])}</span></div>;
-  const caption = item.engineTitle ? item.engineTitle + " · " + title : title + " · 双击聚焦预览";
+  const caption = item.engineTitle ? item.label + " · " + title : title + " · 双击聚焦预览";
   const downloadUrl = item.media?.video || item.media?.image || item.workflowAudio;
   const emptyEngine = item.engineTitle && item.status !== "ready" && !downloadUrl;
   const widescreen = item.engineId === "video" || item.engineId === "previs" || item.engineId === "compose";
@@ -170,7 +187,11 @@ function ProductionNodeView({ id, data, selected }: NodeProps<GraphNode>) {
         <div className="graph-card-title">
           <Icon size={14} aria-hidden="true" />
           <span className="graph-card-name" title={caption}>{item.engineTitle && !item.artifactType ? item.engineTitle : title}</span>
-          {item.engineTitle && item.versionBadge && <small className="engine-result-version" title={item.versionBadge}>{item.versionBadge}</small>}
+          {item.engineTitle && engineState && <span className="engine-node-state"
+            data-running={engineRunning || undefined} title={engineIssue ? summary?.issue || engineState : engineState}>
+            {engineRunning ? <LoaderCircle size={12} aria-hidden="true" /> : engineIssue ? <CircleAlert size={12} aria-hidden="true" /> : null}
+            {engineState}
+          </span>}
           {rename}
           {item.media && item.engineTitle && engineActions?.onViewDocument && <button type="button" className="engine-media-expand nodrag nopan"
             aria-label={`放大查看${title}`} title="放大查看产物"
@@ -182,12 +203,13 @@ function ProductionNodeView({ id, data, selected }: NodeProps<GraphNode>) {
               if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
               event.preventDefault();
               const media = item.media?.video ? event.currentTarget.closest("article")?.querySelector<HTMLElement>(previsMediaSelector) : undefined;
-              openPrevisFromCanvas(previsHref, media);
+              if (engineActions?.onOpenBlender) engineActions.onOpenBlender();
+              else openPrevisFromCanvas(previsHref, media);
             }}><ArrowUpRight size={13} /></a>}
           {!item.engineTitle && <>{planToggle}<span className={"state-dot state-dot--" + item.status} title={statusLabel[item.status]} /></>}
         </div>
         <div className="graph-frame-wrap">
-          {engineRunning && <span className="engine-run-halo" aria-hidden="true" />}
+          {engineRunning && !issue && <span className="engine-run-glow" aria-hidden="true" />}
           {groupPorts}
           {item.engineTitle && showInput && input}
           {item.engineTitle && !terminal && output}
@@ -263,9 +285,26 @@ function isCanvasBackground(target: EventTarget | null) {
     !target.closest(".react-flow__node, .react-flow__edge, .react-flow__panel");
 }
 
-function Canvas({ board, display: providedDisplay, selected, onSelect, onOpenArtifact, onRenameArtifact, selectedDetail, runningNodeId, runningNodeIds, engineActions, highlights, getFitPadding,
+function CanvasStats({ board, running }: { board: Board; running: ReadonlySet<string> }) {
+  const ready = useMemo(() => board.items.filter(node =>
+    node.status === "ready" && node.versionBadge !== "待更新" && !node.workflowCard?.issue && !running.has(node.id) && !node.skipped
+  ).length, [board.items, running]);
+  const total = board.items.length;
+  if (!total) return null;
+  return <div className="canvas-stats">
+    <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">
+      <circle cx="16" cy="16" r="13" fill="none" stroke="currentColor" opacity=".32" strokeDasharray="1 2.4" strokeWidth="3" />
+      <circle cx="16" cy="16" r="13" fill="none" stroke="currentColor" strokeWidth="2.5" pathLength="100"
+        strokeDasharray={String(100 * ready / total) + " 100"} transform="rotate(-90 16 16)" />
+    </svg>
+    <span><strong>{ready}</strong> / {total} 节点就绪</span>
+    <span className="canvas-link-count">{board.edges.length} 连线</span>
+  </div>;
+}
+
+function Canvas({ board, previewNodes, crewLines, display: providedDisplay, selected, onSelect, onOpenArtifact, onRenameArtifact, selectedDetail, runningNodeId, runningNodeIds, engineActions, highlights, getFitPadding,
   composer, history: boardHistory, historyDisabled, connectionError, onConnectCards, onRemoveLinks,
-  readOnly, allowConnections, allowLinkRemoval, onTogglePlan, onCreateAt, onMoveNode, createdNodeId, fitRevision, focusRequest, pickingReference, onAddDownstream, emptyHint }: CanvasProps) {
+  readOnly, allowConnections, allowLinkRemoval, onTogglePlan, onCreateAt, onAssetDrop, onMoveNode, createdNodeId, fitRevision, focusRequest, onLocateIssue, onContinuity, continuityOpen, pickingReference, onAddDownstream, emptyHint }: CanvasProps) {
   const display = useMemo<ReturnType<typeof groupWorkflow>>(() => providedDisplay ?? {
     cards: new Map(), nodeId: (id: string) => id, sections: board.sections, edges: board.edges,
     replacedBy: new Map(), inferredLinks: new Map(), items: board.items,
@@ -334,8 +373,8 @@ function Canvas({ board, display: providedDisplay, selected, onSelect, onOpenArt
     const gap = 22;
     for (const node of [...getNodes()].sort((a, b) => a.position.y - b.position.y)) {
       const { x, y } = node.position;
-      const right = x + (node.measured?.width || 180);
-      const bottom = y + (node.measured?.height || 72);
+      const right = x + (node.measured?.width || 244);
+      const bottom = y + (node.measured?.height || 213);
       if (position.x < right + gap && position.x + width + gap > x &&
         position.y < bottom + gap && position.y + height + gap > y) position.y = bottom + gap;
     }
@@ -352,20 +391,17 @@ function Canvas({ board, display: providedDisplay, selected, onSelect, onOpenArt
     const bounds = port.getBoundingClientRect();
     const node = getNode(display.nodeId(id));
     const position = node ? {
-      x: node.position.x + (node.measured?.width || 0) + 72,
-      y: node.position.y + Math.max(0, ((node.measured?.height || 0) - 56) / 2),
+      // A second click may arrive before React Flow has measured the preceding card.
+      x: node.position.x + (node.measured?.width || 244) + 72,
+      y: node.position.y,
     } : undefined;
     if (onAddDownstream) {
       const anchor = { x: bounds.right + 12, y: bounds.top };
       const at = position ?? screenToFlowPosition(anchor);
-      const next = getNodes().reduce((point, item) => {
-        if (item.position.x >= point.x + 310 || item.position.x + (item.measured?.width ?? 220) <= point.x ||
-            item.position.y >= point.y + 180 || item.position.y + (item.measured?.height ?? 130) <= point.y) return point;
-        return { x: point.x, y: item.position.y + (item.measured?.height ?? 130) + 30 };
-      }, at);
+      const next = freePosition(at, 244, 213);
       onAddDownstream(id, next, anchor);
     }
-  }, [display, getNode, getNodes, onAddDownstream, screenToFlowPosition]);
+  }, [display, getNode, freePosition, onAddDownstream, screenToFlowPosition]);
 
   const [showMap, setShowMap] = useState(largeBoard);
   const [issue, setIssue] = useState<{ id: string; reason: string; nonce: number }>();
@@ -550,7 +586,7 @@ function Canvas({ board, display: providedDisplay, selected, onSelect, onOpenArt
       const unsuitable = board.nodeWorkflow && !!input?.artifactType && !acceptsWorkflowInput(output?.roleId, output?.artifactType, input.artifactType);
       const engineEdge = !!input?.engineTitle && !!output?.engineTitle;
       const color = edge.inactive ? "#777e86" : unsuitable ? "#e28a77"
-        : engineEdge ? (active ? "#a3f2e4" : edge.optional ? "#82a7ad" : "#82c9c2")
+        : engineEdge ? (active ? "#e2e6f0" : edge.optional ? "#838799" : "#a6adbc")
         : edge.mode ? (active ? "#e9c791" : "#ae936a") : active ? "#85d6cc" : edge.derived ? "#425762" : edge.optional ? "#57707d" : "#657f8c";
       const producedLabels = produced && display.cards.get(target)?.members
         .filter(member => produced.includes(member.item.id)).map(member => member.label).join("、");
@@ -562,7 +598,7 @@ function Canvas({ board, display: providedDisplay, selected, onSelect, onOpenArt
           : engineEdge && input && output ? `${input.title} → ${output.title}${edge.inactive ? " · 当前未使用" : ""}`
           : board.nodeWorkflow && input?.artifactType && output ? `${dependencyLabel(input.artifactType)} → ${output.title}${unsuitable ? " · 不兼容" : ""}`
             : edge.derived ? "后台处理后的产物交接" : edge.mode ? "审核结果连线" : edge.optional ? "可选输入连线（不连也能跑）" : "产物连线",
-        style: { stroke: color, strokeWidth: active ? 2.4 : engineEdge ? 1.8 : 1.4, strokeLinecap: "round" },
+        style: { stroke: color, strokeWidth: active ? 1.9 : engineEdge ? 1.25 : 1.4, strokeLinecap: "round" },
         data: { link: edge, spread: (index - (route.length - 1) / 2) * 28,
           flowing: flowing.has(edge),
           remove: edge.editable && canRemoveLink(edge) ? () => setLinksToRemove([edge]) : undefined },
@@ -652,7 +688,7 @@ function Canvas({ board, display: providedDisplay, selected, onSelect, onOpenArt
     } else if (fromOutput && dropTarget?.closest(".react-flow__pane")) {
       const anchor = { x: pointer.clientX, y: pointer.clientY };
       const point = screenToFlowPosition(anchor);
-      onAddDownstream?.(origin, point, anchor);
+      onAddDownstream?.(origin, freePosition(point, 244, 213), anchor);
     }
   };
 
@@ -713,8 +749,19 @@ function Canvas({ board, display: providedDisplay, selected, onSelect, onOpenArt
   }
 
   return <div className={onCreateAt ? "canvas-surface canvas-surface--engine" : "canvas-surface"} ref={container} tabIndex={0}
+    onDragOver={event => {
+      if (!onAssetDrop || !isAssetDrag(event.dataTransfer)) return;
+      event.preventDefault(); event.dataTransfer.dropEffect = "copy";
+    }}
+    onDrop={event => {
+      if (!onAssetDrop || !isAssetDrag(event.dataTransfer)) return;
+      event.preventDefault(); event.stopPropagation();
+      const asset = consumeAsset(event.dataTransfer);
+      const target = event.target instanceof Element ? event.target.closest<HTMLElement>(".react-flow__node") : null;
+      if (asset) onAssetDrop(asset, screenToFlowPosition({ x: event.clientX, y: event.clientY }), target?.dataset.id);
+    }}
     data-picking-reference={pickingReference || undefined}
-    aria-label={onCreateAt ? "工作画布，左键选择，右键拖动，按 Enter 新建引擎节点" : "工作画布，左键选择，右键拖动"}
+    aria-label={onCreateAt ? "工作画布，左键选择，右键拖动，按 Enter 添加节点" : "工作画布，左键选择，右键拖动"}
     onContextMenu={event => {
       if (event.target instanceof Element && event.target.closest(".react-flow__renderer") &&
           !event.target.closest("input, textarea, [contenteditable='true']")) event.preventDefault();
@@ -818,7 +865,8 @@ function Canvas({ board, display: providedDisplay, selected, onSelect, onOpenArt
             focusedStudioNode.current = undefined;
             if (previsHref) {
               const media = node.data.item.media?.video ? preview.querySelector<HTMLElement>(previsMediaSelector) : undefined;
-              openPrevisFromCanvas(previsHref, media);
+              if (node.data.engineActions?.onOpenBlender) node.data.engineActions.onOpenBlender();
+              else openPrevisFromCanvas(previsHref, media);
             } else {
               rememberViewport();
               onOpenTimeline?.();
@@ -858,6 +906,30 @@ function Canvas({ board, display: providedDisplay, selected, onSelect, onOpenArt
         }
       }}>
       <Background variant={BackgroundVariant.Dots} gap={23} size={1.05} color="var(--lc-workspace-grid)" />
+      {!!crewLines?.length && <ViewportPortal>
+        <svg className="crew-lines" aria-hidden="true" width="1" height="1">
+          {crewLines.map((line, i) => {
+            const a = nodes.find(n => n.id === display.nodeId(line.fromNode));
+            const b = nodes.find(n => n.id === display.nodeId(line.toNode));
+            if (!a || !b || a === b) return null;
+            const x = a.position.x + (a.measured?.width ?? 220) / 2, y = a.position.y;
+            const u = b.position.x + (b.measured?.width ?? 220) / 2, v = b.position.y;
+            const top = Math.min(y, v) - 66 - i * 22;
+            return <g key={line.id} data-active={line.status === "discussing"}>
+              <path d={["M", x, y, "C", x, top, u, top, u, v].join(" ")} />
+              <text x={x} y={y - 12 - i * 18}>{line.status === "discussing" ? "讨论中" :
+                line.status === "rework" ? "建议返工" : line.status === "escalated" ? "待协调" :
+                line.status === "agreed" ? "意见一致" : line.status === "paused" ? "已暂停" : "待讨论"}</text>
+            </g>;
+          })}
+        </svg>
+      </ViewportPortal>}
+      {!!previewNodes?.length && <ViewportPortal>
+        {previewNodes.map(node => <div key={node.id} className="director-canvas-preview"
+          style={{ left: node.position.x, top: node.position.y }} aria-hidden="true">
+          <FileText size={15} /><span>{node.title}</span>
+        </div>)}
+      </ViewportPortal>}
       {showMap && <MiniMap pannable zoomable className="canvas-minimap" nodeColor="#536875" maskColor="rgba(10,14,19,.55)" />}
     </ReactFlow>
     {renameDraft && renameItem && renameArtifact && <Modal open title="重命名产物" className="graph-rename-dialog"
@@ -910,6 +982,13 @@ function Canvas({ board, display: providedDisplay, selected, onSelect, onOpenArt
       <span className="control-separator" />
       <Button variant="ghost" className="icon-button" aria-label="适应全部" onClick={() => void fitView({ ...fitOptions, padding: getFitPadding(), duration: 150 }).then(rememberViewport)}><Focus size={16} /></Button>
       <Button variant="ghost" className="icon-button" aria-label="小地图" aria-pressed={showMap} onClick={() => setShowMap(!showMap)}><MapIcon size={15} /></Button>
+      {onContinuity && <Button type="button" variant="ghost" className="icon-button" aria-label="整集场记"
+        aria-pressed={!!continuityOpen} title="整集场记" onClick={onContinuity}><ClipboardList size={16} /></Button>}
+      {onLocateIssue && <>
+        <span className="control-separator" />
+        <Button type="button" variant="ghost" className="icon-button canvas-locate-issue" aria-label="定位待处理节点"
+          title="定位待处理节点" onClick={onLocateIssue}><CircleAlert size={16} /></Button>
+      </>}
       {!!display.sections?.length && <details className="canvas-sections" ref={sectionMenu} onKeyDown={event => {
         if (event.key === "Escape" && sectionMenu.current) sectionMenu.current.open = false;
       }}>
@@ -924,7 +1003,7 @@ function Canvas({ board, display: providedDisplay, selected, onSelect, onOpenArt
       </details>}
     </div>
     {board.items.length === 0 && emptyHint && <p className="canvas-empty">{emptyHint}</p>}
-    <div className="canvas-stats"><Crosshair size={13} />{board.items.length} 个节点 · {board.edges.length} 条连线</div>
+    <CanvasStats board={board} running={runningIds} />
   </div>;
 }
 

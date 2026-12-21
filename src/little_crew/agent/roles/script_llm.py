@@ -36,7 +36,7 @@ from __future__ import annotations
 import json
 from typing import Any, Mapping
 
-from little_crew.agent.llm import LLMError, LlmClient
+from little_crew.agent.llm import LLMError, LlmClient, role_output
 from little_crew.agent.messages import (
     COMPLETENESS_PENALTY_PER_SCENE,
     Dimension,
@@ -50,7 +50,9 @@ from little_crew.agent.messages import (
     Verdict,
 )
 from little_crew.agent.protocol import CallEnvelope, CallResult, LayerRuntime
+from little_crew.agent.scene_intent import MODE_GUIDE, adaptation, scene_mode, scene_note, script_notes
 from little_crew.agent.shot_direction import SCREENWRITER_RULES
+from little_crew.agent.production_fit import script_size, writing_brief
 
 __all__ = ["ScreenwriterLlm", "DramaturgeLlm", "CREW_PROMPTS", "build_llm_crew"]
 
@@ -66,9 +68,9 @@ _SCREENWRITER_SYSTEM = """你是《小剧组》平台的**编剧**，负责把�
 你的产出会被三位审查方独立检查：剧评人（结构）、文字编辑（文风）、
 连续性监督（前后一致）。所以：
 
-· 每一场必须**有冲突或阻力** —— 平铺直叙的场次会被打回；
-· 冲突的解决必须**付出代价** —— 轻易化解不算代价；
-· 每场要有**转折** —— 情绪走向不能是平的；
+· 按每场叙事目的选 sceneMode。忠实改编时保持事件、说话人、称谓、原句和原文终点。只给创意时允许创作。
+· 日常与抒情可停在安静的陪伴。用可见动作传达潜台词，保留沉默，不为凑转折添加争执、受伤或代价。
+· 同一人物的别称归到同一角色名。分开场景与镜头，地点或时间跳变才另起一场。
 · 场景与人物要**前后一致**，不能出现前面没有的人或物。
 · **`dialogue` 必须是结构化的**：每句台词一条 `{character, line}`，
   `character` 只能取本场 `characters` 里的名字。**不要只把对白写进 text** ——
@@ -87,19 +89,24 @@ _SCREENWRITER_SYSTEM = """你是《小剧组》平台的**编剧**，负责把�
         {"character": "林晚", "line": "这一句是她说的。", "emotion": "质问"},
         {"character": "店主", "line": "这一句是他说的。"}
       ],
-      "text": "这一场的正文。要有对白与动作，200-400 字。",
+      "sceneMode": "每场选一种，取值见下文",
+      "sourceExcerpts": ["原文中必须保留的连续短句，每场至多3句，每句不超过80字，无原文则省略"],
+      "subtext": "人物没说出口的意思，不添加为旁白",
+      "relationship": "谁发起、谁回应，彼此距离怎样变化",
+      "sceneArc": "情绪初态 → 可见细节 → 落点，可留白",
+      "text": "分场正文，按原作安排动作和对白，无对白时 dialogue 为空数组。",
       "summary": "一句话概括本场发生了什么"
     }
   ]
 }"""
-_SCREENWRITER_SYSTEM += "\n\n" + SCREENWRITER_RULES
+_SCREENWRITER_SYSTEM += "\nsceneMode 取值：" + MODE_GUIDE + "。\n" + SCREENWRITER_RULES
 
 
 def _scene_schema_hint() -> str:
     return ('"scenes": [ {"scene_id": "S01", "heading": "内景·…·夜", '
             '"characters": ["人名"], '
             '"dialogue": [{"character": "人名", "line": "台词"}], '
-            '"text": "正文", "summary": "一句话"} ]')
+            '"sceneMode": "场景类型", "text": "正文", "summary": "一句话"} ]；按系统格式附原文摘句、情绪与关系。')
 
 
 #: 各职位的提示词。键与 `roster` 里的 agent_id 对应。
@@ -110,21 +117,20 @@ CREW_PROMPTS: Mapping[str, Mapping[str, str]] = {
     "dramaturge": {
         "system": """你是《小剧组》平台的**剧评人**，负责从剧作结构上审查分场剧本。
 
-只关心三件事，其余一律不提：
-1. **冲突** —— 这一场有没有明确的阻力/对抗？平铺直叙就是缺陷。
-2. **代价** —— 冲突的解决付出了什么？没有代价的解决是廉价的。
-3. **转折** —— 情绪或局势有没有变化？平的场次观众会走神。
+逐场按叙事目的审读。未标注时根据正文判断。检查正文与摘句、人物关系和可见行为是否相符。
+只有戏剧冲突场使用 conflict、cost、turn。其他场不因缺少对抗、代价或强转折扣分。
+留白和沉默可以成立。只报有原文或正文依据的具体问题，修正建议不得擅加剧情。
 
 输出**严格 JSON**：
 {
   "issues": [
-    {"sceneId": "S01", "dimension": "conflict|cost|turn",
+    {"sceneId": "S01", "dimension": "fidelity|relationship|emotion|causality|space|reveal|conflict|cost|turn",
      "problem": "具体指出问题在哪（引用原文）",
      "suggestion": "怎么改"}
   ],
   "overall": "一句话总评"
 }
-没有问题时 `issues` 为空数组 —— **不要为了凑数编问题**。""",
+没有问题时 `issues` 为空数组。各类审读重点如下。""" + MODE_GUIDE,
     },
     "story_editor": {
         "system": """你是《小剧组》平台的**文字编辑**，负责文风与用词。
@@ -177,9 +183,14 @@ class ScreenwriterLlm:
     agent_id = "screenwriter"
 
     def __init__(self, *, client: LlmClient | None = None,
-                 max_scenes: int = 8, temperature: float = 1.5) -> None:
+                 max_scenes: int = 8, temperature: float = 1.5, scene_target: int | None = None,
+                 seconds: int | None = None, shot_target: int | None = None,
+                 word_limit: int | None = None) -> None:
         self.client = client or LlmClient()
         self.max_scenes = max_scenes
+        self.scene_target = scene_target
+        self.seconds, self.shot_target = seconds, shot_target
+        self.word_limit = word_limit
         self.temperature = temperature
         self.calls = 0
         #: 每轮收到的返工意见（测试与证据链用）
@@ -204,7 +215,9 @@ class ScreenwriterLlm:
         title = str(p.get("title", "未命名"))
 
         critique = p.get("script.critique")
-        has_critique = isinstance(critique, Mapping) and bool(critique)
+        has_critique = isinstance(critique, Mapping) and (
+            bool(critique.get("issues") or critique.get("repairHints"))
+            if "issues" in critique or "repairHints" in critique else bool(critique))
         if has_critique:
             self.received_critiques.append(critique)
 
@@ -215,12 +228,14 @@ class ScreenwriterLlm:
                 "这不该被当成成功，否则会产出空剧本并被后续环节当成有效输入",
             )
 
-        prompt = self._build_prompt(source, episode_id, title, critique)
+        previous = p.get("script.draft")
+        prompt = self._build_prompt(source, episode_id, title, critique if has_critique else None, previous)
+        prompt += script_notes(previous)
 
         try:
             data = self.client.chat_json(
                 prompt, system=CREW_PROMPTS["screenwriter"]["system"],
-                temperature=self.temperature, what="剧本")
+                temperature=self.temperature, what="剧本", **role_output(self.client, 32768))
         except LLMError as e:
             # **如实上报，并区分可重试性** —— 让编排器能决定是重试还是升级
             return CallResult.fail(
@@ -242,7 +257,16 @@ class ScreenwriterLlm:
             )
         self.declared_changes.append(changes)
 
-        scenes = self._normalize_scenes(data, episode_id)
+        raw_scenes = data.get("scenes")
+        if isinstance(raw_scenes, (list, tuple)) and len(raw_scenes) > self.max_scenes:
+            return CallResult.fail("F-SCENE-COUNT", f"场次数不符，编剧返回 {len(raw_scenes)} 场，超过 {self.max_scenes} 场上限，未截取部分剧本。")
+        scenes = self._normalize_scenes(data, episode_id, source=source, previous=previous)
+        if self.scene_target is not None and (len(scenes) != self.scene_target
+                                               or len(data.get("scenes") or []) != self.scene_target):
+            return CallResult.fail(
+                "F-SCENE-COUNT",
+                f"编剧要求 {self.scene_target} 场，模型返回的场次数不符或缺少正文，未采用本次结果。",
+            )
         if not scenes:
             return CallResult.fail(
                 "F-OUTPUT-EMPTY",
@@ -251,6 +275,12 @@ class ScreenwriterLlm:
             )
 
         text = "\n".join(str(s.get("text", "")) for s in scenes)
+        if passages := self._passages(source):
+            from little_crew.agent.manuscript import missing_passages
+            missing = missing_passages(passages, scenes)
+            if missing:
+                return CallResult.fail("F-SCRIPT-COVERAGE", "改编稿缺少可核对的原文依据，第 "
+                                       + "、".join(map(str, missing)) + " 段未对上。保留原稿，可改用沿用原文分场。")
         # 声称改了、正文却一字未变 —— 这是"假响应"的直接证据
         if has_critique and changes and text == self._prev_text:
             return CallResult.fail(
@@ -261,13 +291,17 @@ class ScreenwriterLlm:
             )
         self._prev_text = text
 
+        size = script_size(scenes)
+        if self.word_limit and size["words"] > self.word_limit:
+            return CallResult.fail("F-SCRIPT-LENGTH",
+                                   f"正文含对白约 {size['words']} 字，超过指定的 {self.word_limit} 字上限。未截断原句或自动重试。")
         draft = ScriptDraft(
             frm="screenwriter", to="dramaturge", stage="script",
             episode_id=episode_id,
             title=str(data.get("title") or title),
             scenes=tuple(scenes),
             revision=self.calls,
-            estimated_seconds=float(len(scenes)) * 45.0,
+            estimated_seconds=size["estimatedSec"],
             note=("LLM 首稿" if self.calls == 1
                   else f"LLM 第 {self.calls} 稿（模型自述修改："
                        f"{'、'.join(changes) or '无'}）"),
@@ -279,6 +313,8 @@ class ScreenwriterLlm:
                 "agent": self.agent_id,
                 "revision": self.calls,
                 "declaredChanges": list(changes),
+                "scriptSize": size,
+                "requestedModel": getattr(self.client, "model_id", ""),
                 "servedModel": (self.client.call_log[-1].get("servedModel")
                                 if self.client.call_log else ""),
                 "usage": (self.client.call_log[-1].get("usage")
@@ -288,15 +324,24 @@ class ScreenwriterLlm:
 
     # ---- 内部 ----------------------------------------------------------
 
+    def _passages(self, source):
+        if self.seconds or self.shot_target or self.word_limit or self.scene_target:
+            return []
+        from little_crew.agent.manuscript import coverage_passages
+        return coverage_passages(source, self.max_scenes)
+
     def _build_prompt(self, source: str, episode_id: str, title: str,
-                      critique: Mapping[str, Any] | None) -> str:
-        # ⚠️ 「N 场**以内**」= 上限，模型会合理地只写 6~7 场（2026-11-08 实测：
-        # 8 场以内 -> 7/6/6；同一句改成「要写满 8 场」-> 8/8/8）。
-        # 于是这里明确"写满"，把"下限"也说出来 —— 只改一句话，不换模型。
-        head = (f"【本集】{episode_id}《{title}》\n"
-                f"【要求】改编成 {self.max_scenes} 场（**要写满 {self.max_scenes} 场**，"
-                f"不要只写一部分）的漫剧分场剧本。\n")
-        body = f"\n【素材】\n{source[:6000]}\n"
+                      critique: Mapping[str, Any] | None, previous=None) -> str:
+        count = (f"严格写成 {self.scene_target} 场，不增减场次" if self.scene_target is not None
+                 else f"根据素材长度和节奏安排 1 至 {self.max_scenes} 场，不为凑数拆场")
+        head = f"【本集】{episode_id}《{title}》\n【要求】改编成漫剧分场剧本。{count}。场次与镜头数分开计算。\n"
+        prior = _as_draft(previous)
+        head += writing_brief(self.seconds, self.shot_target, self.scene_target,
+                              prior.scenes if prior else None, word_limit=self.word_limit)
+        body = f"\n【素材】\n{source}\n"
+        if passages := self._passages(source):
+            body = "\n【素材】按顺序改编每段，允许合场。每段在对应场次的 sourceExcerpts 中引用一条独有原句（6–80 字），不能只写梗概。\n"
+            body += "\n".join(f"【原文段落 {i}】\n{part}" for i, part in enumerate(passages, 1))
         if isinstance(critique, Mapping) and critique:
             # 返工意见原样给模型 —— **不要替他总结**。
             # 总结会丢掉具体位置与原文引用，而"改哪一处"恰恰是关键信息。
@@ -308,7 +353,7 @@ class ScreenwriterLlm:
         return head + body + "\n" + _scene_schema_hint()
 
     def _normalize_scenes(self, data: Mapping[str, Any],
-                          episode_id: str) -> list[dict[str, Any]]:
+                          episode_id: str, *, source: str = "", previous=None) -> list[dict[str, Any]]:
         """把模型输出规整成 `ScriptDraft.scenes` 期望的 Mapping 形状。
 
         **宽容但不含糊**：字段名有出入就补默认值，
@@ -318,8 +363,11 @@ class ScreenwriterLlm:
         raw = data.get("scenes")
         if not isinstance(raw, (list, tuple)):
             return []
+        prior = _as_draft(previous)
+        by_id = {str(sc.get("scene_id") or sc.get("id")): sc for sc in prior.scenes
+                 if isinstance(sc, Mapping)} if prior else {}
         out: list[dict[str, Any]] = []
-        for i, s in enumerate(raw[:self.max_scenes], 1):
+        for i, s in enumerate(raw, 1):
             if not isinstance(s, Mapping):
                 continue
             text = str(s.get("text") or s.get("content") or "").strip()
@@ -350,7 +398,20 @@ class ScreenwriterLlm:
                              "emotion": str(d.get("emotion") or "").strip()[:8]})
 
             scene_id = str(s.get("scene_id") or s.get("id") or f"S{i:02d}")
+            old = by_id.get(scene_id, {})
+            # Revisions may be re-split. Never attach an old scene's claims by index alone.
+            notes = adaptation(s, source=source)
+            carry = adaptation(old) if old.get("text") == text else {}
+            if old and len(raw) == len(by_id) and old.get("heading") == s.get("heading"):
+                prior_notes = adaptation(old)
+                # A rewrite normally sees the draft as input. Never promote a line
+                # invented in the draft to evidence from the original source.
+                if prior_notes.get("sourceExcerpts"):
+                    notes["sourceExcerpts"] = prior_notes["sourceExcerpts"]
+                if prior_notes.get("sceneMode"):
+                    notes.setdefault("sceneMode", prior_notes["sceneMode"])
             out.append({
+                **carry, **notes,
                 "id": scene_id,
                 "scene_id": scene_id,
                 "index": i,
@@ -369,15 +430,12 @@ class ScreenwriterLlm:
 # 剧评人（真实 LLM，**跨模型族**）
 # ==========================================================================
 
-#: 结构三要素 -> `Dimension`。剧评人只报这三类，所以映射是固定的。
+# The three classic dramatic checks are scoped to conflict-driven scenes.
 _DIM_MAP = {
-    "conflict": "COMPLETENESS",
-    "cost": "COMPLETENESS",
-    "turn": "COMPLETENESS",
+    "fidelity": "CONSISTENCY", "relationship": "CONSISTENCY", "space": "CONSISTENCY",
+    "emotion": "QUALITY", "reveal": "QUALITY",
 }
 
-#: 结构三要素的键 —— 算完整性时做分母（一场三类）。
-#: **从提示词的口径来**：剧评人只被要求看这三件事。
 _STRUCTURE_KEYS: tuple[str, ...] = ("conflict", "cost", "turn")
 
 
@@ -443,7 +501,7 @@ class DramaturgeLlm:
         try:
             data = self.client.chat_json(
                 prompt, system=CREW_PROMPTS["dramaturge"]["system"],
-                temperature=self.temperature, what="剧评")
+                temperature=self.temperature, what="剧评", **role_output(self.client, 16384))
         except LLMError as e:
             return CallResult.fail(f"F-LLM-{e.kind.upper()}",
                                    f"剧评人调用失败：{e}",
@@ -451,6 +509,7 @@ class DramaturgeLlm:
         self.last_raw = data
 
         issues, hints = self._to_issues(data, draft)
+        served_model = self.client.call_log[-1].get("servedModel") if self.client.call_log else ""
         fb = ReviewFeedback(
             frm="dramaturge", to="screenwriter", stage="gate",
             # 没有问题时才 PASS —— 与桩同语义
@@ -458,11 +517,7 @@ class DramaturgeLlm:
             score=self._score(data, draft, issues),
             issues=tuple(issues),
             repair_hints=tuple(hints),
-            reviewer_model=self.client.model_id,
-            # ⚠️ 生成方模型由编排器声明（`model_families`），这里如实写"未知"
-            # 会更好吗？不 —— 写了错的值比不写更糟。用 draft 的 note 里
-            # 无从得知，所以由 `_cross_family_ok()` 在编排层校验。
-            generator_model="",
+            reviewer_model=served_model or self.client.model_id,
             round_no=int(getattr(draft, "revision", 1)),
         )
         return CallResult.success(
@@ -471,8 +526,7 @@ class DramaturgeLlm:
                 "kind": "llm-call",
                 "agent": self.agent_id,
                 "reviewerModel": self.client.model_id,
-                "servedModel": (self.client.call_log[-1].get("servedModel")
-                                if self.client.call_log else ""),
+                "servedModel": served_model,
                 "issueCount": len(issues),
                 "overall": str(data.get("overall", ""))[:200],
                 "usage": (self.client.call_log[-1].get("usage")
@@ -491,9 +545,11 @@ class DramaturgeLlm:
             sid = str(sc.get("scene_id") or sc.get("id") or "?")
             cast = "、".join(str(c) for c in (sc.get("characters") or ()))
             lines.append(f"── {sid}　{sc.get('heading', '')}　人物：{cast}")
+            if notes := scene_note(sc):
+                lines.append(notes)
             lines.append(str(sc.get("text", "")))
             lines.append("")
-        lines.append("请审查以上剧本，**逐场**判断冲突 / 代价 / 转折是否成立。")
+        lines.append("请按各场类型审读，引用具体偏差，区分原文与改编解释。")
         lines.append("只报真实存在的问题 —— 不要为了凑数编问题。")
         return "\n".join(lines)
 
@@ -506,7 +562,7 @@ class DramaturgeLlm:
         但**不认识的结构一律丢掉** —— 宁可少报，也不要凭空造一条
         "位置不明、维度不明"的意见，那会让编剧收到无法执行的返工指令。
         """
-        known = {str(sc.get("scene_id") or sc.get("id") or "")
+        known = {str(sc.get("scene_id") or sc.get("id") or ""): scene_mode(sc)
                  for sc in draft.scenes}
         issues: list[ReviewIssue] = []
         hints: list[RepairHint] = []
@@ -521,49 +577,13 @@ class DramaturgeLlm:
             problem = str(raw.get("problem") or raw.get("issue") or "").strip()
             if not problem:
                 continue
-            dim_name = _DIM_MAP.get(
-                str(raw.get("dimension") or "").strip().lower(), "COMPLETENESS")
+            kind = str(raw.get("dimension") or "").strip().lower()
+            if known[sid] and known[sid] != "drama" and kind in _STRUCTURE_KEYS:
+                continue
+            dim_name = _DIM_MAP.get(kind, "COMPLETENESS")
             dim = getattr(Dimension, dim_name, Dimension.COMPLETENESS)
             issues.append(ReviewIssue(
-                # ⚠️ **严重度按口径指派，不由模型自报**（2026-10-16 定）。
-                #
-                # 口径：**只有 `BLOCKER` 阻断流程**，其余是 `advisory`
-                # （仍进证据链，但不停下）。理由见
-                # `orchestrator.BLOCKING_SEVERITY` 的说明。
-                #
-                # 那**结构缺陷算哪一档**？——`BLOCKER`。
-                #
-                # ⚠️ 我一开始把这里定成 `MAJOR`（"不阻断但记录"），
-                # 结果两个测试套件立刻失败：编剧**故意**在首稿留结构缺陷，
-                # 剧评人抓出来，返工修好 —— 那是**设计的闭环**。
-                # 定成不阻断，等于第 1 轮就放行，闭环形同虚设。
-                #
-                # **真正的判据不是"确定性 vs 语义"，而是"该修 vs 可以更好"**：
-                #
-                #   · 缺冲突/代价/转折 —— **该修**，且设计上就会去修 -> BLOCKER
-                #   · "用词可以更好"、"节奏可以更紧" —— **可以更好**
-                #     -> MAJOR/MINOR，advisory
-                #
-                # 剧评人的提示词**只让它看那三件事**，所以它报的都是前者。
-                # 将来若让它报文风建议，那些才该是 `MAJOR`。
-                #
-                # **不让模型自己选严重度**：它对"多严重"的判断不稳定，
-                # 而严重度直接决定流程走不走得下去 —— 那必须可复现。
-                #
-                # ⚠️ 2026-10-17 修正：`BLOCKER` -> `MAJOR`。
-                #
-                # 此前定成 `BLOCKER` 是**因为当时还没有阈值** ——
-                # 那时只有"阻断级才拦"这一条判据，若设成 `MAJOR` 则第 1 轮
-                # 就放行。有了阈值之后，`BLOCKER` 反而把阈值变成了**死代码**：
-                # 剧评人每次都报 BLOCKER，于是 `BLOCKER 优先` 永远压过分数，
-                # 实测 81.1 分（已在 80 线上）仍被判 REVISE。
-                #
-                # **正确的分工**：
-                #   `BLOCKER` = **客观违规**（分辨率/时长/合规）—— 分数再高也不能掩盖
-                #   `MAJOR`   = **质量问题**（缺冲突、节奏）—— **由阈值裁决**
-                #
-                # 这样阈值才真正起作用：问题多 -> 分数低 -> REVISE；
-                # 改进了 -> 分数升 -> 达 80 -> PASS。
+                # 叙事问题按质量阈值裁决，模型不能自行指定阻断级别。
                 severity=Severity.MAJOR,
                 dimension=dim,
                 location=IssueLocation(scene=sid),
@@ -590,26 +610,7 @@ class DramaturgeLlm:
 
     def _score(self, data: Mapping[str, Any], draft: Any,
                issues: list[ReviewIssue]) -> QcScore:
-        """评分 —— **完全由代码算，不取模型自报的总分**（2026-10-16 口径）。
-
-        ⚠️ 为什么不用模型自报的分（原先会取 `data['quality']`）：
-
-        **LLM 报的数字信噪比低** —— 同一份稿两次调用可能给 70 与 85，
-        而门禁最需要的性质是**可复现**。让模型做它不擅长的算术，
-        会把不可复现性引进整套判定。
-
-        分工：**模型做判断（有没有冲突），代码做算术（几分）。**
-        这与 `blind.py` 的处理同源。
-
-        评分口径与规则桩一致（100 分制、同样五个维度）——
-        否则"换成 LLM 后分数变了"会被误读成质量变化，
-        而实际只是换了把尺子。
-
-        完整性按**每场三类要素**折算：一场 3 分（冲突/代价/转折），
-        缺陷数按 `issues` 计。剧评人只报它真正看到的问题，
-        所以这个折算反映的是**"被指出的缺陷密度"**，
-        而不是"客观质量"—— 后者本就没有可复现的定义。
-        """
+        """保留既有分值尺度，按受影响的场次与有效意见计分，不采信模型自评分。"""
         n = max(len(draft.scenes), 1)
         # **按场次计**（2026-10-17 与规则桩同口径）：
         # 一场缺转折就是一场不完整，扣掉该场的全部分数。

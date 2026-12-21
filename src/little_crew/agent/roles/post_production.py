@@ -26,6 +26,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 from little_crew.agent.crew_spec import AgentSpec, Department, ExecutionKind, Stage
 from little_crew.agent.shot_direction import sound_cues
+from little_crew.agent.production_fit import SPEECH_RATE, units
 
 #: 响度目标（与成片阶段的 EBU R128 两遍归一一致）
 TARGET_LUFS = -16.0
@@ -54,7 +55,8 @@ def build_plan(payload: Mapping[str, Any]) -> dict[str, Any]:
     """从镜头表 + 剧本 + 运行模式生成后期计划（**纯函数**，可复现）。"""
     shots = list(payload.get("shot.list") or payload.get("shots") or ())
     script = payload.get("script.final")
-    script_text = str(getattr(script, "text", None) or script or "")
+    script_text = script if isinstance(script, str) else (
+        script.get("text") if isinstance(script, Mapping) else getattr(script, "text", None))
     native_audio = bool(payload.get("nativeAudio", False))
     rows = [s.as_dict() if hasattr(s, "as_dict") else s for s in shots]
     directions = [s["direction"] for s in rows if isinstance(s, Mapping) and s.get("direction")]
@@ -77,9 +79,21 @@ def build_plan(payload: Mapping[str, Any]) -> dict[str, Any]:
         prev_scene = scene or prev_scene
 
     # 字幕条数估算：按场次内的对白行（剧本里以"xxx："或引号开头）
-    lines = [ln.strip() for ln in script_text.splitlines() if ln.strip()]
+    lines = [ln.strip() for ln in str(script_text or "").splitlines() if ln.strip()]
     dialogue = [ln for ln in lines if ("：" in ln or ":" in ln or '"' in ln or '"' in ln)]
-    est_subtitles = max(0, len(dialogue))
+    speech = [beat.get("line") for d in directions for beat in d.get("beats") or ()
+              if isinstance(beat, Mapping) and str(beat.get("line") or "").strip()]
+    scenes = script.get("scenes") if isinstance(script, Mapping) else getattr(script, "scenes", None)
+    spoken = [row.get("line") for scene in scenes or () if isinstance(scene, Mapping)
+              for row in scene.get("dialogue") or () if isinstance(row, Mapping) and row.get("line")]
+    est_subtitles = len(spoken or speech or dialogue)
+    bgm = dict(BGM_SPEC)
+    if music and not native_audio and (spoken or speech):
+        durations = [s.get("durationSec") for s in rows if isinstance(s, Mapping)]
+        if len(durations) == len(rows) and durations and all(type(n) in (int, float) and n > 0 for n in durations):
+            seconds = sum(units(line) for line in (speech or spoken)) / SPEECH_RATE
+            if seconds >= sum(durations) / 2:
+                bgm["gainDb"] -= 3
 
     return {
         "kind": "post.plan",
@@ -89,7 +103,7 @@ def build_plan(payload: Mapping[str, Any]) -> dict[str, Any]:
                             "静帧路径：TTS 对白 + BGM，无环境音（H3 才有原生音效）" if music else
                             "TTS 对白。环境音与动作声参见分镜声音标记，用于后期同步。"),
         "subtitle": {**SUB_SPEC, "estimatedCount": est_subtitles},
-        "bgm": dict(BGM_SPEC),
+        "bgm": bgm,
         **({"soundCues": cues} if cues else {}),
         "transitions": {"rules": dict(TRANSITIONS), "sequence": seq,
                         "counts": {k: sum(1 for x in seq if x["type"] == k)

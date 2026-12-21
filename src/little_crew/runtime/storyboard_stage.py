@@ -52,7 +52,7 @@ def _scene_id(scene) -> str:
 def per_scene(orch, draft, *, retries: int = 1, progress=None,
               parallel: bool = False, subjects=(), cancel=None) -> dict:
     """逐场生成并合并。返回 `{ok, shots, shotsByScene, scenes, scenesCovered, failed, reason}`。"""
-    from little_crew.agent.messages import Shot, ShotList
+    from little_crew.agent.messages import ShotList
 
     scenes = list(getattr(draft, "scenes", ()) or ())
     if not scenes:
@@ -65,16 +65,16 @@ def per_scene(orch, draft, *, retries: int = 1, progress=None,
     _t_sb0 = _time_sb.perf_counter()
 
     def _one(sc):
-        """取单场镜头。返回 (sceneId, shots, error)。"""
+        """取单场镜头与场内设计，合并时只保留本场。"""
         sid = _scene_id(sc)
         if cancel is not None and cancel():
-            return sid, [], "已取消"
+            return sid, [], "已取消", None
         got: list[Any] = []
         err = ""
         for attempt in range(1 + max(0, int(retries))):
             sub = _sub_draft(draft, sc)
             # 并发路径：走**无黑板副作用**的直调（黑板同一个键会互相覆盖）
-            if parallel and hasattr(orch, "invoke_payload"):
+            if _is_parallel:
                 res, _dt = orch.invoke_payload(
                     "storyboard_artist", "shot.list",
                     {"script.final": sub, "scene.subjects": tuple(subjects or ())})
@@ -98,12 +98,13 @@ def per_scene(orch, draft, *, retries: int = 1, progress=None,
             mine = [s for s in shots if _scene_id_of_shot(s) == sid]
             got = mine or shots
             if got:
-                break
+                return sid, got, "", (getattr(val, "scene_design", None) or {}).get(sid)
             err = "0 镜"
-        return sid, got, err
+        return sid, [], err, None
 
     merged: list[Any] = []
     by_scene: dict[str, int] = {}
+    designs = {}
     failed: list[dict] = []
     cancelled = False
     _workers = 1
@@ -123,52 +124,21 @@ def per_scene(orch, draft, *, retries: int = 1, progress=None,
                 results = map_with_usage(ex, _one, scenes)
         except Exception:                                     # noqa: BLE001
             results = [_one(sc) for sc in scenes]
-        for sid, got, err in results:
-            if err == "已取消":
-                cancelled = True
-                break
-            if not got:
-                failed.append({"sceneId": sid, "error": err or "0 镜"})
-                if progress:
-                    progress(sid, 0)
-                continue
-            merged.extend(got)
-            by_scene[sid] = len(got)
-            if progress:
-                progress(sid, len(got))
     else:
-        for sc in scenes:
-            if cancel is not None and cancel():
-                cancelled = True
-                break
-            sid = _scene_id(sc)
-            got: list[Any] = []
-            err = ""
-            for attempt in range(1 + max(0, int(retries))):
-                out = orch.run_stage("storyboard_artist", "shot.list",
-                                     {"script.final": _sub_draft(draft, sc),
-                                      "scene.subjects": tuple(subjects or ())})
-                if not getattr(out, "ok", False):
-                    err = str(getattr(out, "error", "")
-                              or getattr(out, "error_message", "") or "分镜失败")[:120]
-                    continue
-                val = orch.blackboard.value("shot.list")
-                shots = list(getattr(val, "shots", ()) or ())
-                # 只收这场自己的（agent 可能整稿返回）
-                mine = [s for s in shots if _scene_id_of_shot(s) == sid]
-                got = mine or shots
-                if got:
-                    break
-                err = "0 镜"
-            if not got:
-                failed.append({"sceneId": sid, "error": err or "0 镜"})
-                if progress:
-                    progress(sid, 0)
-                continue
+        results = map(_one, scenes)
+    for sid, got, err, design in results:
+        if err == "已取消":
+            cancelled = True
+            break
+        if not got:
+            failed.append({"sceneId": sid, "error": err or "0 镜"})
+        else:
             merged.extend(got)
             by_scene[sid] = len(got)
-            if progress:
-                progress(sid, len(got))
+            if design:
+                designs[sid] = design
+        if progress:
+            progress(sid, len(got))
 
     if cancelled:
         return {"ok": False, "shots": merged, "shotsByScene": by_scene,
@@ -191,6 +161,7 @@ def per_scene(orch, draft, *, retries: int = 1, progress=None,
     sl = ShotList(frm="storyboard_artist", to="*", stage="storyboard",
                   episode_id=str(getattr(draft, "episode_id", "") or ""),
                   shots=tuple(merged),
+                  scene_design=designs,
                   total_seconds=round(sum(float(getattr(s, "duration_sec", 0) or 0)
                                           for s in merged), 2))
     orch.blackboard.put("shot.list", sl, owner="storyboard_artist")

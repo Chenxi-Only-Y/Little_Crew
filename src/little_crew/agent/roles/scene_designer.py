@@ -88,7 +88,9 @@ def normalize_scene_library(data: Mapping[str, Any] | None) -> dict[str, Any]:
         if not card.get("space"):
             # 场景没有空间描述 = 没有设计，不产出空卡
             continue
-        out["scenes"].append({"sceneId": sid, **card})
+        # Keep the editable design in full. Rendering can still compile a compact
+        # canonical_scene_card without cutting the artist's source mid-sentence.
+        out["scenes"].append({"sceneId": sid, **card, "space": str(sc["space"]).strip()})
     tl = str(data.get("throughLine") or "").strip()
     if tl:
         out["throughLine"] = tl[:200]
@@ -164,7 +166,9 @@ class SceneDesignerLlm:
 
     def _render(self, payload: Mapping[str, Any]) -> tuple[str, str]:
         art = payload.get(self.consumes_key)
-        body = art if isinstance(art, str) else _as_text(art)
+        rows = art.get("scenes") if isinstance(art, Mapping) else getattr(art, "scenes", None)
+        body = ("\n\n".join(f"[{_scene_id(row)}] {row.get('heading', '')}\n{row.get('text', '')}" for row in rows)
+                if rows else _as_text(art))
         prompt = (
             f"## 剧本\n{body or '（空）'}\n\n"
             "## 任务\n为**每一场**给出场景设计。\n\n"
@@ -195,6 +199,14 @@ class SceneDesignerLlm:
         try:
             data = _loads_json(text)
             lib = normalize_scene_library(data)
+            script = payload.get(self.consumes_key)
+            rows = script.get("scenes") if isinstance(script, Mapping) else getattr(script, "scenes", None)
+            if rows and any(sc.get("heading", "").startswith("原文段落 ") for sc in rows):
+                expected = [_scene_id(sc) for sc in rows]
+                cards = {card["sceneId"]: card for card in lib["scenes"]}
+                if set(expected) != set(cards) or len(lib["scenes"]) != len(expected):
+                    return CallResult.fail("F-SCENE-COVERAGE", f"场景设计未逐段对应原文，共需 {len(expected)} 份，收到 {len(lib['scenes'])} 份。请核对场次编号。")
+                lib["scenes"] = [cards[sid] for sid in expected]
         except Exception as exc:                              # noqa: BLE001
             return CallResult.fail("F-PARSE",
                                    f"场景库解析失败：{type(exc).__name__}: {exc}")

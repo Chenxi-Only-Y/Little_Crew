@@ -82,6 +82,12 @@ def synth(text: str, out_wav, *, voice: str = "", instruction: str = "",
     text = str(text or "").strip()
     if not text:
         return _fail("empty-text", voice)
+    from little_crew.models.registry import require_model_execution
+
+    try:
+        require_model_execution("breeze-tts-local")
+    except ValueError as exc:
+        return _fail(str(exc), voice)
     # ---- 后端选择（2026-11-09 实测后改）----
     #
     # 实测（RTX 4060 Laptop / Q8_0 / Vulkan）：
@@ -232,6 +238,17 @@ def synth_server(text: str, out_wav, *, voice: str = "", instruction: str = "",
     endpoint = server_endpoint()
     if not endpoint:
         return _fail("未配置 HTTP 配音服务，请在设置里添加配音地址", voice)
+    from dataclasses import replace
+    from little_crew.models.registry import build_default_registry
+    from little_crew.models.routing import route_execution
+    from little_crew.models.spec import TaskKind
+
+    try:
+        spec = build_default_registry().get("breeze-tts-local")
+        backend = replace(spec.backends[0], endpoint=endpoint)
+        route_execution(replace(spec, backends=(backend,)), backend, TaskKind.AUDIO_TTS, channel="local")
+    except ValueError as exc:
+        return _fail(str(exc), voice)
     body = {"input": str(text), "response_format": "wav"}
     if voice:
         body["voice"] = str(voice)

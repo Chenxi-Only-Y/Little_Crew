@@ -49,6 +49,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Iterable, Iterator, Mapping, Protocol, Sequence
 
+from little_crew.agent import cancellation
 from little_crew.compiler.compiler import CompileError, CompileResult, ComfyCompiler
 from little_crew.models.spec import Backend, BackendKind
 from little_crew.runtime.channels.base import (
@@ -93,6 +94,7 @@ class FailureKind(str, Enum):
     CHANNEL_ERROR = "channel_error"
     #: 图跑了但失败 —— 看错误码，可能降级
     JOB_FAILED = "job_failed"
+    CANCELLED = "cancelled"
     #: 超时
     TIMEOUT = "timeout"
     #: **状态未知 —— 可能还在跑，不可重提**（2026-10-23 审计 M-20）。
@@ -372,6 +374,9 @@ class RenderSession:
         t0 = time.perf_counter()
         gid = str(ir.get("graphId", ""))
 
+        if cancellation.cancelled():
+            return RenderOutcome(graph_id=gid, ok=False, failure=FailureKind.CANCELLED,
+                                 reason="任务已取消，未提交渲染")
         # ---- 1) 编译 ----
         try:
             result = self.compiler.compile(ir)
@@ -436,6 +441,9 @@ class RenderSession:
             #      还是"通道帮我们复用了"，日志里分不清
             handle = prior
         else:
+            if cancellation.cancelled():
+                return RenderOutcome(graph_id=gid, ok=False, failure=FailureKind.CANCELLED,
+                                     reason="任务已取消，未提交渲染", seconds=time.perf_counter() - t0)
             try:
                 handle = self.channel.submit(job)
             except Exception as exc:                          # noqa: BLE001
@@ -478,6 +486,9 @@ class RenderSession:
         """
         t0 = time.perf_counter()
 
+        if cancellation.cancelled():
+            return RenderOutcome(graph_id=job_id, ok=False, failure=FailureKind.CANCELLED,
+                                 reason="任务已取消，未提交渲染")
         from little_crew.runtime.channels.http import _is_local as _http_is_local
         import os as _os
 
@@ -511,12 +522,15 @@ class RenderSession:
         if reused:
             handle = prior
         else:
+            if cancellation.cancelled():
+                return RenderOutcome(graph_id=job_id, ok=False, failure=FailureKind.CANCELLED,
+                                     reason="任务已取消，未提交渲染", seconds=time.perf_counter() - t0)
             try:
                 handle = self.channel.submit(job)
             except Exception as exc:                          # noqa: BLE001
                 return RenderOutcome(
                     graph_id=job_id, ok=False,
-                    failure=FailureKind.CHANNEL_ERROR,
+                    failure=FailureKind.NEEDS_RECONCILE,
                     reason=f"提交异常 {type(exc).__name__}：{exc}",
                     seconds=time.perf_counter() - t0)
             self._remember_submission(self._submitted, idem, handle)
@@ -604,7 +618,8 @@ class RenderSession:
                 break
             if h.status in (JobStatus.FAILED, JobStatus.CANCELLED):
                 return RenderOutcome(
-                    graph_id=gid, ok=False, failure=FailureKind.JOB_FAILED,
+                    graph_id=gid, ok=False,
+                    failure=FailureKind.CANCELLED if h.status is JobStatus.CANCELLED else FailureKind.JOB_FAILED,
                     reason=(h.error.message if h.error else h.status.value),
                     compile_result=result, handle=h,
                     notice_count=notices,
@@ -622,6 +637,19 @@ class RenderSession:
                     notice_count=notices,
                     reused_submission=reused,
                     seconds=time.perf_counter() - t0)
+            if cancellation.cancelled():
+                if h.channel_id and callable(getattr(self.channel, "cancel", None)):
+                    try:
+                        self.cancel(h)
+                    except (ChannelError, OSError):
+                        pass
+                stopped = h.status is JobStatus.CANCELLED
+                return RenderOutcome(
+                    graph_id=gid, ok=False,
+                    failure=FailureKind.CANCELLED if stopped else FailureKind.NEEDS_RECONCILE,
+                    reason="供应商确认任务已取消" if stopped else "已停止等待，供应商任务状态待核对",
+                    compile_result=result, handle=h, notice_count=notices,
+                    reused_submission=reused, seconds=time.perf_counter() - t0)
             if time.time() > deadline:
                 # 超时同样是"可能还在跑" —— 服务端不会因为我们等够了就停下
                 return RenderOutcome(
@@ -646,11 +674,12 @@ class RenderSession:
             # 不只影响 local-gen —— **任何异步 HTTP 后端**（含 MiniMax 官方）
             # 都会因为这里没有节流而被自己打死。
             try:
-                time.sleep(self.poll_interval_s)
+                if not cancellation.wait(self.poll_interval_s):
+                    continue
                 h = self.channel.poll(h)
             except Exception as exc:                          # noqa: BLE001
                 return RenderOutcome(
-                    graph_id=gid, ok=False, failure=FailureKind.CHANNEL_ERROR,
+                    graph_id=gid, ok=False, failure=FailureKind.NEEDS_RECONCILE,
                     reason=f"轮询异常 {type(exc).__name__}：{exc}",
                     compile_result=result, handle=h,
                     notice_count=notices,
@@ -702,8 +731,12 @@ class RenderSession:
         """
         outs: list[RenderOutcome] = []
         for ir in irs:
+            if cancellation.cancelled():
+                break
             o = self.render(ir, expect=expect)
             outs.append(o)
+            if o.failure == FailureKind.CANCELLED:
+                break
             if (stop_on_channel_down
                     and o.failure == FailureKind.CHANNEL_UNAVAILABLE):
                 break
@@ -716,18 +749,43 @@ class RenderSession:
         return self.channel.reconcile(job_ids)
 
     def cancel(self, handle: JobHandle) -> None:
-        """中断并清掉本地在途记录 —— 否则后续会误判为"已提交"。"""
+        """请求中断。取消未获确认时保留本地在途记录用于对账。"""
         cancel = getattr(self.channel, "cancel", None)
         if callable(cancel):
             cancel(handle)
-        for k, v in list(self._submitted.items()):
-            if v.channel_id and v.channel_id == handle.channel_id:
-                del self._submitted[k]
+        if handle.status is JobStatus.CANCELLED:
+            for k, v in list(self._submitted.items()):
+                if v.channel_id and v.channel_id == handle.channel_id:
+                    del self._submitted[k]
 
 
 # ==========================================================================
 # 便捷函数
 # ==========================================================================
+
+def map_render_jobs(function, items, workers: int) -> list:
+    """Bound submissions, inherit cancellation and cost context, preserve input order."""
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+    from contextvars import copy_context
+
+    results = {}
+    jobs = iter(enumerate(items))
+    pending = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        while True:
+            while len(pending) < workers and not cancellation.cancelled():
+                job = next(jobs, None)
+                if job is None:
+                    break
+                index, item = job
+                pending[pool.submit(copy_context().run, function, item)] = index
+            if not pending:
+                break
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                results[pending.pop(future)] = future.result()
+    return [results[index] for index in sorted(results)]
+
 
 def render_ir(
     ir: Mapping[str, Any],

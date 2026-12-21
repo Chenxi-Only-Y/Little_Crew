@@ -159,7 +159,7 @@ def _structure() -> None:
     print()
     print("B. 结构约束")
 
-    src = inspect.getsource(EpisodeRunner.run)
+    src = inspect.getsource(EpisodeRunner._run)
     i_dir = src.find("_run_director")
     i_sb = src.find('"storyboard_artist"')
     check("D8 ★★ 导演在分镜**之前**被调用（晚于分镜就毫无意义）",
@@ -227,7 +227,7 @@ def _gaffer_wiring() -> None:
 
 def _order_both() -> None:
     """**顺序**：导演 -> 灯光 -> 分镜。三者写反任何一个，预算/光就不生效。"""
-    src = inspect.getsource(EpisodeRunner.run)
+    src = inspect.getsource(EpisodeRunner._run)
     i_d = src.find("_run_director")
     i_g = src.find("_run_gaffer")
     i_sb = src.find('"storyboard_artist"')

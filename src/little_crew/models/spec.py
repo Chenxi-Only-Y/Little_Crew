@@ -31,7 +31,7 @@
 ``models`` 只依赖 ``ir`` 与 ``governance``。**不依赖** ``capability`` 与 ``compiler``。
 `capability` 是"环境事实"（有哪些 class_type），`models` 是"模型声明"（想用哪些模型）；
 把二者绑在一起会让"换模型"必须改环境探测逻辑。
-二者的**交汇点在路由层**（``compiler/router.py``），那里同时看见两者。
+二者的**交汇点在路由层**（``models/routing.py``），那里同时看见两者。
 """
 
 from __future__ import annotations
@@ -136,8 +136,10 @@ class Capability:
     supports_controlnet: bool = False
     #: 上下文窗口（token）。仅文本模型相关。
     context_tokens: int | None = None
+    max_input_tokens: int | None = None
     #: 结构化输出可靠性（0~1）。JSON 模式实测稳定性。
     structured_output_score: float = 0.0
+    max_output_tokens: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -153,6 +155,8 @@ class Capability:
             "supportsLora": self.supports_lora,
             "supportsControlnet": self.supports_controlnet,
             "contextTokens": self.context_tokens,
+            **({"maxInputTokens":self.max_input_tokens} if self.max_input_tokens else {}),
+            **({"maxOutputTokens": self.max_output_tokens} if self.max_output_tokens else {}),
             "structuredOutputScore": self.structured_output_score,
         }
 
@@ -328,6 +332,7 @@ class Backend:
     auth_prefix: str = "Bearer "
     #: 供应商明确限制该模型只接受一个在途请求。
     serial_only: bool = False
+    wire_protocol: str = ""
 
     @property
     def is_local(self) -> bool:
@@ -348,6 +353,7 @@ class Backend:
             "authHeader": self.auth_header,
             "authPrefix": self.auth_prefix,
             "serialOnly": self.serial_only,
+            **({"wireProtocol": self.wire_protocol} if self.wire_protocol else {}),
             "requiredKinds": list(self.required_kinds),
             "weightFiles": list(self.weight_files),
             "loraFiles": list(self.lora_files),
@@ -411,6 +417,8 @@ class ModelSpec:
     maturity: Maturity = Maturity.BETA
     notes: str = ""
     provider_name: str = ""
+    #: 自定义配置可以声明尚未核实，不能借用目录的已核实状态。
+    license_verified: bool | None = None
 
     # ---- 通道查询 ------------------------------------------------------
 

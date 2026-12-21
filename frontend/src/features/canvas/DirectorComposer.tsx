@@ -1,30 +1,30 @@
+import { Modal } from "../../shared/ui/primitives";
+import { documentAccept, documentHint } from "../../shared/api/documents";
+import { directorAttachmentLimit, episodeScriptLimit } from "../../shared/productionLimits";
 import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
-import { ArrowUp, Check, ChevronDown, FileText, MousePointer2, Paperclip, Plus, Square, X, Zap } from "lucide-react";
-import catalog from "../../../../contracts/engines.json";
+import { ArrowUp, Check, SlidersHorizontal, FileText, MousePointer2, Paperclip, Plus, Square, X } from "lucide-react";
+import catalog from "../../../../contracts/engines.json" with { type: "json" };
 import type { CanvasModelChoice } from "../../shared/api/client";
 import type { EngineNode } from "./enginePlan";
 import { ModelMenu, type Effort } from "./ModelTuning";
 import { directorInputReferences, directorReferenceElement, readDirectorInput, type DirectorInputPart, type DirectorNodeReference } from "./directorInput";
 
 export type DirectorAttachment =
-  | { kind: "text"; name: string; text: string }
+  | { kind: "text"; name: string; text: string; label?:string; notice?:string; pages?:number }
   | { kind: "image" | "video" | "audio"; name: string; url: string }
   | DirectorNodeReference;
 type MentionRange = { range: Range; raw: string };
 export type DirectorMode = "auto" | "chat" | "orchestration" | "analysis";
-export type DirectorStrategy = "auto" | "fast" | "smart";
-export const directorModeLabels: Record<DirectorMode, string> = { auto: "自动", chat: "对话", orchestration: "编排", analysis: "重分析" };
-export const directorStrategyLabels: Record<DirectorStrategy, string> = { auto: "自动", fast: "快速", smart: "智能" };
-const strategyOptions = [
-  ["smart", "智能优先 · 对话与编排直连模型（写操作仍需确认）"],
-  ["auto", "混合策略 · 本地规则优先 + 模型兜底"],
-  ["fast", "仅本地规则 · 快、零模型费用"],
-] as const;
+export type DirectorAutomation = "suggest" | "low" | "authorized";
+const scopeLabels = { auto: "自动", work: "作品", season: "本季", episode: "本集", node: "选中节点" };
+export type DirectorScope = keyof typeof scopeLabels;
+export const directorModeLabels: Record<DirectorMode, string> = { auto: "标准", chat: "简短", orchestration: "标准", analysis: "重分析" };
+const automationLevels = ["suggest", "low", "authorized"] as const;
+const automationLabels = { suggest: "只建议", low: "低风险自动", authorized: "授权内自动" };
 const modeOptions = [
-  ["auto", "按需求自动切换对话或编排（推荐）"],
-  ["chat", "只读顾问 · 查全图/产物/设定但不改画布"],
-  ["orchestration", "导演编排 · 可提复合计划与派活确认卡"],
-  ["analysis", "深度重分析 · 强模型长上下文诊断"],
+  ["auto", "日常对话与画布调度"],
+  ["chat", "简短回复，较短上下文"],
+  ["analysis", "更长上下文，分析前确认"],
 ] as const;
 export type DirectorMentionHandle = { pickNode: (node: EngineNode) => boolean };
 
@@ -50,7 +50,7 @@ function ComposerMenu({ label, trigger, disabled, children }: {
       }}>{trigger}</button>
     <div className="director-composer-menu" id={id} ref={menu} popover="auto" role="dialog" aria-label={label}
       onToggle={event => {
-        if (event.newState === "open") event.currentTarget.querySelector("button")?.focus();
+        if (event.newState === "open") event.currentTarget.querySelector<HTMLElement>("button, input")?.focus();
       }}>{children(() => menu.current?.hidePopover())}</div>
   </>;
 }
@@ -63,16 +63,16 @@ function MenuOption({ children, onClick, selected }: { children: ReactNode; onCl
 
 const unconfigured = { id: "", title: "未配置云端模型", provider: "默认" };
 
-export function DirectorComposer({ value, mentionRef, onMentionActive, onChange, onSend, onStop, onUpload, onImportScript, onAttachmentLimit,
-  onRemove, mode, onMode, strategy, onStrategy, autoRun, onAutoRun, models, modelId, onModel, effort, onEffort, attachments, nodes, disabled,
+export function DirectorComposer({ value, scope = "auto", onScope, mentionRef, onMentionActive, onChange, onSend, onStop, onUpload, onImportScript, onAttachmentLimit,
+  onRemove, onEditDocument, mode, onMode, automation, onAutomation, models, modelId, onModel, effort, onEffort, attachments, nodes, disabled,
   thinking, uploading, selectedId, picking, onStartPick, onCancelPick, onLocateNode }: {
   value: DirectorInputPart[]; onChange: (parts: DirectorInputPart[]) => void;
+  scope?: DirectorScope; onScope?: (scope: DirectorScope) => void;
   mentionRef: Ref<DirectorMentionHandle>; onMentionActive: (active: boolean) => void;
   onSend: () => void; onStop: () => void; onUpload: (files: File[]) => void; onImportScript: (script?: string) => void;
-  onAttachmentLimit: () => void; onRemove: (index: number) => void;
+  onAttachmentLimit: () => void; onRemove: (index: number) => void; onEditDocument:(index:number,text:string)=>void;
   mode: DirectorMode; onMode: (mode: DirectorMode) => void;
-  strategy: DirectorStrategy; onStrategy: (strategy: DirectorStrategy) => void;
-  autoRun: boolean; onAutoRun: (next: boolean) => void;
+  automation: DirectorAutomation; onAutomation: (next: DirectorAutomation) => void;
   models: CanvasModelChoice[]; modelId: string;
   onModel: (model: string) => void; effort?: Effort; onEffort: (effort?: Effort) => void;
   attachments: DirectorAttachment[]; nodes: EngineNode[]; disabled: boolean; thinking: boolean; uploading: boolean;
@@ -80,6 +80,8 @@ export function DirectorComposer({ value, mentionRef, onMentionActive, onChange,
   onCancelPick: () => void; onLocateNode: (id: string) => void;
 }) {
   const files = useRef<HTMLInputElement>(null);
+  const [review,setReview]=useState<{index:number;text:string;name:string;notice?:string;label?:string}>();
+
   const editor = useRef<HTMLDivElement>(null);
   const published = useRef<DirectorInputPart[]>(null);
   const caret = useRef<Range>(null);
@@ -133,7 +135,7 @@ export function DirectorComposer({ value, mentionRef, onMentionActive, onChange,
     if (!input) return;
     const references = directorInputReferences(readDirectorInput(input));
     const existing = references.find(item => item.nodeId === node.id);
-    if (!existing && references.length + attachments.length >= 6) {
+    if (!existing && references.length + attachments.length >= directorAttachmentLimit) {
       onAttachmentLimit();
       return;
     }
@@ -191,14 +193,38 @@ export function DirectorComposer({ value, mentionRef, onMentionActive, onChange,
   }, [shown, onMentionActive]);
 
   return <form className="director-compose" onSubmit={event => { event.preventDefault(); onSend(); }}
+    onDragOver={event=>{if(event.dataTransfer.types.includes("Files")) event.preventDefault();}}
+    onDrop={event=>{
+      if(!event.dataTransfer.files.length) return;
+      event.preventDefault(); event.stopPropagation();
+      if (!locked) onUpload(Array.from(event.dataTransfer.files));
+    }}
     onPaste={event => {
       const pasted = Array.from(event.clipboardData.files);
       if (pasted.length && !locked) { event.preventDefault(); onUpload(pasted); }
     }}>
+    {uploading && <small className="director-reading" role="status">正在读取附件…</small>}
+    {review && <Modal open title={review.name} onOpenChange={open=>{if(!open) setReview(undefined);}}>
+      <div className="director-document">
+        <small>{review.label || "文档"} · {review.text.length.toLocaleString()} 字</small>
+        {review.notice && <p role="status">{review.notice}</p>}
+        <textarea aria-label="识别正文" rows={14} value={review.text} maxLength={episodeScriptLimit}
+          onChange={event=>setReview({...review,text:event.target.value})}/>
+        <footer><button type="button" onClick={()=>setReview(undefined)}>取消</button>
+          <button type="button" disabled={locked||!review.text.trim()} onClick={()=>{
+            onEditDocument(review.index,review.text); setReview(undefined);
+          }}>保留正文</button></footer>
+      </div>
+    </Modal>}
     {!!attachments.length && <div className="director-attachments" aria-label="已添加素材">
       {attachments.map((attachment, index) => <span className="director-attachment" key={attachment.name + "-" + index}>
         {attachment.kind === "image" && <img src={attachment.url} alt="" />}
-        <span title={attachment.name}>{attachment.name}</span>
+        {attachment.kind==="text" ? <button type="button" className="director-doc-open" disabled={locked}
+          title={attachment.notice || "查看和修正识别正文"} aria-label={"查看正文 "+attachment.name}
+          onClick={()=>setReview({index,...attachment})}>
+          <FileText size={14}/><span>{attachment.name}</span>
+          <small>{attachment.notice?"待核对":attachment.label}</small>
+        </button>:<span title={attachment.name}>{attachment.name}</span>}
         <button type="button" title="移除" aria-label={"移除 " + attachment.name} disabled={locked} onClick={() => onRemove(index)}><X size={13} /></button>
       </span>)}
     </div>}
@@ -252,7 +278,7 @@ export function DirectorComposer({ value, mentionRef, onMentionActive, onChange,
         }
         if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); onSend(); }
       }} />
-    <input type="file" ref={files} multiple hidden accept=".txt,.md,image/*,video/*,.wav" onChange={event => {
+    <input type="file" ref={files} multiple hidden accept={documentAccept+",image/*,video/*,.wav"} title={documentHint} onChange={event => {
       onUpload(Array.from(event.currentTarget.files ?? [])); event.currentTarget.value = "";
     }} />
     <div className="director-compose-toolbar">
@@ -265,24 +291,39 @@ export function DirectorComposer({ value, mentionRef, onMentionActive, onChange,
               .map(item => item.text).join("\n\n")); }}><FileText size={16} /><span>导入剧本并编排</span></MenuOption>
           </>}
         </ComposerMenu>
-        <ComposerMenu label="小导处理模式" disabled={locked}
-          trigger={<><span>{directorModeLabels[mode]}</span><ChevronDown size={13} /></>}>
-          {close => modeOptions.map(([key, detail]) => <MenuOption key={key} selected={mode === key} onClick={() => { onMode(key); close(); }}>
-            <span>{directorModeLabels[key]}<small>{detail}</small></span>
-          </MenuOption>)}
+        {onScope && <ComposerMenu label="操作范围" disabled={locked} trigger={<span>{scopeLabels[scope]} ▾</span>}>
+          {close => <>
+            <div className="director-preference-heading">操作范围</div>
+            {(Object.keys(scopeLabels) as DirectorScope[]).map(key =>
+              <MenuOption key={key} selected={scope === key} onClick={() => { onScope(key); close(); }}>
+                <span>{scopeLabels[key]}<small>{({
+                  auto: "按当前要求和画布判断", work: "共享设定、角色与素材", season: "分集计划、整季进度与调度",
+                  episode: "只修改当前集", node: selectedId ? "只修改选中节点" : "请先选中画布节点",
+                })[key]}</small></span>
+              </MenuOption>)}
+          </>}
+        </ComposerMenu>}
+        <ComposerMenu label="对话设置" disabled={locked}
+          trigger={<><SlidersHorizontal size={16} />{!onScope && <span>{automation === "suggest"
+            ? directorModeLabels[mode] : automationLabels[automation]}</span>}</>}>
+          {() => <>
+            <div className="director-preference-heading">回复深度</div>
+            {modeOptions.map(([key, detail]) => <MenuOption key={key}
+              selected={mode === key || mode === "orchestration" && key === "auto"} onClick={() => onMode(key)}>
+              <span>{directorModeLabels[key]}<small>{detail}</small></span>
+            </MenuOption>)}
+            <div className="director-automation-level">
+              <div className="director-preference-heading">执行权限</div>
+              <input type="range" min={0} max={2} step={1} value={automationLevels.indexOf(automation)}
+                aria-label="自动化程度" aria-valuetext={automationLabels[automation]}
+                onChange={event => onAutomation(automationLevels[event.currentTarget.valueAsNumber])} />
+              <div>{automationLevels.map(level => <button type="button" key={level} aria-pressed={level === automation}
+                onClick={() => onAutomation(level)}>{automationLabels[level]}</button>)}</div>
+              <small>{automation === "authorized" ? "增加本地批量、重试、返工和暂停、继续。计费和高风险操作需确认。"
+                : automation === "low" ? "自动应用低风险编辑和本地单目标运行，重试和批量运行需确认。" : "先展示方案，确认后再执行。"}</small>
+            </div>
+          </>}
         </ComposerMenu>
-        <ComposerMenu label="执行策略" disabled={locked}
-          trigger={<><span>{directorStrategyLabels[strategy]}</span><ChevronDown size={13} /></>}>
-          {close => strategyOptions.map(([key, detail]) => <MenuOption key={key} selected={strategy === key} onClick={() => { onStrategy(key); close(); }}>
-            <span>{directorStrategyLabels[key]}<small>{detail}</small></span>
-          </MenuOption>)}
-        </ComposerMenu>
-        <button type="button" role="switch" aria-checked={autoRun} disabled={locked}
-          className={autoRun ? "director-tool director-autorun-toggle is-active" : "director-tool director-autorun-toggle"}
-          title="开启后非高风险提案与工作流运行免确认直接执行（高风险与删改仍需确认）"
-          onClick={() => onAutoRun(!autoRun)}>
-          <Zap size={13} /><span>{autoRun ? "免确认·开" : "免确认"}</span>
-        </button>
       </div>
       <div className="director-compose-right">
         <ModelMenu label={mode === "analysis" ? "小导重分析模型" : "小导快模型"} model={modelId}

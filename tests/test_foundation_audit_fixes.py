@@ -28,7 +28,9 @@ if str(SRC) not in sys.path:
 # ---------------------------------------------------------------------------
 
 
-def test_architecture_guard_enforces_version_and_config():
+def test_architecture_guard_enforces_version_and_config(monkeypatch):
+    # Check the production default, independent of an isolated test credentials file.
+    monkeypatch.delenv("LC_SECRETS_FILE", raising=False)
     res = subprocess.run(
         [sys.executable, str(Path(__file__).resolve().parent / "test_architecture.py")],
         cwd=Path(__file__).resolve().parents[1],
@@ -197,7 +199,80 @@ def test_ir_image_request_prop_binding_cannot_overwrite_kind():
 # ---------------------------------------------------------------------------
 
 
-def test_license_allow_unverified_still_enforces_rules_and_eu_revenue():
+def test_legacy_image_paths_check_authorization_before_transport(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from little_crew.api.server import ApiServer
+    from little_crew.models import http_image
+    from little_crew.runtime import sudorelay_edits
+
+    monkeypatch.setenv("LITTLE_CREW_REQUIRE_VERIFIED_LICENSE", "true")
+    monkeypatch.setenv("LITTLE_CREW_RUNS_DIR", str(tmp_path / "runs"))
+    monkeypatch.setattr(http_image, "select_image_backend",
+                        lambda _: SimpleNamespace(request_model="unregistered-model", endpoint="https://fixture.invalid"))
+    api = ApiServer()
+    render = Mock()
+    monkeypatch.setattr(api.handlers, "shot", render)
+    result = api.route("POST", "/v1/shot", {"render": True, "prompt": "test"})
+    assert result[0] == 400 and "授权未通过" in result[1]["error"]
+    render.assert_not_called()
+    transport = Mock()
+    monkeypatch.setattr(sudorelay_edits.net, "urlopen", transport)
+    reply = sudorelay_edits.edit_image(tmp_path / "fixture.png", "test", model="unregistered-model", api_key="fixture")
+    assert not reply["ok"] and "授权未通过" in reply["error"]
+    transport.assert_not_called()
+
+
+def test_model_execution_checks_deployment_and_explicit_unverified_config(monkeypatch):
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    from little_crew.agent import llm
+    from little_crew.governance.license import LicenseGate
+
+    monkeypatch.setenv("LITTLE_CREW_ALLOW_UNVERIFIED", "0")
+    monkeypatch.setenv("LITTLE_CREW_REQUIRE_VERIFIED_LICENSE", "false")
+    monkeypatch.setenv("DEPLOY_REGION", "global")
+    monkeypatch.setenv("DEPLOY_COMMERCIAL", "false")
+    LicenseGate().require("unknown-dev-model")
+    transport = Mock()
+    monkeypatch.setattr(llm._net, "urlopen", transport)
+    client = llm.LlmClient("deepseek-flash", api_key="fixture")
+    client.spec = replace(client.spec, license_id="sdxl-base-1.0", license_verified=False)
+    with pytest.raises(llm.LLMError, match="授权未核实"):
+        client.chat("test")
+    transport.assert_not_called()
+
+    monkeypatch.setenv("DEPLOY_COMMERCIAL", "true")
+    with pytest.raises(ValueError, match="无授权记录"):
+        LicenseGate().require("unknown-commercial-model")
+    monkeypatch.setenv("LITTLE_CREW_ALLOW_UNVERIFIED", "1")
+    monkeypatch.setenv("LITTLE_CREW_REQUIRE_VERIFIED_LICENSE", "true")
+    with pytest.raises(ValueError, match="无授权记录"):
+        LicenseGate().require("unknown-commercial-model")
+
+
+@pytest.mark.parametrize("mode, drift", [
+    ("missing", "PORT_MISSING"), ("type", "PORT_TYPE_CHANGED"),
+])
+def test_required_sampler_port_drift_prevents_compilation(mode, drift):
+    from little_crew.capability.capability import probe_from_object_info
+    from little_crew.compiler.compiler import ComfyCompiler, CompileError
+    from little_crew.compiler.test_compiler import env_full, shot_ir
+
+    info = env_full()
+    inputs = info["KSampler"]["input"]["required"]
+    if mode == "missing":
+        del inputs["latent_image"]
+    else:
+        inputs["latent_image"] = ("IMAGE",)
+    with pytest.raises(CompileError) as error:
+        ComfyCompiler(probe_from_object_info(info)).compile(shot_ir())
+    assert any(item["kind"] == drift and item["port"] == "latent_image" for item in error.value.detail["drifts"])
+
+
+def test_license_gate_checks_commercial_use_and_revenue_with_region_metadata():
     from little_crew.governance.license import (
         DeploymentContext,
         LicenseGate,
@@ -229,7 +304,8 @@ def test_license_allow_unverified_still_enforces_rules_and_eu_revenue():
         assert d_ok.allowed and d_ok.attribution_text == "By X"
 
     assert not gate.check("rev-cap", DeploymentContext(commercial=True, annual_revenue_usd=100_000)).allowed
-    assert not gate.check("eu-block", DeploymentContext(region=" de ")).allowed
+    assert gate.check("eu-block", DeploymentContext(region=" de ")).allowed
+    assert gate.info("eu-block").as_dict()["excludedRegions"] == ["EU"]
     assert lookup_license("GLM-5.3-flash") is not None
     assert lookup_license("image-cloud") is not None
     assert lookup_license("breeze-tts-local") is not None
@@ -309,6 +385,34 @@ def test_governance_helpers_fixes():
     sp = speech_plan("一句很长很长的话需要控制字数。", shot_seconds=2.0, max_length=6)
     assert sp["advice"]["segments"] == len(sp["segments"]) >= 2
     assert sp["advice"]["estimatedSeconds"] == sp["estimate"]
+
+
+def test_provider_settings_save_to_local_catalog(tmp_path, monkeypatch):
+    from little_crew.api.provider_settings import read_providers, save_provider
+    from little_crew.models.custom_providers import load_custom_providers
+
+    (tmp_path / "src" / "little_crew").mkdir(parents=True)
+    config = tmp_path / "config"
+    config.mkdir()
+    monkeypatch.delenv("LITTLE_CREW_PROVIDERS_FILE", raising=False)
+    monkeypatch.setenv("LITTLE_CREW_CONFIG_DIR", str(config))
+    starter = {"id": "fixture", "displayName": "Starter", "baseUrl": "https://starter.example/v1",
+               "protocol": "openai.images", "models": [{"id": "test-image", "task": "image.t2i"}]}
+    template = config / "providers.custom.json"
+    initial = json.dumps({"version": 2, "providers": [starter]})
+    template.write_text(initial, encoding="utf-8")
+
+    assert read_providers()["custom"][0]["displayName"] == "Starter"
+    selected = {**starter, "displayName": "User provider", "baseUrl": "https://user.example/v1"}
+    saved = save_provider({"provider": selected})
+    assert saved["customPath"] == str(config / "providers.local.json")
+    assert template.read_text(encoding="utf-8") == initial
+    models, problems = load_custom_providers()
+    assert not problems and models[0].backends[0].endpoint == "https://user.example/v1"
+
+    save_provider({"remove": True, "provider": {"id": "fixture"}})
+    assert read_providers()["custom"] == []
+    assert load_custom_providers() == ([], [])
 
 
 def test_models_template_and_custom_providers_and_http_image():
@@ -571,6 +675,28 @@ def test_agent_blind_and_orchestrator_wiring_fc5():
     assert gate_res.inconclusive is True and gate_res.passed is False
 
 
+def test_script_review_uses_generation_model_evidence(monkeypatch):
+    from little_crew.agent.messages import ReviewFeedback, ScriptDraft, Verdict
+    from little_crew.agent.orchestrator import CrewOrchestrator
+    from little_crew.agent.protocol import CallResult
+
+    for parallel in ("0", "1"):
+        monkeypatch.setenv("LITTLE_CREW_REVIEW_PARALLEL", parallel)
+        crew = CrewOrchestrator()
+        draft = ScriptDraft(frm="screenwriter", to="dramaturge", episode_id="E01", title="车站",
+                            scenes=({"id": "S01", "text": "一列火车经过站台。"},))
+        crew.bind("screenwriter", lambda **_: CallResult.success({"script.draft": draft},
+                  evidence=[{"kind": "llm-call", "servedModel": "DeepSeek-V4-Flash"}]))
+        crew.bind("dramaturge", lambda **_: CallResult.success({"script.critique": ReviewFeedback(
+            frm="dramaturge", to="screenwriter", verdict=Verdict.PASS, reviewer_model="deepseek-v4-pro")}))
+        crew.bind("story_editor", lambda **_: CallResult.success({"style.guard": ReviewFeedback(
+            frm="story_editor", to="screenwriter", verdict=Verdict.PASS, reviewer_model="glm-5-flash")}))
+        cycle = crew.run_script_cycle({"source.novel": "一列火车经过站台。"}, max_rounds=1)
+        assert not cycle.accepted
+        assert cycle.rounds[0].reviews[0].generator_model == "DeepSeek-V4-Flash"
+        assert "同属模型族" in cycle.rounds[0].invalidated_reason
+
+
 def test_agent_protocol_fc8_and_p1_19():
     from little_crew.agent.protocol import (
         AgentDecision,
@@ -661,6 +787,27 @@ def test_budget_ledger_fc9_and_cancellation_fc10():
             r2 = pool.submit(ctx2.run, process_runner._cancelled).result()
         assert r1 is True and r2 is True
     assert cancellation.cancelled() is False
+
+
+@pytest.mark.parametrize("severity,suggestion", [
+    ("blocker", ""),
+    ("major", "（模型未给出修改建议 —— 仍按阻断处理，需人工确认）"),
+])
+def test_review_preserves_hard_blocker_when_model_omits_repair(severity, suggestion):
+    from little_crew.agent.messages import ReviewFeedback, Severity, Verdict
+    from little_crew.agent.orchestrator import merge_reviews
+
+    feedback = ReviewFeedback.from_dict({
+        "from": "reviewer", "to": "director", "verdict": "pass",
+        "score": {"dimensions": {"Quality": 100}, "claimed_score": 100},
+        "issues": [{"severity": severity, "dimension": "quality",
+                    "problem": "剧本缺少结局", "suggestion": suggestion}],
+    })
+    assert feedback.issues[0].severity is Severity.BLOCKER
+    verdict, score, _, _, reason = merge_reviews([feedback], threshold=0)
+    assert score == 100
+    assert verdict is Verdict.ESCALATE
+    assert "没有任何可执行的返工指令" in reason
 
 
 def test_messages_and_llm_p1_16_17_and_ir_bridge_22():
@@ -853,3 +1000,45 @@ def test_re_audit_edge_cases():
             with pytest.raises(LLMError):
                 client.chat("hi")
     assert attempt_b["n"] == 1
+
+
+def test_execution_routes_only_selected_backend_and_declared_video_modes(monkeypatch):
+    from little_crew.compiler.router import route_execution
+    from little_crew.models.spec import Backend, BackendKind, Capability, ModelSpec, TaskKind
+
+    monkeypatch.setenv("LITTLE_CREW_REQUIRE_VERIFIED_LICENSE", "true")
+    local = Backend(kind=BackendKind.HTTP, endpoint="http://127.0.0.1:8080")
+    cloud = Backend(kind=BackendKind.HTTP, endpoint="https://fixture.invalid")
+    model = ModelSpec("demo", "Demo", TaskKind.VIDEO_T2V, (local, cloud),
+                      capability=Capability(video_modes=("video.i2v",)), license_id="sdxl-base-1.0")
+    assert route_execution(model, cloud, TaskKind.VIDEO_I2V, channel="api") is cloud
+    lan = Backend(kind=BackendKind.HTTP, endpoint="http://192.168.1.2:8100")
+    lan_spec = ModelSpec("lan", "LAN", TaskKind.VIDEO_I2V, (lan,), license_id="sdxl-base-1.0")
+    assert route_execution(lan_spec, lan, TaskKind.VIDEO_I2V, channel="local") is lan
+    with pytest.raises(ValueError, match="通道"):
+        route_execution(model, local, TaskKind.VIDEO_I2V, channel="api")
+    with pytest.raises(ValueError, match="任务"):
+        route_execution(model, cloud, TaskKind.VIDEO_REF2V)
+    with pytest.raises(ValueError, match="任务"):
+        route_execution(model, cloud, TaskKind.IMAGE_T2I)
+
+
+def test_main_render_rejects_text_model_before_transport():
+    from little_crew.runtime.run_options import pick_main_spec
+
+    with pytest.raises(ValueError, match="任务"):
+        pick_main_spec("deepseek-flash")
+
+
+def test_text_only_model_rejects_image_before_transport(monkeypatch):
+    from dataclasses import replace
+    from unittest.mock import Mock
+    from little_crew.agent import llm
+
+    client = llm.LlmClient("deepseek-flash", api_key="fixture")
+    client.spec = replace(client.spec, capability=replace(client.spec.capability, supports_reference_image=False))
+    request = Mock()
+    monkeypatch.setattr(llm._net, "urlopen", request)
+    with pytest.raises(llm.LLMError, match="supports_reference_image"):
+        client.chat_image("check", "AA==")
+    request.assert_not_called()

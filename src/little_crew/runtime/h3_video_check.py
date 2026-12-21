@@ -23,7 +23,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-from little_crew.models.spec import Backend, BackendKind
+from little_crew.models.spec import Backend, BackendKind, ModelSpec, TaskKind
 from little_crew.runtime.h3_video import (
     DEFAULT_SECONDS,
     DEFAULT_STEPS,
@@ -81,12 +81,8 @@ class _FakeRegistry:
         if model_id != "minimax-h3":
             return None
 
-        class _Spec:
-            pass
-
-        s = _Spec()
-        s.backends = tuple(self._b)
-        return s
+        return ModelSpec(model_id, "H3 fixture", TaskKind.VIDEO_I2V, tuple(self._b),
+                         license_id="sdxl-base-1.0")
 
 
 def _b(endpoint: str, *, local: bool, async_: bool = True) -> Backend:

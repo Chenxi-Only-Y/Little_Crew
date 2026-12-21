@@ -25,6 +25,7 @@ R3（对账）需要持久化，本类只做进程内记录；持久化由 ``run
 from __future__ import annotations
 
 from little_crew import net as _net
+from little_crew.agent import cancellation
 
 import json
 import os
@@ -329,6 +330,7 @@ class HttpChannel:
                 method="GET",
                 url=self.backend.endpoint.rstrip("/") + path,
                 body=None,
+                timeout=min(10, self.timeout_s) if cancellation.current() else self.timeout_s,
             )
         except ChannelError as e:
             # ⚠️ **查询失败不等于任务失败**（2026-10-23 审计 M-16）。
@@ -345,7 +347,9 @@ class HttpChannel:
         state = str(extract_path(raw, "status") or extract_path(raw, "state") or "")
         success = self.backend.status_success_value
         failures = _failure_values(self.backend)
-        if state == success:
+        if state.strip().lower() in {'cancelled', 'canceled'}:
+            handle.status = JobStatus.CANCELLED
+        elif state == success:
             self._absorb_sync_result(handle, raw)
         elif state.strip().lower() in failures:
             handle.status = JobStatus.FAILED
@@ -366,12 +370,15 @@ class HttpChannel:
                 yield ProgressEvent(1, 1, "item", "已完成")
             return
         for i in range(self.max_polls):
+            if cancellation.cancelled():
+                return
             handle = self.poll(handle)
             yield ProgressEvent(i + 1, self.max_polls, "poll",
                                 f"轮询第 {i+1} 次，状态 {handle.status.value}")
             if handle.status.terminal:
                 return
-            time.sleep(self.poll_interval_s)
+            if not cancellation.wait(self.poll_interval_s):
+                return
 
     # ---- 回收 ----------------------------------------------------------
 
@@ -395,14 +402,16 @@ class HttpChannel:
                 "同步 HTTP 请求无法中断（服务端已在执行且可能已计费）",
                 retryable=False,
             )
-        if not self.backend.status_path:
-            raise ChannelError("F-SUBMIT-API", "通道未声明 status_path，无法构造取消请求")
+        if not handle.channel_id or "{task_id}" not in (self.backend.status_path or ""):
+            raise ChannelError("F-SUBMIT-API", "无法按任务编号取消，请核对供应商任务")
         # 约定的取消端点：与状态查询同路径，DELETE
         path = self.backend.status_path.replace("{task_id}", handle.channel_id)
         try:
-            self._request_raw("DELETE",
-                              self.backend.endpoint.rstrip("/") + path, None)
-            handle.status = JobStatus.CANCELLED
+            response = self._request_raw("DELETE", self.backend.endpoint.rstrip("/") + path,
+                                         None, timeout=min(5, self.timeout_s))
+            # An accepted DELETE does not establish that the provider stopped billing.
+            state = str(response.get("status") or response.get("state") or "").strip().lower()
+            handle.status = JobStatus.CANCELLED if state in {"cancelled", "canceled"} else JobStatus.UNKNOWN
         except ChannelError as e:
             raise ChannelError("F-SUBMIT-API",
                                f"取消请求失败: {e.message}", retryable=True) from e

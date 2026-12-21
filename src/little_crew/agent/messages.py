@@ -521,6 +521,9 @@ def _location_from(raw: Any) -> IssueLocation:
                          asset=str(raw.get("asset") or ""))
 
 
+_MISSING_BLOCKER_SUGGESTION = "（模型未给出修改建议 —— 仍按阻断处理，需人工确认）"
+
+
 def _issue_from(raw: Mapping[str, Any]) -> ReviewIssue | None:
     """一条意见。**构造不出就降级保留，不丢**。
 
@@ -535,17 +538,17 @@ def _issue_from(raw: Mapping[str, Any]) -> ReviewIssue | None:
 
     那正是本项目最忌讳的「看起来通过」。所以：
       · `problem` 为空 -> 真的没有内容，返回 None（调用方计数）
-      · BLOCKER 缺 `suggestion` -> **保留**，等级记为 MAJOR（同样是 blocking），
-        并把「模型没给建议」写进 suggestion，让返工环节看得见
+      · BLOCKER 缺 `suggestion` -> 保留阻断级别，并标记需要人工给出返工建议
     """
     problem = str(raw.get("problem") or "").strip()
     if not problem:
         return None
     severity = _enum_or(Severity, raw.get("severity"), Severity.MINOR)
     suggestion = str(raw.get("suggestion") or "").strip()
+    if severity is Severity.MAJOR and suggestion == _MISSING_BLOCKER_SUGGESTION:
+        severity = Severity.BLOCKER
     if severity is Severity.BLOCKER and not suggestion:
-        severity = Severity.MAJOR
-        suggestion = "（模型未给出修改建议 —— 仍按阻断处理，需人工确认）"
+        suggestion = _MISSING_BLOCKER_SUGGESTION
     try:
         return ReviewIssue(
             severity=severity,
@@ -771,8 +774,9 @@ class ReviewFeedback(Message):
                 dropped_i += 1
                 continue
             issues.append(got)
-            if (str(r.get("severity") or "").lower() == "blocker"
-                    and not str(r.get("suggestion") or "").strip()):
+            if (got.severity is Severity.BLOCKER
+                    and (not str(r.get("suggestion") or "").strip()
+                         or _enum_or(Severity, r.get("severity"), Severity.MINOR) is Severity.MAJOR)):
                 coerced_i += 1
         hints: list[RepairHint] = []
         dropped_h = 0
@@ -793,7 +797,7 @@ class ReviewFeedback(Message):
             if dropped_h:
                 parts.append(f"丢弃无法构造的返工指令 {dropped_h} 条")
             if coerced_i:
-                parts.append(f"{coerced_i} 条 BLOCKER 缺建议（按 MAJOR 保留，仍阻断）")
+                parts.append(f"{coerced_i} 条 BLOCKER 缺建议，保留阻断，需人工确认")
             note = f"{note} [还原告警] " + " / ".join(parts)
             note = note.strip()
         kw = _msg_kwargs(d, frm=frm, to=to)
@@ -996,6 +1000,7 @@ class ShotList(Message):
     shots: tuple[Shot, ...] = ()
     #: 总时长（秒）
     total_seconds: float = 0.0
+    scene_design: dict[str, dict[str, str]] = field(default_factory=dict)
 
     @property
     def shot_count(self) -> int:
@@ -1009,15 +1014,21 @@ class ShotList(Message):
             "totalSeconds": self.total_seconds,
             "shots": [s.as_dict() for s in self.shots],
         })
+        if self.scene_design:
+            d["sceneDesign"] = self.scene_design
         return d
 
 
-#: 单镜时长范围（秒）。2026-12-06 起：平台只设最短 4 秒，**上限不封顶**，
-#: 由所选视频模型自己的能力决定（本机 H3 10s、wan2.2 5.04s、云端 seedance 30s…）。
-#: 镜头表生成时尚未选模型，按 4–30s（已接入模型上限的最大值）排期；到视频阶段
-#: 再按具体模型范围校验。
+#: 常规镜头按 4–30 秒排期。显式插镜按剪辑时长排期，通道另算提交时长。
+MIN_INSERT_SECONDS = 2.0
 MIN_SHOT_SECONDS = 4.0
 MAX_SHOT_SECONDS = 30.0
+
+
+def shot_minimum(direction) -> float:
+    if isinstance(direction, dict) and direction.get("shortInsert") is True:
+        return MIN_INSERT_SECONDS
+    return MIN_SHOT_SECONDS
 
 #: 单个镜头同框角色的上限。
 #:

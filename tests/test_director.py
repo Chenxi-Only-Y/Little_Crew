@@ -92,7 +92,7 @@ def test_bulk_delete_products_decodes_to_keep_plan(tmp_path, monkeypatch):
     assert not {"prop.image", "shot.video", "shot.voice", "episode.master"} & products
 
 
-def test_plan_trim_to_white_model_can_drop_delivery_gates(tmp_path, monkeypatch):
+def test_plan_trim_to_white_model_can_drop_delivery_gates(blender_extension, tmp_path, monkeypatch):
     """只留白模链时可以把成片和审核门禁一起去掉；仍有成片时则禁止移除审核。"""
     from little_crew.runtime import director_policy
 
@@ -109,7 +109,7 @@ def test_plan_trim_to_white_model_can_drop_delivery_gates(tmp_path, monkeypatch)
     )
 
 
-def test_model_add_count_creates_multiple_nodes(tmp_path, monkeypatch):
+def test_model_add_count_creates_multiple_nodes(blender_extension, tmp_path, monkeypatch):
     """action=add + count 一次加多个同类节点（例如 3 个白模节点）。"""
     from little_crew.runtime import director_policy
 
@@ -126,7 +126,7 @@ def test_model_add_count_creates_multiple_nodes(tmp_path, monkeypatch):
     assert len(added) == 3, added
 
 
-def test_director_splits_series_into_independent_storyboard_plans(tmp_path, monkeypatch):
+def test_director_splits_series_into_independent_storyboard_plans(blender_extension, tmp_path, monkeypatch):
     api, _, _ = setup(tmp_path, monkeypatch)
     first = "[场1] 站台\n[道具] 怀表\n@林夏 握紧怀表。车灯亮起。"
     second = "[场1] 车厢\n@林夏 在车厢坐下。她看向窗外。"
@@ -300,13 +300,21 @@ def test_director_plans_nodes_and_protects_gate(tmp_path, monkeypatch):
     assert [entry["artifact"] for entry in build_engine_plan(edit["request"])["nodes"]].count("scene.image") == 1
 
 
-def test_director_runs_using_the_shared_workflow(tmp_path, monkeypatch):
+@pytest.mark.parametrize("via_selection", [True, False])
+def test_director_runs_using_the_shared_workflow(tmp_path, monkeypatch, via_selection):
     api, context, target = setup(tmp_path, monkeypatch)
     status, card = propose(api, context, "运行选中节点")
     assert status == 200 and card["cost"]["estimatedCny"] == 0, card
     assert not api.runs.all()
-    status, started = confirm(api, context, card)
+    assert card["nodeExecution"]["target"] == target
+    if via_selection:
+        status, started = api.route("POST", "/v1/director/confirm", {
+            "id": card["id"], "context": context, "confirmed": True, "selectedNodeIds": [target],
+        })
+    else:
+        status, started = confirm(api, context, card)
     assert status == 202, started
+    assert started["nodeScope"] == {"target": target, "writes": [target], "reads": []}
     task_url = "/v1/director/tasks/" + started["runId"]
     deadline = monotonic() + 6
     while True:
@@ -448,6 +456,7 @@ def test_multiple_mutation_calls_still_create_only_one_confirmation_card(tmp_pat
 
 def test_model_edit_action_changes_params_and_models(tmp_path, monkeypatch):
     """小导可以改节段参数/模型：edit 动作会进画布 diff，且标为自动应用。"""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "offline-test")
     from little_crew.runtime import director_policy
 
     api, context, target = setup(tmp_path, monkeypatch)
@@ -500,7 +509,7 @@ def test_model_batch_delete_removes_multiple_nodes_in_one_proposal(tmp_path, mon
     assert code == 200 and change["op"] == "remove", change
 
 
-def test_dispatch_scope_supports_batch_runs(tmp_path, monkeypatch):
+def test_dispatch_scope_supports_batch_runs(film_extension, tmp_path, monkeypatch):
     """“全部运行”必须一次提交整段流水线，而不是一个节点一个节点地提。"""
     from little_crew.runtime import director_policy
 
@@ -522,17 +531,17 @@ def test_dispatch_scope_supports_batch_runs(tmp_path, monkeypatch):
         )
 
 
-def test_model_tool_mismatch_auto_elevates_or_hints(tmp_path, monkeypatch):
-    """模型选错工具时：能改走别的工具就自动改，只读类请求给提示而不是权限报错。"""
+def test_model_tool_mismatch_cannot_widen_scope(tmp_path, monkeypatch):
     from little_crew.runtime import director_policy
+    from little_crew.runtime.director_harness import DirectorBlocked
 
     api, context, _ = setup(tmp_path, monkeypatch)
     replan = director_policy.TOOL_ACTIONS["replan"]
-    # “运行镜头表”被 replan 工具提交：应自动改走 dispatch 权限，并在提案里说明。
-    result = api.director.propose({"message": "运行镜头表", "context": context},
-                                  allowed_actions=replan, from_model=True, tool="replan")
-    assert result["kind"] == "proposal" and result["op"] == "run", result
-    assert "自动" in (result.get("reply") or ""), result
+    for allowed, tool in ((replan, "replan"), (director_policy.READ_ACTIONS, None)):
+        with pytest.raises(DirectorBlocked):
+            api.director.propose({"message": "运行镜头表", "context": context},
+                                 allowed_actions=allowed, from_model=True, tool=tool)
+    assert not api.director._pending
     # “查看进度”是只读请求，不应该报“无权”，而是给一句操作提示。
     hint = api.director.propose({"message": "查看当前进度", "context": context},
                                 allowed_actions=replan, from_model=True, tool="replan")
@@ -592,7 +601,7 @@ def test_director_rerun_resolves_the_exact_node_id(tmp_path, monkeypatch):
     assert code == 200 and clarification["kind"] == "clarification" and "场次" in clarification["reply"]
 
 
-def test_run_all_white_model_selects_every_previs_node(tmp_path, monkeypatch):
+def test_run_all_white_model_selects_every_previs_node(blender_extension, tmp_path, monkeypatch):
     api, context, _ = setup(tmp_path, monkeypatch)
     context["request"]["additions"].extend([
         {"id": "p1", "artifact": "previs.layouts", "position": {"x": 620, "y": 0}},
@@ -602,10 +611,10 @@ def test_run_all_white_model_selects_every_previs_node(tmp_path, monkeypatch):
     assert status == 200 and reply["kind"] == "proposal" and reply["op"] == "run", reply
     selected = [row["id"] for row in reply["affected"] if row.get("defaultSelected")]
     assert selected == ["previs.layouts:manual-p1", "previs.layouts:manual-p2"], reply["affected"]
-    assert reply["autoRun"] is True
+    assert reply["autoRun"] is False and reply["highRisk"] is True
 
 
-def test_auto_run_queues_every_selected_white_model(tmp_path, monkeypatch):
+def test_confirmed_run_queues_every_selected_white_model(blender_extension, tmp_path, monkeypatch):
     api, context, _ = setup(tmp_path, monkeypatch)
     context["request"]["additions"].extend([
         {"id": "p1", "artifact": "previs.layouts", "position": {"x": 620, "y": 0}},
@@ -627,7 +636,7 @@ def test_auto_run_queues_every_selected_white_model(tmp_path, monkeypatch):
     assert len(calls) == 1 and set(calls[0].get("onlyTargets") or ()) == set(selected), calls
 
 
-def test_render_message_maps_to_previs_rendering(tmp_path, monkeypatch):
+def test_render_message_maps_to_previs_rendering(blender_extension, tmp_path, monkeypatch):
     api, context, _ = setup(tmp_path, monkeypatch)
     context["request"]["additions"].extend([
         {"id": "p1", "artifact": "previs.layouts", "position": {"x": 620, "y": 0}},
@@ -652,7 +661,7 @@ def test_director_can_dispatch_review_node_but_not_write_verdict(tmp_path, monke
     assert status == 200 and card["kind"] == "proposal" and card["op"] == "run", card
 
 
-def test_director_references_series_asset_and_timeline(tmp_path, monkeypatch):
+def test_director_references_series_asset_and_timeline(film_extension, tmp_path, monkeypatch):
     api, context, _ = setup(tmp_path, monkeypatch)
     context["request"]["additions"].append({"id": "img", "artifact": "shot.image", "shotNumber": 1,
                                             "position": {"x": 620, "y": 0}})
@@ -679,7 +688,7 @@ def test_director_references_series_asset_and_timeline(tmp_path, monkeypatch):
     assert status == 200 and change["edits"]["episode.master:manual-master"]["timelineEdit"]["ratio"] == "16:9", change
 
 
-def test_director_edits_previs_layout_via_patch(tmp_path, monkeypatch):
+def test_director_edits_previs_layout_via_patch(blender_extension, tmp_path, monkeypatch):
     api, context, _ = setup(tmp_path, monkeypatch)
     context["request"]["additions"].append({"id": "p1", "artifact": "previs.layouts", "position": {"x": 620, "y": 0}})
     from little_crew.runtime import director_policy
@@ -723,13 +732,13 @@ def test_director_submits_unpriced_cloud_run_after_one_confirmation(tmp_path, mo
     context["edits"][target]["model"] = "deepseek-flash"
     status, card = propose(api, context, "运行选中节点")
     assert status == 200 and card["cost"]["estimatedCny"] is None and not card["manualRun"], card
-    assert card["autoRun"] is True, card
+    assert card["autoRun"] is False and card["highRisk"] is True, card
     status, change = confirm(api, context, card)
     assert status in (200, 202) and change.get("runId") and not change.get("handoff"), change
     assert api.runs.all()
 
 
-def test_director_auto_connects_gate_after_user_says_connect(tmp_path, monkeypatch):
+def test_director_auto_connects_gate_after_user_says_connect(film_extension, tmp_path, monkeypatch):
     api, context, _ = setup(tmp_path, monkeypatch)
     context["request"]["additions"] = [row for row in context["request"]["additions"] if row["id"] != "audit"]
     context["selected"] = "episode.master:manual-master"
@@ -737,7 +746,7 @@ def test_director_auto_connects_gate_after_user_says_connect(tmp_path, monkeypat
     assert status == 200 and first["kind"] == "clarification" and "接" in first["reply"], first
     status, card = propose(api, context, "接")
     assert status == 200 and card["kind"] == "proposal" and card["op"] == "run", card
-    assert card["autoRun"] is True
+    assert card["autoRun"] is False and card["highRisk"] is True
     monkeypatch.setattr(api.director, "_dispatch", lambda *args, **kwargs: (202, {"runId": "r1"}))
     status, change = confirm(api, context, card)
     assert status in (200, 202) and change["planRepair"] is True, change
@@ -762,7 +771,7 @@ def test_short_questions_and_plain_run_are_understood(tmp_path, monkeypatch):
     ({"effectiveVerdict": "REVISE"}, "需要独立合成前检查通过"),
     (None, "需要独立合成前检查通过"),
 ])
-def test_director_master_uses_normalized_independent_review(tmp_path, monkeypatch, review, error):
+def test_director_master_uses_normalized_independent_review(film_extension, tmp_path, monkeypatch, review, error):
     calls = []
     monkeypatch.setattr(node_workflow_roles, "assemble_clips", lambda *args, **kw: calls.append(args) or {"video": "fixture"})
     name = f"{'a' * 32}.mp4"
@@ -778,10 +787,10 @@ def test_director_master_uses_normalized_independent_review(tmp_path, monkeypatc
     )
     if error:
         with pytest.raises(ValueError, match=error):
-            node_workflow_roles._post_production(run)
+            node_workflow_roles._film_editor(run)
         assert not calls
     else:
-        assert node_workflow_roles._post_production(run) == {"video": "fixture"}
+        assert node_workflow_roles._film_editor(run) == {"video": "fixture"}
         assert len(calls) == 1
 
 
@@ -825,15 +834,16 @@ def test_director_model_catalog_and_stream_use_shared_backend_policy(monkeypatch
 
     @contextmanager
     def transport(*args, **kwargs):
-        assert trace == ["lock"]
+        assert trace == ["license", "lock"]
         yield iter([b'data: {"choices":[{"delta":{"content":"ok"}}]}', b"data: [DONE]"])
         trace.append("close")
 
     monkeypatch.setattr(director_dialogue, "backend_slot", slot)
     monkeypatch.setattr(director_dialogue.net, "urlopen", transport)
-    client = SimpleNamespace(spec=admitted, model_id=admitted.model_id, timeout_s=2, api_key="fixture")
+    client = SimpleNamespace(spec=admitted, model_id=admitted.model_id, timeout_s=2, api_key="fixture",
+                             require_license=lambda: trace.append("license"))
     assert list(director_dialogue._stream(client, [])) == [{"content": "ok"}]
-    assert trace == ["lock", "close", "release"]
+    assert trace == ["license", "lock", "close", "release"]
 
 
 def test_director_cannot_control_another_plan(tmp_path, monkeypatch):
@@ -919,7 +929,8 @@ def test_cancelled_model_waiter_does_not_submit_or_record_cost(monkeypatch):
     monkeypatch.setattr(director_dialogue, "_payload", lambda *_: {})
     monkeypatch.setattr(director_dialogue.net, "urlopen", lambda *_args, **_kw: pytest.fail("cancelled request reached transport"))
     backend = SimpleNamespace(path="/v1/chat/completions", endpoint="https://example.invalid")
-    client = SimpleNamespace(spec=SimpleNamespace(backends=[backend]), model_id="fixture", api_key="fixture")
+    client = SimpleNamespace(spec=SimpleNamespace(backends=[backend]), model_id="fixture", api_key="fixture",
+                             require_license=lambda: None)
 
     def check():
         started.set()
@@ -939,7 +950,7 @@ def test_cancelled_model_waiter_does_not_submit_or_record_cost(monkeypatch):
 
 
 @pytest.mark.parametrize("timeline", [False, True])
-def test_precompose_approval_is_bound_to_same_video_content(tmp_path, monkeypatch, timeline):
+def test_precompose_approval_is_bound_to_same_video_content(film_extension, tmp_path, monkeypatch, timeline):
     video = tmp_path / (32 * "b" + ".mp4")
     video.write_bytes(b"reviewed fixture")
     source = f"/v1/workflow-media/{video.name}"
@@ -954,10 +965,10 @@ def test_precompose_approval_is_bound_to_same_video_content(tmp_path, monkeypatc
                                       ffmpeg="fixture", render_image=None)
     monkeypatch.setattr(node_workflow_roles, "assemble_clips", lambda *_a, **_kw: {"video": "fixture"})
     monkeypatch.setattr("little_crew.runtime.edit_timeline.render_timeline", lambda *_: {"video": "fixture"})
-    assert node_workflow_roles._post_production(run) == {"video": "fixture"}
+    assert node_workflow_roles._film_editor(run) == {"video": "fixture"}
     video.write_bytes(b"different content")
     with pytest.raises(ValueError, match="视频与审核版本不一致"):
-        node_workflow_roles._post_production(run)
+        node_workflow_roles._film_editor(run)
 
 
 def test_role_override_enforces_registered_backend_allowlist(monkeypatch):
@@ -1001,3 +1012,58 @@ def test_upload_image_can_register_as_any_asset_kind(tmp_path, monkeypatch):
         action = api.director._quick_action(text, before, {"nodes": {}, "runs": []}, context)
         assert action and action["op"] == "register-asset", (text, action)
         assert (action["assetKind"], action["name"]) == (kind, name), (text, action)
+
+@pytest.mark.parametrize(("text", "reply", "basis"), [
+    ("建议先做镜头表。\n判断依据：终稿已就绪。", "建议先做镜头表。", "终稿已就绪。"),
+    ("你好。", "你好。", None),
+    ("判断依据：这是原文", "判断依据：这是原文", None),
+    ("示例\n```\n判断依据：原文", "示例\n```\n判断依据：原文", None),
+])
+def test_director_public_basis_is_optional_and_separate(monkeypatch, text, reply, basis):
+    from little_crew.runtime import director_dialogue
+
+    def stream(*args, **kwargs):
+        yield {"reasoning_content": "private-test-marker"}
+        yield {"content": text[:6]}
+        yield {"content": text[6:]}
+
+    monkeypatch.setattr(director_dialogue, "_stream", stream)
+    events = []
+    director_dialogue.run_dialogue(SimpleNamespace(), "测试", lambda *_: {}, "", {}, events.append, mode="chat")
+    assert events[-1]["kind"] == "answer"
+    assert events[-1]["reply"] == reply
+    assert events[-1].get("publicBasis") == basis
+    assert "private-test-marker" not in str(events)
+
+def test_director_tool_receipts_are_public_and_do_not_duplicate_evidence():
+    from little_crew.runtime.director_dialogue import _public_tool_result
+
+    data = {"nodeCount": 4, "readyCount": 0, "failedCount": 1, "focus": "script.final:E01",
+            "nodes": [{"promptPreview": "private"}], "activeCount": "invalid", "style": "private"}
+    assert _public_tool_result("read_canvas", data) == {
+        "kind": "tool-result", "tool": "read_canvas", "ok": True, "nodeCount": 4, "readyCount": 0,
+        "failedCount": 1, "nodeId": "script.final:E01",
+    }
+    assert _public_tool_result("read_artifact", {"ok": False, "error": "private"}) == {
+        "kind": "tool-result", "tool": "read_artifact", "ok": False,
+    }
+    assert _public_tool_result("read_artifact", {"record": {}}) is None
+    assert _public_tool_result("search_project", {"sources": [{}]}) is None
+    assert _public_tool_result("search_project", {"sources": []})["ok"]
+
+
+def test_task_waits_for_visual_evidence_even_when_frame_was_produced():
+    task = {"planHash": "plan", "proposalId": "p", "steps": [
+        {"id": "frame", "title": "镜头首帧", "artifact": "shot.image"}]}
+    run = Run("task", "engine-workflow", director_task=task)
+    run.state = "succeeded"
+    report = {"model": "fixture"}
+    run.result = {"planHash": task["planHash"], "nodes": {"frame": {"type": "shot.image",
+                  "status": "ready", "value": {"visualReview": report}}}}
+    for verdict in ("unverified", "reject", "revise"):
+        report["verdict"] = verdict
+        snap = task_snapshot(run, None)
+        assert snap["state"] == "unverified"
+        assert snap["steps"][0]["visualCheck"]["verdict"] == verdict
+    report["verdict"] = "pass"
+    assert task_snapshot(run, None)["state"] == "verified"

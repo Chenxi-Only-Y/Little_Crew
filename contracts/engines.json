@@ -1,5 +1,10 @@
 {
-  "version": "engine-canvas/v17",
+  "version": "engine-canvas/v18",
+  "freeCreation": {
+    "text": {"title": "文字", "artifact": "script.draft", "inputs": [], "many": []},
+    "image": {"title": "图片", "artifact": "shot.image", "inputs": ["script.draft", "character.anchor_set", "scene.image", "prop.image", "shot.image"], "many": ["character.anchor_set", "prop.image"]},
+    "video": {"title": "视频", "artifact": "shot.video", "inputs": ["script.draft", "character.anchor_set", "scene.image", "prop.image", "shot.image"], "many": ["character.anchor_set", "prop.image"]}
+  },
   "videoRenderProfiles": {
     "kenburns": {"fps": 24},
     "h3": {"fps": 24}
@@ -10,17 +15,24 @@
     "1080p": [1920, 1080],
     "4K": [3840, 2160]
   },
+  "visionEffortDefaults": {"shot.image": {"deepseek-flash": "none"}},
   "modelPresets": {
     "text": {"temperature": 0.7, "temperatureOptions": [0.5, 0.7, 0.9], "effort": "medium", "maxTokens": 8192},
     "vision": {"temperature": 0.2, "temperatureOptions": [0.1, 0.2, 0.3], "effort": "high", "maxTokens": 8192},
     "creative": {"temperature": 0.8, "temperatureOptions": [0.7, 0.8, 0.9], "effort": "low", "maxTokens": 4096},
-    "script": {"temperature": 0.9, "temperatureOptions": [0.8, 0.9, 1.0], "effort": "medium", "maxTokens": 16384},
-    "storyboard": {"temperature": 0.6, "temperatureOptions": [0.4, 0.5, 0.6, 0.7], "effort": "high", "maxTokens": 16384},
-    "previs": {"temperature": 0.3, "temperatureOptions": [0.2, 0.3, 0.4, 0.5], "effort": "high", "maxTokens": 8192}
+    "script": {"temperature": 0.9, "temperatureOptions": [0.8, 0.9, 1.0], "effort": "medium", "maxTokens": 32768},
+    "storyboard": {"temperature": 0.6, "temperatureOptions": [0.4, 0.5, 0.6, 0.7], "effort": "high", "maxTokens": 32768},
+    "craft": {"temperature": 0.7, "temperatureOptions": [0.5, 0.7, 0.9], "effort": "medium", "maxTokens": 16384},
+    "previs": {"temperature": 0.3, "temperatureOptions": [0.2, 0.3, 0.4, 0.5], "effort": "high", "maxTokens": 16384}
   },
   "textModelPresets": {
     "script.draft": "script",
     "script.final": "script",
+    "script.planning": "craft",
+    "art.bible": "craft",
+    "character.sheet": "craft",
+    "scene.library": "craft",
+    "lighting.plan": "craft",
     "shot.list": "storyboard",
     "previs.layouts": "previs"
   },
@@ -166,7 +178,7 @@
           "controls": ["title", "imageService", "adoptReference"],
           "title": "封面",
           "references": ["referenceImage"],
-          "provider": "post_production",
+          "provider": "cover_designer",
           "scope": "episode"
         }
       }
@@ -176,7 +188,7 @@
       "products": {
         "shot.video": {
           "multipleImages": true,
-          "controls": ["videoResolution", "videoModel", "imageService", "vision", "visionModel", "adoptReference"],
+          "controls": ["prompt", "videoResolution", "videoInput", "videoModel", "imageService", "vision", "visionModel", "adoptReference"],
           "title": "镜头视频",
           "references": ["referenceImage", "referenceVideo"],
           "provider": "camera_operator",
@@ -191,7 +203,7 @@
           "controls": ["voice", "seed", "instruction", "voiceModel"],
           "title": "对白音轨",
           "references": ["referenceAudio"],
-          "provider": "audio_engineer",
+          "provider": "dialogue_editor",
           "scope": "episode"
         }
       }
@@ -203,7 +215,7 @@
           "controls": ["text", "musicModel"],
           "title": "配乐",
           "references": ["referenceAudio"],
-          "provider": "audio_engineer",
+          "provider": "composer",
           "scope": "episode"
         }
       }
@@ -215,7 +227,7 @@
           "controls": ["model", "prompt", "temperature", "vision", "visionModel"],
           "title": "白模预演",
           "references": ["referenceImage"],
-          "provider": "storyboard_artist",
+          "provider": "previs",
           "scope": "episode"
         }
       }
@@ -226,7 +238,7 @@
         "episode.master": {
           "title": "成片",
           "references": ["referenceVideo", "referenceAudio"],
-          "provider": "post_production",
+          "provider": "film_editor",
           "scope": "episode"
         }
       }
@@ -239,7 +251,7 @@
           "controls": ["vision", "visionModel"],
           "title": "连续性报告",
           "references": ["referenceImage"],
-          "provider": "review_board",
+          "provider": "continuity_supervisor",
           "scope": "episode"
         },
         "review.precompose": {
@@ -247,7 +259,7 @@
           "controls": ["vision", "visionModel"],
           "title": "合成前检查",
           "references": ["referenceImage", "referenceVideo"],
-          "provider": "review_board",
+          "provider": "technical_reviewer",
           "scope": "episode"
         },
         "review.verdict": {

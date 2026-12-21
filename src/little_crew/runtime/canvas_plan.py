@@ -145,7 +145,7 @@ def build_plan(*, episode_id: str = "", script: str = "",
                       add=tuple(dict.fromkeys(str(a) for a in crew_add)),
                       remove=tuple(str(r) for r in crew_remove),
                       commercial=bool(commercial),
-                      feature_roles=("audio_engineer",) if opts.get("voice") else ())
+                      feature_roles=("dialogue_editor",) if opts.get("voice") else ())
     active = set(crew.get("active") or ())
     skipped_roles = sorted(set(crew.get("skipped") or ()))
 
@@ -369,7 +369,7 @@ def validate_plan(plan: Any) -> tuple[dict[str, Any], list[str]]:
     crew = CP.resolve(profile=patch["profile"], add=tuple(patch["crewAdd"]),
                       remove=tuple(patch["crewRemove"]),
                       commercial=patch["commercial"],
-                      feature_roles=("audio_engineer",) if patch["options"].get("voice") else ())
+                      feature_roles=("dialogue_editor",) if patch["options"].get("voice") else ())
     if not crew.get("ok"):
         errors.extend(crew.get("errors") or ("编制不可用",))
     return patch, errors

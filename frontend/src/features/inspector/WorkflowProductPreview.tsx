@@ -1,5 +1,6 @@
+import { episodeScriptLimit } from "../../shared/productionLimits";
 import { Fragment, useId, useState } from "react";
-import { Download, FileText, ZoomIn, ZoomOut } from "lucide-react";
+import { Download, FileText, Trash2, Undo2, ZoomIn, ZoomOut } from "lucide-react";
 import type { NodeWorkflowResult } from "../../shared/api/client";
 import { MediaPreview } from "../../shared/media/MediaPreview";
 import type { BoardItem } from "../../shared/workspace";
@@ -7,7 +8,19 @@ import { statusLabel } from "../../shared/workspace";
 import { workflowArtifact, type WorkflowArtifactView } from "../canvas/workflowArtifact";
 import { workflowClip } from "../canvas/nodeWorkflow";
 import { firstFrameDesigner } from "../canvas/workflowContracts";
+import { beatNotes, sceneSections, sequenceNotes, viewNotes } from "./sceneCoverage";
 import "./workflowDocument.css";
+
+function holdingText(row: Record<string, unknown>) {
+  const hand = text(row.hand);
+  const hands: Record<string, string> = { left: "左手", right: "右手", both: "双手" };
+  return [text(row.character) || text(row.who), hands[hand] || hand, text(row.prop)].filter(Boolean).join(" · ");
+}
+
+function stateText(raw: unknown) {
+  return list(raw).map(row => [text(row.character) || text(row.prop), text(row.wardrobe),
+    text(row.pose), text(row.injury), text(row.position), text(row.environment)].filter(Boolean).join(" · ")).filter(Boolean).join("；");
+}
 
 const frameSources: Record<string, string> = {
   sample: "采用示例图", linked: "采用上游图片", uploaded: "采用上传图片", generated: "由出图服务生成",
@@ -101,7 +114,7 @@ export function WorkflowProductPreview({ item, result, full = false, mediaOnCanv
   </div>;
 
   const type = result?.type || item.artifactType || "";
-  if (type === "shot.list" || type === "shot.breakdown") {
+  if (!editor && (type === "shot.list" || type === "shot.breakdown")) {
     const shots = (result?.value as { shots?: Record<string, unknown>[] } | undefined)?.shots ?? [];
     if (shots.length) return <StoryboardTable shots={shots} result={result} />;
   }
@@ -157,6 +170,7 @@ export function WorkflowProductPreview({ item, result, full = false, mediaOnCanv
   </div>;
   if (typeof result?.value === "string" && result.value.trim()) return <p className="workflow-text-preview">{result.value}</p>;
   if (item.document?.trim()) return <p className="workflow-text-preview">{item.document}</p>;
+  if (full && result?.value != null) return <pre className="workflow-text-preview">{JSON.stringify(result.value, null, 2)}</pre>;
   return <div className="workflow-empty-result"><FileText size={23} />
     <strong>{result?.error ? statusLabel[item.status] : "产物将在运行后显示"}</strong>
     {result?.error && <p>{result.error}</p>}
@@ -196,7 +210,7 @@ const colorLabels: Record<string, string> = {
   premium_gray: "高级灰", ink_cyan: "单色墨青", blood_red: "血红",
 };
 const styleLabels: Record<string, string> = {
-  game_cg: "次世代游戏CG", anime_3d: "二次元三维漫剧", live_action: "影视真人写实",
+  guoman_3d: "3D 半写实国漫", game_cg: "次世代游戏CG", anime_3d: "二次元三维漫剧", live_action: "影视真人写实",
   oil_painting: "厚重油画", cold_cinema: "冷调电影", jp_healing: "日系治愈胶片",
   dunhuang: "敦煌壁画", new_chinese: "新中式平涂", guofeng_anime: "治愈动画",
   oriental_ink: "写意东方", korean_webtoon: "清新韩漫", retro_opera: "复古戏曲", hk_film: "港式胶片",
@@ -207,9 +221,12 @@ const recipeLabels: Record<string, string> = {
 };
 const text = (value: unknown) => typeof value === "string" ? value : "";
 const list = (value: unknown) => Array.isArray(value) ? value.filter(item => item && typeof item === "object") as Record<string, unknown>[] : [];
-const timecode = (value: unknown) => typeof value === "number" ? `${value.toFixed(1)}s` : "";
+const timecode = (value: unknown) => typeof value === "number" ? `${value.toFixed(Number.isInteger(value * 10) ? 1 : 2)}s` : "";
 
 function StoryboardTable({ shots, result }: { shots: Record<string, unknown>[]; result?: NodeWorkflowResult["nodes"][string] }) {
+  const sections = sceneSections(shots, (result?.value as { sceneDesign?: unknown } | undefined)?.sceneDesign);
+  const sequences = sequenceNotes(shots);
+  const plans = new Map(result?.executionPlans?.map(plan => [plan.shotId, plan]));
   const [expanded, setExpanded] = useState<Set<number>>(() => new Set());
   const toggle = (index: number) => setExpanded(previous => {
     const next = new Set(previous);
@@ -223,6 +240,9 @@ function StoryboardTable({ shots, result }: { shots: Record<string, unknown>[]; 
           <span key={label} role="columnheader">{label}</span>)}
       </div>
       {shots.map((shot, index) => {
+        const section = sections.get(index);
+        const sequence = sequences[index];
+        const plan = plans.get(text(shot.shotId));
         const direction = (shot.direction && typeof shot.direction === "object" ? shot.direction : {}) as Record<string, unknown>;
         const beats = list(direction.beats);
         const lines = beats.map(beat => beat.line
@@ -237,6 +257,30 @@ function StoryboardTable({ shots, result }: { shots: Record<string, unknown>[]; 
           styleLabels[text(shot.stylePreset)] ?? text(shot.stylePreset),
         ].filter(Boolean).join(" · ");
         return <Fragment key={index}>
+          {section && <div role="row" className="storyboard-section">
+            <div role="rowheader" aria-colspan={8}>
+              <div className="storyboard-section-heading">
+                <strong>{section.id}</strong>
+                <span>{section.count} 镜{section.seconds !== null && ` · ${+section.seconds.toFixed(2)} 秒`}</span>
+                {section.strategy && <span>{section.strategy}</span>}
+                {section.focus && <b>{section.focus}</b>}
+              </div>
+              {section.arc && section.arc !== section.focus && <div>{section.arc}</div>}
+              {section.adaptation && <details>
+                <summary>改编依据</summary>
+                {section.adaptation.map(line => <div key={line}>{line}</div>)}
+              </details>}
+              {section.repeats.map(range => <div className="storyboard-advice" key={range.start}>
+                第 {range.start}–{range.end} 镜的机位、景别、运镜与内容相同。若无意停留，可让其中一镜交代所见或反应。
+              </div>)}
+            </div>
+          </div>}
+          {sequence.group && <div role="row" className="storyboard-section">
+            <div role="rowheader" aria-colspan={8} className="storyboard-section-heading">
+              <strong>{sequence.group}</strong>
+              <span>{sequence.count} 镜{Number.isFinite(sequence.seconds) && ` · ${+sequence.seconds.toFixed(2)} 秒`}</span>
+            </div>
+          </div>}
           <div className="storyboard-row" role="row" data-open={open || undefined}>
             <span role="cell" className="storyboard-shot-index">
               <button type="button" aria-expanded={open} onClick={() => toggle(index)}
@@ -245,11 +289,14 @@ function StoryboardTable({ shots, result }: { shots: Record<string, unknown>[]; 
             <span role="cell" className="storyboard-scene">{text(shot.description) || "—"}</span>
             <span role="cell">{sizeLabels[text(shot.shotSize)] ?? text(shot.shotSize) ?? "—"}</span>
             <span role="cell">{angleLabels[text(shot.cameraAngle)] ?? text(shot.cameraAngle) ?? "—"}
+              {["over_shoulder", "pov"].includes(text(shot.cameraAngle)) &&
+                ["high_angle", "low_angle", "eye_level"].includes(text(direction.pitch)) &&
+                " · " + angleLabels[text(direction.pitch)]}
               {typeof shot.angleDeg === "number" && shot.angleDeg > 0 ? ` ${shot.angleDeg}°` : ""}</span>
             <span role="cell">{recipeLabels[text(shot.cameraRecipe)] && <em className="storyboard-special">{recipeLabels[text(shot.cameraRecipe)]} · </em>}
               {moveLabels[text(shot.cameraMovement)] ?? text(shot.cameraMovement) ?? "—"}
               {special && <em className="storyboard-special"> · {specialLabels[special] ?? special}</em>}</span>
-            <span role="cell">{timecode(shot.durationSec) || "—"}</span>
+            <span role="cell">{timecode(shot.durationSec) || "—"}{direction.shortInsert === true && <small> 插镜</small>}</span>
             <span role="cell" className="storyboard-visual">{visual || "—"}</span>
             <span role="cell" className="storyboard-performance">
               {lines.length ? lines.join(" / ") : actions.length ? actions.join(" → ") : text(shot.action) || "—"}
@@ -257,6 +304,15 @@ function StoryboardTable({ shots, result }: { shots: Record<string, unknown>[]; 
           </div>
           {open && <div className="storyboard-detail" role="row">
             <dl>
+              {plan?.purpose && <div><dt>镜头重点</dt><dd>{[plan.purpose, plan.axis,
+                plan.fromShotId && "承接 " + plan.fromShotId].filter(Boolean).join(" · ")}</dd></div>}
+              {plan?.accent && <div><dt>{plan.accent.kind}</dt><dd>{timecode(plan.accent.startSec)}–{timecode(plan.accent.endSec)}　{plan.accent.action}</dd></div>}
+              {plan?.choices?.map(note => <div key={note}><dt>调度</dt><dd>{note}</dd></div>)}
+              {plan?.warnings?.map(note => <div key={note}><dt>需核对</dt><dd className="storyboard-advice">{note}</dd></div>)}
+              {!!plan?.soundLeadSec && <div><dt>环境声</dt><dd>提前 {plan.soundLeadSec} 秒进入</dd></div>}
+              {sequence.echo && <div><dt>视觉呼应</dt><dd>{sequence.echo}</dd></div>}
+              {viewNotes(shot).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+              {!!text(direction.cutReason) && <div><dt>切镜原因</dt><dd>{text(direction.cutReason)}</dd></div>}
               {!!text(shot.motionAmplitude) && <div><dt>动态幅度</dt><dd>{text(shot.motionAmplitude)}</dd></div>}
               {typeof shot.lensMm === "number" && <div><dt>焦距</dt><dd>{shot.lensMm}mm</dd></div>}
               {!!text(shot.lighting) && <div><dt>灯光</dt><dd>{lightingLabels[text(shot.lighting)] ?? text(shot.lighting)}</dd></div>}
@@ -265,15 +321,25 @@ function StoryboardTable({ shots, result }: { shots: Record<string, unknown>[]; 
               {!!text(shot.cameraRecipe) && <div><dt>运镜组合</dt><dd>{recipeLabels[text(shot.cameraRecipe)] ?? text(shot.cameraRecipe)}</dd></div>}
               {!!text(shot.transition) && <div><dt>转场</dt><dd>{text(shot.transition)}</dd></div>}
               {shot.cutOnAction === true && <div><dt>切镜</dt><dd>在动作过程中切</dd></div>}
+              {direction.continuesPrevious === false && <div><dt>衔接</dt><dd>独立开场</dd></div>}
+              {plan?.opening?.length ? <div><dt>开场细节</dt><dd>{plan.opening.join(" · ")}</dd></div> :
+                !!stateText(direction.startFacts) && <div><dt>开场细节</dt><dd>{stateText(direction.startFacts)}</dd></div>}
+              {plan?.ending?.length ? <div><dt>镜末变化</dt><dd>{plan.ending.join(" · ")}</dd></div> :
+                !!stateText(direction.endFacts) && <div><dt>镜末细节</dt><dd>{stateText(direction.endFacts)}</dd></div>}
               {!!text(direction.startState) && <div><dt>起始</dt><dd>{text(direction.startState)}</dd></div>}
               {!!text(direction.endState) && <div><dt>结束</dt><dd>{text(direction.endState)}</dd></div>}
-              {!!beats.length && <div><dt>节拍</dt><dd>{beats.map((beat, i) =>
-                <Fragment key={i}>{i > 0 && " · "}<span>{timecode(beat.startSec)}–{timecode(beat.endSec)} {[text(beat.action), text(beat.sound)].filter(Boolean).join(" / ")}</span></Fragment>)}</dd></div>}
-              {!!list(direction.startHoldings).length && <div><dt>开场持物</dt><dd>{list(direction.startHoldings).map(row =>
-                [text(row.who), text(row.hand), text(row.prop)].filter(Boolean).join("·")).join("；")}</dd></div>}
-              {!!list(direction.endHoldings).length && <div><dt>结束持物</dt><dd>{list(direction.endHoldings).map(row =>
-                [text(row.who), text(row.hand), text(row.prop)].filter(Boolean).join("·")).join("；")}</dd></div>}
-              {!!text(direction.cutReason) && <div><dt>切镜原因</dt><dd>{text(direction.cutReason)}</dd></div>}
+              {!!beats.length && <div><dt>节拍</dt><dd className="storyboard-beats">{beats.map((beat, i) => {
+                const note = beatNotes(beat);
+                return <div key={i}>
+                  <span>{timecode(beat.startSec)}–{timecode(beat.endSec)}</span>
+                  <div>{beat.keyAction === true && <strong>关键动作 · </strong>}
+                    {[text(beat.action), beat.line && text(beat.speaker) + "「" + text(beat.line) + "」", text(beat.sound)].filter(Boolean).join(" / ")}
+                    {note && <small>{note}</small>}
+                  </div>
+                </div>;
+              })}</dd></div>}
+              {!!list(direction.startHoldings).length && <div><dt>开场持物</dt><dd>{list(direction.startHoldings).map(holdingText).join("；")}</dd></div>}
+              {!!list(direction.endHoldings).length && <div><dt>结束持物</dt><dd>{list(direction.endHoldings).map(holdingText).join("；")}</dd></div>}
               {!!text(direction.music) && <div><dt>音乐</dt><dd>{text(direction.music)}</dd></div>}
             </dl>
           </div>}
@@ -289,6 +355,8 @@ function ScriptReader({ rows, editor, fields }: {
 }) {
   const readerId = useId();
   const indexed = rows.length > 1;
+  const removed = editor?.removedGroups;
+  const remaining = rows.length - (removed?.size ?? 0);
   const scenes = rows.map((row, index) => {
     const sceneFields = fields?.rows.get(index) ?? [];
     const heading = sceneFields.find(field => field.id === JSON.stringify(["scenes", index, "heading"]));
@@ -298,16 +366,28 @@ function ScriptReader({ rows, editor, fields }: {
   });
   return <div className={indexed ? "workflow-script" : "workflow-script workflow-script--single"}>
     {indexed && <nav aria-label="剧本场次" className="workflow-script-index">
-      <span>{rows.length} 场</span>
-      {scenes.map(({ row, name }, index) => <button key={index} type="button" title={name} aria-label={(row.title.match(scenePrefix)?.[0] ?? "") + name}
-        onClick={() => document.getElementById(`${readerId}-${index}`)?.scrollIntoView({ block: "start" })}>
-        <span aria-hidden="true">{String(index + 1).padStart(2, "0")}</span>
-        <span aria-hidden="true">{name}</span>
-      </button>)}
+      <span>{remaining} 场</span>
+      {scenes.map(({ row, name }, index) => {
+        const deleted = !!removed?.has(index);
+        const toggle = editor?.onToggleRemoveGroup;
+        const label = deleted ? "撤销删除" : "删除场次";
+        const Icon = deleted ? Undo2 : Trash2;
+        return <div className="workflow-script-index-row" key={index} data-removed={deleted || undefined}>
+          <button type="button" className="workflow-script-jump" title={name} disabled={deleted}
+            aria-label={(row.title.match(scenePrefix)?.[0] ?? "") + name}
+            onClick={() => document.getElementById(readerId + "-" + index)?.scrollIntoView({ block: "start" })}>
+            <span aria-hidden="true">{String(index + 1).padStart(2, "0")}</span>
+            <span aria-hidden="true">{name}</span>
+          </button>
+          {toggle && <button type="button" className="workflow-script-remove" disabled={editor.disabled || (!deleted && remaining <= 1)}
+            aria-label={label + " · " + row.title} title={!deleted && remaining <= 1 ? "至少保留一场" : label}
+            onClick={() => toggle(index)}><Icon size={14} aria-hidden="true" /></button>}
+        </div>;
+      })}
     </nav>}
     <div className="workflow-script-pages">
       {editor && fields && <InlineFields editor={editor} fields={fields.document} />}
-      {scenes.map(({ row, heading, body, name, extras }, index) => <section className="workflow-script-scene" key={index} id={`${readerId}-${index}`}>
+      {scenes.map(({ row, heading, body, name, extras }, index) => !removed?.has(index) && <section className="workflow-script-scene" key={index} id={`${readerId}-${index}`}>
         {editor && heading ? <h3 className="workflow-script-edit-heading">
           <span>{row.title.match(scenePrefix)?.[0]}</span>
           <input className="workflow-inline-text" type="text" aria-label={heading.label} placeholder={name} maxLength={300}
@@ -337,7 +417,7 @@ function InlineField({ editor, field, showLabel = true }: { editor: TextDraft; f
     {showLabel && <span>{field.label}</span>}
     <textarea className="workflow-inline-text" aria-label={field.label}
       value={value} rows={Math.min(14, Math.max(2, value.split("\n").length + Math.floor(value.length / 42)))}
-      maxLength={12000} disabled={editor.disabled} onChange={event => editor.onChange(field, event.currentTarget.value)} />
+      maxLength={episodeScriptLimit} disabled={editor.disabled} onChange={event => editor.onChange(field, event.currentTarget.value)} />
   </label>;
 }
 

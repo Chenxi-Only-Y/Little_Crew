@@ -1,0 +1,129 @@
+{
+  "shots": [
+    {
+      "sceneId": "S01",
+      "durationSec": 4,
+      "characters": [
+        "沈青",
+        "贺川"
+      ],
+      "transition": "cut",
+      "cutOnAction": true,
+      "shotSize": "medium_full",
+      "cameraAngle": "low_angle",
+      "cameraMovement": "truck_right",
+      "motionAmplitude": "large",
+      "lensMm": 32,
+      "action": "run",
+      "description": "雨廊武戏，两位成年演员同向奔跑。画左沈青穿青衣，画右贺川穿赭红。右前方一根红柱，湿地映着廊灯。",
+      "direction": {
+        "startState": "沈青在画左向右奔跑，贺川领先一身位，在画右向右跑。两人将经过雨廊的红柱。",
+        "beats": [
+          {
+            "startSec": 0,
+            "endSec": 1.6,
+            "action": "贺川跑在前面，沈青从左侧跟上。两人向画右跑，衣摆向后扬起。",
+            "sound": "两串脚步声、檐雨声"
+          },
+          {
+            "startSec": 1.6,
+            "endSec": 3.4,
+            "action": "贺川到红柱旁放慢脚步，沈青缩短步幅，两人距离收窄。"
+          },
+          {
+            "startSec": 3.4,
+            "endSec": 4,
+            "action": "一声鼓响，贺川向左回头，肩膀跟着转，沈青开始收步。",
+            "sound": "一声鼓响"
+          }
+        ],
+        "endState": "红柱在两人身后。沈青在画左收步，贺川在画右回头，肩膀刚转到一半。",
+        "cutReason": "贺川转身未完，切到能看清双方全身的机位。"
+      }
+    },
+    {
+      "sceneId": "S01",
+      "durationSec": 4,
+      "characters": [
+        "沈青",
+        "贺川"
+      ],
+      "transition": "cut",
+      "cutOnAction": false,
+      "shotSize": "full",
+      "cameraAngle": "eye_level",
+      "cameraMovement": "static",
+      "motionAmplitude": "medium",
+      "lensMm": 35,
+      "action": "recoil",
+      "description": "雨廊红柱前，两人全身同框。青衣沈青在左收步，赭红衣贺川在右转身到一半，二人之间留出空隙。",
+      "direction": {
+        "continuesPrevious": true,
+        "startState": "红柱在两人身后。沈青在画左收步，贺川在画右回头，肩膀刚转到一半。",
+        "beats": [
+          {
+            "startSec": 0,
+            "endSec": 1,
+            "action": "贺川接上回身，面对沈青。沈青停步，上身还向前送了一瞬。"
+          },
+          {
+            "startSec": 1,
+            "endSec": 3,
+            "action": "两人在廊心短暂交手，青袖与红袖在画面中央相碰，随即分开。沈青退回画左，贺川退回画右。",
+            "sound": "双袖相碰，一声短促的鼓点"
+          },
+          {
+            "startSec": 3,
+            "endSec": 4,
+            "action": "沈青先稳住脚步，抬眼盯着贺川。贺川慢半拍站定，红袖仍在晃。",
+            "sound": "鼓声停，檐雨声留下"
+          }
+        ],
+        "endState": "沈青停在红柱左侧，眉心紧，望向右侧的贺川。贺川站在画右，袖摆尚未落定。",
+        "cutReason": "交手结束后交代双方站位，再切到沈青的反应。"
+      }
+    },
+    {
+      "sceneId": "S01",
+      "durationSec": 4,
+      "characters": [
+        "沈青"
+      ],
+      "transition": "cut",
+      "cutOnAction": false,
+      "shotSize": "medium_close",
+      "cameraAngle": "eye_level",
+      "cameraMovement": "push_in",
+      "motionAmplitude": "small",
+      "lensMm": 65,
+      "description": "雨廊里，青衣沈青胸部以上入画，眉心紧，望向画外右侧。右边留出视线空间。",
+      "action": "stand",
+      "direction": {
+        "continuesPrevious": true,
+        "startState": "沈青停在红柱左侧，眉心紧，望向画外右侧的贺川。",
+        "importance": "emotion",
+        "eyeline": {
+          "character": "沈青",
+          "target": "贺川",
+          "side": "right",
+          "visibility": "out"
+        },
+        "beats": [
+          {
+            "startSec": 0,
+            "endSec": 1.5,
+            "action": "沈青目光停在贺川脸上，原本急促的呼吸一顿。"
+          },
+          {
+            "startSec": 1.5,
+            "endSec": 4,
+            "action": "沈青认出对方，眉心慢慢松开，肩膀放下，视线始终朝右。",
+            "sound": "短短呼出一口气"
+          }
+        ],
+        "endState": "沈青放松双肩，仍望向画外右侧，神色从戒备转为意外。",
+        "cutReason": "留住认出对方后的停顿，等反应落定再切。"
+      }
+    }
+  ]
+}

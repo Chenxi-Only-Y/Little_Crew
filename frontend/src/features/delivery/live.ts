@@ -48,5 +48,6 @@ export function useDelivery(runId?: string, ready?: boolean) {
 }
 
 export function displayRun(run: Run) {
-  return run.result?.title || run.result?.episodeId || `运行 ${run.runId.slice(0, 8)}`;
+  return run.result?.title || run.result?.episodeId
+    || `${run.kind === "engine-workflow" ? "画布任务" : "运行"} ${run.runId.slice(0, 8)}`;
 }

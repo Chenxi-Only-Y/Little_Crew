@@ -268,11 +268,17 @@ def _seconds(path: Path, ffmpeg: str) -> float:
 
 
 def _export_h3_clip(image, out: Path, *, duration: float, fps: int, size: tuple[int, int],
-                    prompt: str, ffmpeg: str, timeout: float, steps: int = 8) -> dict:
+                    prompt: str, ffmpeg: str, timeout: float, steps: int = 8,
+                    resume: tuple[str, str, Path] | None = None) -> dict:
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent) as directory:
         source = Path(directory) / "native.mp4"
-        result = _render_h3(image, source, duration=duration, fps=fps, prompt=prompt, steps=steps)
+        if resume is None:
+            result = _render_h3(image, source, duration=duration, fps=fps, prompt=prompt, steps=steps)
+        else:
+            from little_crew.runtime.video_h3_jobs import fetch_native
+            endpoint, job_id, pending = resume
+            result = fetch_native(endpoint, job_id, source, duration, 1800, pending)
         if not result["ok"]:
             return result
         exported = Path(directory) / "export.mp4"
@@ -315,12 +321,18 @@ def _render_h3_job(image, out_path, *, duration: float, fps: int = 24,
     """
     import base64
     import json as _json
-    import time
-    from urllib.parse import urljoin
-    import urllib.request
-    from pathlib import Path
+    from http.client import HTTPException
     from little_crew.agent import cancellation as _canc
-    from little_crew import net as _net
+    from little_crew.runtime.video_h3_jobs import submit_or_resume
+    from little_crew.runtime.h3_video import h3_backend
+
+    if _canc.cancelled():
+        return _err("已取消，未提交 H3 任务")
+    try:
+        if h3_backend() is None:
+            return _err("未配置 H3 本机通道")
+    except ValueError as exc:
+        return _err(str(exc))
 
     img = Path(str(image))
     if not img.is_file():
@@ -340,70 +352,12 @@ def _render_h3_job(image, out_path, *, duration: float, fps: int = 24,
         "width": 480, "height": 640, "seconds": dur,
         "num_inference_steps": int(steps), "fps": int(fps),
     }).encode("utf-8")
-    req = urllib.request.Request(
-        f"{_h3_url()}/v1/videos/generations", data=body,
-        headers={"Content-Type": "application/json"}, method="POST")
     try:
-        from little_crew import net
-
-        with net.urlopen(req, timeout=120) as r:
-            job = _json.loads(r.read().decode("utf-8", "replace"))
-    except Exception as e:                                    # noqa: BLE001
-        return _err(f"提交失败：{type(e).__name__}: {e}")
-
-    jid = str(job.get("id") or job.get("job_id") or "")
-    if not jid:
-        return _err(f"提交后拿不到任务 id：{str(job)[:120]}")
-    deadline = time.time() + timeout
-    url = ""
-    while time.time() < deadline:
-        if _canc.cancelled():
-            return _err("H3 任务已被取消")
-        time.sleep(min(1.0, max(0.2, deadline - time.time())))
-        if _canc.cancelled():
-            return _err("H3 任务已被取消")
-        # 再分段等待剩余时间，确保 1s 内响应取消
-        for _ in range(4):
-            if time.time() >= deadline or _canc.cancelled():
-                break
-            time.sleep(min(1.0, max(0.0, deadline - time.time())))
-        if _canc.cancelled():
-            return _err("H3 任务已被取消")
-        try:
-            with _net.urlopen(
-                    f"{_h3_url()}/v1/videos/generations/{jid}", timeout=60) as r:
-                st = _json.loads(r.read().decode("utf-8", "replace"))
-        except Exception:                                     # noqa: BLE001
-            continue
-        status = str(st.get("status") or "").lower()
-        if status in ("succeeded", "success", "done", "completed"):
-            data = st.get("data") or st.get("output") or []
-            if isinstance(data, dict):
-                url = str(data.get("url") or "")
-            elif isinstance(data, list) and data:
-                first = data[0]
-                url = str(first.get("url") if isinstance(first, dict) else first or "")
-            url = url or str(st.get("url") or "")
-            break
-        if status in ("failed", "error", "cancelled"):
-            return _err(f"任务失败：{str(st.get('error') or st)[:160]}")
-    if not url:
-        return _err(f"H3 超时（{timeout:.0f}s）仍有没结果")
-
-    out = Path(str(out_path))
-    out.parent.mkdir(parents=True, exist_ok=True)
-    full_url = url if url.startswith(("http://", "https://")) else urljoin(_h3_url().rstrip("/") + "/", url)
-    try:
-        with _net.urlopen(full_url, timeout=300) as r:
-            out.write_bytes(r.read())
-    except Exception as e:                                    # noqa: BLE001
-        return _err(f"下载产物失败：{type(e).__name__}: {e}")
-    if not out.is_file() or out.stat().st_size == 0:
-        return _err("下载下来是空文件")
-    data = out.read_bytes()
-    return {"ok": True, "seconds": round(dur, 3), "bytes": len(data),
-            "sha256": hashlib.sha256(data).hexdigest()[:16],
-            "backend": "h3", "error": "", "jobId": jid}
+        return submit_or_resume(body, Path(out_path), dur, timeout)
+    except (OSError, HTTPException) as error:
+        return _err(f"H3 服务传输中断，请在任务中心核对（{type(error).__name__}）")
+    except ValueError as error:
+        return _err(str(error))
 
 
 def _err(msg: str) -> dict:

@@ -115,6 +115,14 @@ def _is_tls_handshake_cert_error(exc: Exception) -> bool:
     return False
 
 
+def authorize_request(request: Any) -> None:
+    """Apply the same request policy for transports with custom redirect handlers."""
+    authorize = _REQUEST_BUDGET.get()
+    method = str(getattr(request, "get_method", lambda: "GET")() or "GET").upper()
+    if authorize is not None and method in ("POST", "PUT", "PATCH"):
+        authorize(request)
+
+
 def urlopen(request: Any, *, timeout: float | None = None,
             insecure: bool = False) -> Any:
     """等价 `urllib.request.urlopen`，但尊重上面的 TLS 策略。
@@ -126,10 +134,12 @@ def urlopen(request: Any, *, timeout: float | None = None,
     表现为**间歇性**失败（同一请求重试有时能过）。握手失败很快，重试代价可忽略；
     两次都失败才抛 —— **不静默降级为不校验**。
     """
-    authorize = _REQUEST_BUDGET.get()
-    method = str(getattr(request, "get_method", lambda: "GET")() or "GET").upper()
-    if authorize is not None and method in ("POST", "PUT", "PATCH"):
-        authorize(request)
+    authorize_request(request)
+    if getattr(request, "native_service", False):
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+        return urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout)
     ctx = insecure_context() if insecure else ssl_context()
     last: Exception | None = None
     for attempt in (1, 2):

@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "templates": {
+    "episode_workflow": {
+      "title": "本集工作流",
+      "checkpoints": ["script.final", "character.sheet", "scene.library", "shot.list"],
+      "links": [
+        ["script.final", "character.sheet"],
+        ["script.final", "scene.library"],
+        ["script.final", "shot.list"],
+        ["character.sheet", "shot.list"],
+        ["scene.library", "shot.list"]
+      ]
+    },
+    "script_to_storyboard": {
+      "title": "剧本到分镜",
+      "requiresScript": true,
+      "operations": [{"op": "plan", "products": ["script.final", "shot.list"]}],
+      "checkpoints": ["script.final", "shot.list"]
+    },
+    "character_assets": {
+      "title": "角色资产",
+      "requiresScript": true,
+      "operations": [{"op": "plan", "products": ["script.final", "character.sheet", "character.anchor_set"]}],
+      "checkpoints": ["character.sheet", "character.anchor_set"]
+    }
+  }
+}

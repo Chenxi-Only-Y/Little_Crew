@@ -252,7 +252,7 @@ def main() -> int:
           d3.chosen is not None and d3.chosen.model_id == "nc-model",
           f"chosen={d3.chosen.model_id if d3.chosen else None}")
 
-    # 地区排除
+    # 地区作为供应商信息保留，路由结果与部署地区无关。
     reg3 = ModelRegistry([
         ModelSpec(model_id="ex-model", display_name="Ex", task=TaskKind.VIDEO_I2V,
                   backends=(Backend(kind=BackendKind.COMFYUI),), license_id="ex-test"),
@@ -266,9 +266,9 @@ def main() -> int:
                   ctx=DeploymentContext(region="US"))
     d5 = r3.route(TaskProfile(task=TaskKind.VIDEO_I2V),
                   ctx=DeploymentContext(region="CN"))
-    check("B4 地区排除生效：US 拒绝 / CN 放行",
-          d4.chosen is None and d5.chosen is not None,
-          f"US={d4.chosen} CN={d5.chosen.model_id if d5.chosen else None}")
+    check("B4 不同地区选择相同模型",
+          d4.chosen is not None and d4.chosen == d5.chosen,
+          f"US={getattr(d4.chosen, 'model_id', None)} CN={getattr(d5.chosen, 'model_id', None)}")
 
     # ==================================================================
     # C. 通道选择（双通道的核心行为）

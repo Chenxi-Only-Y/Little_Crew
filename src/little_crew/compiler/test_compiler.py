@@ -1325,6 +1325,13 @@ def main() -> int:
           any(d.kind == DriftKind.PORT_MISSING.value and d.port == "latent_image"
               for d in drifted.detect_drift(drift_reqs(comp_drift, ir_old_lora))),
           str([d.as_dict() for d in drifted.detect_drift(drift_reqs(comp_drift, ir_old_lora))]))
+    expect_compile_error("C8 必需端口改名会阻断编译",
+                         CompileErrorCode.MISSING_REQUIRED_NODE, comp_drift.compile, shot_ir())
+
+    weights_drift = env_drifted()
+    sampler_ports = weights_drift["KSampler"]["input"]["required"]
+    sampler_ports["latent_image"] = sampler_ports.pop("latent")
+    comp_weights_drift = ComfyCompiler(probe_from_object_info(weights_drift))
 
     # ---- 可选规则缺文件 vs 必需规则缺文件的**行为分叉** ----------------
     #
@@ -1336,7 +1343,7 @@ def main() -> int:
     #
     #   可选规则缺文件 -> 降级信号：继续编译 + 发 DegradationNotice
     #   必需规则缺文件 -> 硬阻断：抛 MISSING_REQUIRED_NODE
-    r_opt = comp_drift.compile(shot_ir())
+    r_opt = comp_weights_drift.compile(shot_ir())
     opt_kinds = {n.kind for n in r_opt.notices}
     check("C8 可选规则缺文件**不阻断**编译（改走降级链）",
           len(r_opt.graph) >= 7,
@@ -1395,9 +1402,9 @@ def main() -> int:
             _n["params"]["ckpt_name"] = "根本不存在的底模.safetensors"
     expect_compile_error("C8c 必需规则缺文件仍硬阻断（另一端不能被放松）",
                          CompileErrorCode.MISSING_REQUIRED_NODE,
-                         comp_drift.compile, ir_bad_ckpt)
+                         comp_weights_drift.compile, ir_bad_ckpt)
 
-    r_old = comp_drift.compile(ir_old_lora)
+    r_old = comp_weights_drift.compile(ir_old_lora)
     check("C8d 换用其他 LoRA 文件仍可编译（降级路径不被破坏）",
           len(r_old.graph) >= 7, f"nodes={len(r_old.graph)}")
 

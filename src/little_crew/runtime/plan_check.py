@@ -60,9 +60,9 @@ def main() -> int:
     got = {(n["roleId"], n["artifactType"]) for n in base["nodes"] if n["kind"] == "crew"}
     check("A3 ★★★ 每个职位的每个契约产物都有节点", got == expected,
           str(sorted(got ^ expected))[:120])
-    check("A4 ★★ 合并职业按产物展开（一个职业多个节点）",
+    check("A4 ★★ 制片按产物展开，对白和配乐分别归属对应职位",
           len([n for n in base["nodes"] if n["roleId"] == "producer"]) >= 2
-          and len([n for n in base["nodes"] if n["roleId"] == "audio_engineer"]) >= 2,
+          and {("dialogue_editor", "shot.voice"), ("composer", "shot.music")} <= got,
           str(len(got)))
     stages = {n["stage"] for n in base["nodes"]}
     check("A5 ★★ 阶段都落在已知列", stages <= set(STAGE_ORDER), str(sorted(stages)))

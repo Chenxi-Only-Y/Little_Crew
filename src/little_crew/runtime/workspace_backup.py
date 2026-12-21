@@ -16,7 +16,7 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 LAYOUT_LIMIT = 12 * 1024 * 1024
 MAX_FILES = 100_000
 MAX_UNPACKED = 128 * 1024**3
-OUTPUT_SUBDIRS = ("_workflow_media", "_canvas_images", "_engine_cache", "_previs_projects")
+OUTPUT_SUBDIRS = ("_workflow_media", "_canvas_images", "_engine_cache", "_previs_projects", "_local_library")
 STATE_DATABASES = ("runs.sqlite3", "director-sessions.sqlite3")
 STATE_FILES = ("runs.json", "director-confirmations.jsonl")
 APP_NAME = "little-crew-workspace"

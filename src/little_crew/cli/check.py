@@ -146,7 +146,8 @@ def _episode_media_entry() -> None:
                              runner.vision_max_shots, "audio_engineer" in runner.orch._impls))
             return EpisodeResult(runner.episode_id, ok=True)
 
-        with (patch.object(HttpChannel, "available", return_value=(True, "")),
+        from little_crew.models.image_test_profile import image_test_profile
+        with (image_test_profile(), patch.object(HttpChannel, "available", return_value=(True, "")),
               patch.object(EpisodeRunner, "run", run)):
             result = cmd_episode(parsed)
         report = (Path(temp) / "report" / "index.html").is_file()
@@ -853,7 +854,10 @@ def _f_source_guards() -> None:
           not bare, str(bare[:6]))
 
     from little_crew.api import server as _server_mod
-    missing = _missing_handler_members(pathlib.Path(_server_mod.__file__))
+    server = pathlib.Path(_server_mod.__file__)
+    missing = [f"{route.name}:{name}"
+               for route in [server, *sorted(server.parent.glob("*_routes.py"))]
+               for name in _missing_handler_members(route)]
     check("F3 ★ 路由里 `handlers.X` 的 X 都真的在 `_Handlers` 上",
           not missing, str(missing))
     _ = _sys  # 保持导入位置一致（本段只在需要时用 sys）

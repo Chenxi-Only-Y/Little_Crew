@@ -21,6 +21,8 @@
 """
 from __future__ import annotations
 
+from little_crew.config import executable_on_path, external_environment
+
 import json
 import os
 import shutil
@@ -49,7 +51,8 @@ FRAME_GLOB = "f*.png"
 
 def default_blender_script() -> Path:
     """本包内置的 Blender 侧脚本。**随包发布，不依赖 research/**。"""
-    return Path(__file__).resolve().parent / "blender" / "render_previs_simple.py"
+    from little_crew.agent.blender_plugin import script
+    return script("render_previs_simple.py")
 
 
 _DEFAULT_CHARACTER: dict[str, Any] = {
@@ -115,9 +118,8 @@ def layout_to_spec(layout: Mapping[str, Any], *,
         **{key: layout[key] for key in ("placement", "referencePath") if key in layout},
     }
     if layout.get("motion") is not None:
-        from little_crew.agent.roles.previs import PrevisReconstructionAgent
-
-        motion = PrevisReconstructionAgent.normalize_motion(layout["motion"], subj_out)
+        from little_crew.agent.previs_motion import MotionValidator
+        motion = MotionValidator.normalize_motion(layout["motion"], subj_out)
         if form == "articulated":
             spec["motion"] = motion
         elif "aimHeight" in motion:
@@ -130,8 +132,10 @@ def find_ffmpeg() -> str:
     from little_crew.runtime.video import find_ffmpeg as find_video_ffmpeg
 
     cand = (os.environ.get("FFMPEG") or "").strip()
-    if cand and (Path(cand).is_file() or shutil.which(cand)):
-        return cand
+    if cand:
+        found = cand if Path(cand).is_absolute() and Path(cand).is_file() else executable_on_path(cand)
+        if found:
+            return found
     got = find_video_ffmpeg()
     if got:
         return got
@@ -211,6 +215,9 @@ def render_layout(layout: Mapping[str, Any], *, blender: str,
     白模是**可选增强**：它坏了不该让整集渲染挂掉，但**必须能被看见**
     （所以 `reason` 要写清楚，不能静默）。
     """
+    from little_crew.agent import blender_plugin
+    if not blender_plugin.enabled():
+        return {"ok": False, "warnings": [], "reason": blender_plugin.DISABLED}
     sid = str(layout.get("shotId") or "shot")
     out_dir = Path(out_root) / sid
 
@@ -255,7 +262,7 @@ def render_layout(layout: Mapping[str, Any], *, blender: str,
         request_layout = {**layout, "shot": {**(layout.get("shot") or {}), "duration_sec": spec["shot"]["duration_sec"]}}
         result = render_remote(endpoint, request_layout, out_dir, resolution=resolution, fps=fps, with_control=with_control)
         return {**result, "profile": prof_dict, "warnings": warns + result.get("warnings", [])}
-    blender = blender_executable(blender)
+    blender = blender_executable(blender) or blender_plugin.require_enabled()
     script_path = Path(script) if script else default_blender_script()
 
     try:
@@ -301,14 +308,16 @@ def render_layout(layout: Mapping[str, Any], *, blender: str,
 
 def _run_blender(blender: str, script: Path, spec: Path, *, timeout: int) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [blender, "--background", "--factory-startup", "--python-exit-code", "1",
+        [blender, "--background", "--disable-autoexec", "--factory-startup", "--python-exit-code", "1",
          "--python", str(script), "--", str(spec)],
-        capture_output=True, encoding="utf-8", errors="replace", timeout=timeout)
+        capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, env=external_environment())
 
 
 def save_blender_project(layouts: list[dict], *, blender: str, output_root: Path,
                          resolution: tuple[int, int] = DEFAULT_RESOLUTION) -> Path:
     """Save one editable Blender scene per shot, including reconstruction tracks when supplied."""
+    from little_crew.agent.blender_plugin import require_enabled
+    require_enabled()
     output_root.mkdir(parents=True, exist_ok=True)
     name = f"layout-{layouts[0]['shotId']}.blend"
     with TemporaryDirectory(dir=output_root) as staging:
@@ -335,7 +344,7 @@ def save_blender_project(layouts: list[dict], *, blender: str, output_root: Path
 
 def open_blender_project(project: Path, *, blender: str) -> None:
     """Hand the saved file to a foreground Blender instance."""
-    subprocess.Popen([blender, "--disable-autoexec", str(project)], stdin=subprocess.DEVNULL,
+    subprocess.Popen([blender, "--disable-autoexec", str(project)], env=external_environment(), stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 

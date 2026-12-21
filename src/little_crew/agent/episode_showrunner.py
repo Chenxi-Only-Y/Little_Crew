@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from little_crew.agent.production_limits import MAX_EPISODE_SCRIPT, MAX_SERIES_SCRIPT
+
 import math
 import re
 from typing import Any
@@ -9,8 +11,7 @@ from typing import Any
 from little_crew.agent.roles.script_rules import _SCENE_MARK, _characters_of, _parse_scenes
 
 MAX_SERIES_EPISODES = 30
-MAX_EPISODE_SCRIPT = 12000
-MAX_SERIES_SCRIPT = 300000
+AUTO_SPLIT_CHARS = 8_500
 _MARKDOWN_SCENE = re.compile(r"(?m)^[ \t]*#{1,6}[ \t]+(?:第[ \t]*)?(\d+)[ \t]*(?:场)?[.：:]?[ \t]*")
 _EPISODE_CODE = r"(?:第[ \t]*[0-9零〇一二两三四五六七八九十百]+[ \t]*集|E\d{1,3})"
 _EPISODE_HEADING = re.compile(
@@ -26,6 +27,9 @@ _CHAPTER_HEADING = re.compile(
 
 def script_readiness(script: str, scenes: list[dict]) -> tuple[str, str]:
     """Choose whether submitted text is ready to shoot or benefits from an independent read."""
+    from little_crew.agent.manuscript import long_prose
+    if long_prose(script):
+        return "direct", "长篇原文按段落保留，逐场分镜。需要压缩时请明确选择改写。"
     normalized = _MARKDOWN_SCENE.sub(r"[场\1] ", script)
     marked = any(_SCENE_MARK.match(line) for line in normalized.splitlines())
     has_dialogue = bool(re.search(r'(?m)^\s*[\w]{1,12}[：:]\s*[「“"]', script))
@@ -34,9 +38,12 @@ def script_readiness(script: str, scenes: list[dict]) -> tuple[str, str]:
     return "review", "原文未形成完整场次，安排独立审读"
 
 
-def plan_episode_outline(script: str, episode_id: str, shot_count: int | None) -> dict[str, Any]:
+def plan_episode_outline(script: str, episode_id: str, shot_count: int | None, *, split_prose: bool = True) -> dict[str, Any]:
     normalized = _MARKDOWN_SCENE.sub(r"[场\1] ", script)
     rows = _parse_scenes(normalized, episode_id)
+    if split_prose and shot_count is None and not any(_SCENE_MARK.match(line) for line in normalized.splitlines()):
+        from little_crew.agent.manuscript import split_opening
+        rows = split_opening(rows, episode_id)
     indices = [row["index"] for row in rows]
     if len(indices) != len(set(indices)) or any(not 1 <= index <= 999 for index in indices):
         raise ValueError("请使用 1–999 内互不重复的场次号")
@@ -209,7 +216,7 @@ def split_episode_scripts(script: Any, count: Any = None) -> list[dict[str, Any]
                 2, min(MAX_SERIES_EPISODES, math.ceil(len(trimmed) / 8500)),
             )
             scripts = _pack_sections(sections, target)
-    elif count is not None or len(trimmed) > MAX_EPISODE_SCRIPT:
+    elif count is not None or len(trimmed) > AUTO_SPLIT_CHARS:
         target = count if count is not None else max(
             2, min(MAX_SERIES_EPISODES, math.ceil(len(trimmed) / 8000)),
         )

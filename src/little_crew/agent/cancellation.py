@@ -6,6 +6,7 @@ agent 层的模型调用和子进程执行只读取这个上下文，不反向�
 
 from __future__ import annotations
 
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Callable, Iterator
@@ -41,3 +42,17 @@ def current() -> Callable[[], bool] | None:
 def cancelled() -> bool:
     check = current()
     return bool(check and check())
+
+
+def wait(seconds: float) -> bool:
+    """Wait between provider requests. False means the caller must stop."""
+    check = current()
+    if check is None:
+        time.sleep(seconds)
+        return True
+    remaining = seconds
+    while remaining > 0 and not check():
+        delay = min(0.2, remaining)
+        time.sleep(delay)
+        remaining -= delay
+    return not check()

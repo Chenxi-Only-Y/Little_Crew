@@ -7,7 +7,7 @@ export type InputDependency = { type: string; optional?: boolean; status: "linke
 const labels: Record<string, string> = {
   "source.novel": "原始故事", "script.final": "终稿剧本", "script.draft": "剧本草稿", "script.critique": "剧本审读",
   "script.planning": "剧本策划意见",
-  "scene.library": "场景设定", "scene.image": "场景参考图", "character.anchor_set": "角色参考", "character.sheet": "角色设定", "art.bible": "美术设定",
+  "scene.library": "场景设定", "scene.image": "场景参考图", "prop.image": "道具参考图", "character.anchor_set": "角色参考", "character.sheet": "角色设定", "art.bible": "美术设定",
   "shot.list": "镜头表", "shot.breakdown": "分镜细化", "shot.image": "镜头首帧", "shot.video": "镜头视频",
   "shot.voice": "对白音轨", "shot.music": "音乐音轨", "episode.master": "单集成片", "episode.plan": "单集计划",
   "dialogue.plan": "对白计划",

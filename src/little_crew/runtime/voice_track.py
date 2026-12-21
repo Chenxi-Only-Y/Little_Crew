@@ -29,6 +29,12 @@ _PAT_BARE = re.compile(
     r"^[\s　]*([\u4e00-\u9fa5A-Za-z]{1,6})\s*[：:]\s*([^\n「」“”\"]{2,60})", re.M)
 
 
+_BOLD_SPEAKER = re.compile(
+    r"^[ \t　]*\*\*([\u4e00-\u9fffA-Za-z·]{1,16})[：:]?\*\*[ \t　]*"
+    r"(?:[（(][^（）()\n]{1,80}[）)][ \t　]*)?[：:]?[ \t　]*(.+?)\s*$"
+)
+
+
 def parse_dialogue(text: str, known=None) -> list[dict]:
     """从一段正文里抽台词。**宁缺勿滥**。
 
@@ -45,6 +51,17 @@ def parse_dialogue(text: str, known=None) -> list[dict]:
             return False
         return True if allow is None else who in allow
     raw = str(text or "")
+    if "**" in raw:
+        # Markdown scripts identify the speaker before a separate performance cue.
+        # Preserve repeated lines in order and avoid extracting quoted props from prose.
+        marked = [m for line in raw.splitlines() if (m := _BOLD_SPEAKER.match(line))]
+        if marked:
+            for m in marked:
+                who, line = m[1], m[2].strip()
+                if line and _ok(who) and who not in {"音效","音乐","动作","转场","时间","地点","人物","说明","备注"}:
+                    out.append({"character":who,"text":line})
+            if out:
+                return out
     for m in _PAT_QUOTED.finditer(raw):
         who, line = _clean_name(m.group(1)), m.group(2).strip()
         key = (who, line)

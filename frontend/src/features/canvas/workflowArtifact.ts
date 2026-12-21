@@ -11,6 +11,11 @@ export type WorkflowArtifactView = {
   note?: string;
 };
 
+export const editableTextProducts = new Set([
+  "script.draft", "script.final", "script.planning", "episode.plan", "production.schedule",
+  "art.bible", "scene.library", "character.sheet", "shot.list", "lighting.plan", "post.plan",
+]);
+
 const record = (value: unknown): Data =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Data : {};
 const rows = (value: unknown) => Array.isArray(value) ? value.map(record) : [];
@@ -52,6 +57,10 @@ export function workflowArtifact(result?: NodeWorkflowResult["nodes"][string]): 
     };
   }
   const dataRows = rows(value.scenes);
+  if (type === "script.draft" && value.title === "自由文本" && dataRows[0]?.id === "text-001") {
+    const body = text(dataRows[0].text);
+    return { metrics: [{ value: body.length, label: "字" }], rows: [{ title: "正文", detail: body, tags: [] }] };
+  }
   if (type === "script.final" || type === "script.draft") {
     return { metrics: [{ value: dataRows.length, label: "场戏" }], rows: dataRows.map((row, i) => ({
       title: `第 ${row.index ?? i + 1} 场 · ${title("场景", row.heading, row.location)}`,
@@ -63,7 +72,8 @@ export function workflowArtifact(result?: NodeWorkflowResult["nodes"][string]): 
     return { metrics: [...metric(dataRows.length, "场戏"), ...metric(amount(value.totalShots), "镜头预算")],
       rows: dataRows.map((row, i) => ({
         title: title(`场次 ${i + 1}`, row.sceneId, row.id),
-        detail: title("", row.space, row.keyLight, row.focus, row.note),
+        detail: type === "episode.plan" ? words(row.focus, row.sceneArc).join("\n") || text(row.note)
+          : title("", row.space, row.keyLight, row.focus, row.note),
         tags: [...words(row.era, row.materials, row.props, row.palette, row.colorTemp, row.contrast, row.role),
           ...metric(amount(row.shotBudget), "镜").map(({ value, label }) => `${value} ${label}`)],
       })), note: title("", value.throughLine, value.tone, value.pacing) };
@@ -72,7 +82,7 @@ export function workflowArtifact(result?: NodeWorkflowResult["nodes"][string]): 
     const sheets = rows(value.sheets);
     return { metrics: metric(sheets.length, "个角色"), rows: sheets.map((row, i) => ({
       title: title(`角色 ${i + 1}`, row.name),
-      detail: words(...Object.values(record(row.appearance))).join(" · ") || text(row.notes),
+      detail: words(...Object.values(record(row.appearance))).join(" · ") || text(row.promptFragment) || text(row.notes),
       tags: words(row.aliases),
     })) };
   }
@@ -122,6 +132,15 @@ export function workflowArtifact(result?: NodeWorkflowResult["nodes"][string]): 
     })), note: text(value.audioNativeNote),
   };
   if (type === "continuity.report") {
+    const pairs = rows(value.pairs);
+    if (pairs.length) {
+      const pending = pairs.filter(pair => pair.status === "unverified").length;
+      const changes = pairs.filter(pair => pair.status === "revise").length;
+      return { metrics: [...metric(pairs.length, "组检查"), ...metric(changes, "组需修改"), ...metric(pending, "组待核实")],
+        rows: pairs.map(pair => ({ title: "第 " + (Array.isArray(pair.shotNumbers) ? pair.shotNumbers.join(pair.openingOnly ? "、" : " → ") : "") + " 镜",
+          detail: text(pair.reason), tone: pair.status === "revise" ? "warn" : undefined })),
+        note: text(value.scope) };
+    }
     const frames = rows(value.frames);
     return { metrics: [...metric(frames.length, "张首帧"), ...metric(amount(value.characterCount), "个角色")],
       rows: frames.map((row, i) => ({ title: `首帧 ${i + 1}`, detail: `${row.width} × ${row.height}`, tags: words(row.format) })),
@@ -151,4 +170,16 @@ function sceneText(row: Data) {
     }
   }
   return paragraphs.join("\n");
+}
+
+export function workflowArtifactText(result?: NodeWorkflowResult["nodes"][string], document?: string) {
+  if (typeof result?.value === "string") return result.value;
+  const view = workflowArtifact(result);
+  if ((result?.type === "script.final" || result?.type === "script.draft") && view?.rows.length) {
+    if (view.metrics[0]?.label === "字") return view.rows[0].detail ?? "";
+    return view.rows.map(row => [row.title, row.detail].filter(Boolean).join("\n")).join("\n\n");
+  }
+  // Preserve the complete document, including fields collapsed or abbreviated by the reader.
+  if (result?.value != null) return JSON.stringify(result.value, null, 2);
+  return document ?? "";
 }

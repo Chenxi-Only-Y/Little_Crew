@@ -1,0 +1,14 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "little-crew",
+  "version": "0.1.0",
+  "description": "Prepare a read-only cut review draft from selected timeline clips.",
+  "extensions": {
+    "dev.openfilm": {
+      "title": { "en": "Little Crew", "zh-CN": "小导剪辑交接" },
+      "summary": { "en": "Draft a cut review in chat.", "zh-CN": "把选中片段的时间码填入聊天草稿。" },
+      "category": "edit",
+      "extends": ["cut"]
+    }
+  }
+}

@@ -6,8 +6,8 @@ import re
 import sys
 from urllib.parse import urlsplit
 
-from little_crew.config import load_env, local_gen_endpoint
-from little_crew.models.spec import Backend, BackendKind
+from little_crew.config import env_value, load_env, local_gen_endpoint
+from little_crew.models.spec import Backend, BackendKind, TaskKind
 from little_crew.models.template import render_body_template
 
 PROFILE_KEY = "LOCAL_GEN_IMAGE_PROFILE"
@@ -28,6 +28,51 @@ DEFAULT_PROFILE = {
 }
 _RESERVED_HEADERS = {"accept", "connection", "content-length", "content-type", "host", "proxy-authorization",
                      "transfer-encoding", "user-agent"}
+
+
+def openai_image_backend(model_id: str, *, authorize: bool = True) -> Backend:
+    """Resolve the registered Images API host used for both generation and edits."""
+    from little_crew.models.registry import build_default_registry, require_model_execution
+
+    spec = build_default_registry().get(model_id)
+    if authorize and spec is None:
+        require_model_execution(model_id)
+    if spec and spec.task == TaskKind.IMAGE_T2I:
+        for backend in spec.backends:
+            if (backend.kind == BackendKind.HTTP and backend.artifact_kind == "image"
+                    and backend.endpoint and backend.path.endswith("/images/generations")):
+                if authorize:
+                    from little_crew.models.routing import route_execution
+
+                    return route_execution(spec, backend, TaskKind.IMAGE_T2I)
+                return backend
+    raise ValueError(f"{model_id} 没有配置兼容的 Images API 通道")
+
+
+def route_local_image(backend: Backend) -> Backend:
+    """The saved local service profile owns its endpoint. Keep the model's license metadata."""
+    from dataclasses import replace
+    from little_crew.models.registry import build_default_registry
+    from little_crew.models.routing import route_execution
+    from little_crew.models.spec import ModelSpec
+
+    model_id = backend.request_model or "z-image-turbo"
+    spec = build_default_registry().get(model_id)
+    if spec is None:
+        # User-defined local profiles have no registry record. Apply the same deployment rules.
+        spec = ModelSpec(model_id, model_id, TaskKind.IMAGE_T2I, (backend,))
+    return route_execution(replace(spec, backends=(backend,)), backend, TaskKind.IMAGE_T2I, channel="local")
+
+
+def openai_image_key(backend: Backend) -> str:
+    if key := env_value(backend.api_key_env).strip():
+        return key
+    # The existing artwork key can only be shared with the gateway it was issued for.
+    endpoint = backend.endpoint.rstrip("/").removesuffix("/v1")
+    fallback = env_value("SHENGTU_API_BASE_URL").strip().rstrip("/").removesuffix("/v1")
+    if backend.api_key_env == "SUDORELAY_API_KEY" and endpoint == "https://api.sudorelay.com" and fallback in ("", endpoint):
+        return env_value("SHENGTU_API_KEY").strip()
+    return ""
 
 
 def validate_image_profile(profile: object) -> dict[str, str]:
@@ -74,7 +119,8 @@ def read_image_profile() -> dict[str, str]:
             parsed = {**DEFAULT_PROFILE, **parsed}
         return validate_image_profile(parsed)
     except (json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
-        print(f"  ⚠️ {PROFILE_KEY} 配置无效（退回默认）：{exc}", file=sys.stderr)
+        if sys.stderr:
+            print(f"{PROFILE_KEY}: invalid profile ({type(exc).__name__}), using defaults", file=sys.stderr)
         return dict(DEFAULT_PROFILE)
 
 
@@ -87,7 +133,8 @@ def image_services() -> dict:
         default_id = str(catalog.get("defaultId") or "")
         raw_items = [dict(item) for item in catalog["items"] if isinstance(item, dict) and item.get("id")]
     except (json.JSONDecodeError, ValueError, KeyError, TypeError) as exc:
-        print(f"  ⚠️ {SERVICES_KEY} 配置无效（忽略）：{exc}", file=sys.stderr)
+        if sys.stderr:
+            print(f"{SERVICES_KEY}: invalid service list ({type(exc).__name__}), ignored", file=sys.stderr)
         catalog = {"defaultId": "", "items": []}
         default_id = ""
         raw_items = []

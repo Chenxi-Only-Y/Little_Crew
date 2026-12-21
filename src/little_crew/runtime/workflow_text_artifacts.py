@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from little_crew.agent.production_limits import MAX_EPISODE_SCRIPT
+
 import json
 import re
 from copy import deepcopy
@@ -21,18 +23,33 @@ _LABELS = {
     "mood": "氛围", "throughLine": "美术主线", "tone": "基调", "focus": "重点", "pacing": "节奏",
     "keyLight": "主光", "colorTemp": "色温", "contrast": "光比", "problem": "问题", "suggestion": "建议",
     "why": "原因", "reason": "原因", "advice": "建议", "audioNativeNote": "声音提示",
+    "speaker": "说话人", "performance": "表演", "blocking": "走位", "emotion": "情绪",
+    "name": "角色名称", "aliases": "别名",
+    "startState": "开场状态", "endState": "镜末状态", "wardrobe": "穿戴", "pose": "姿态",
+    "position": "道具位置", "environment": "环境", "injury": "伤痕",
+    "appearance": "外貌", "hair": "发型", "relationship": "人物关系", "propState": "道具状态",
+    "continuityChange": "切点变化依据",
+    "sceneArc": "场内变化", "reveal": "新信息", "blockingChange": "站位变化",
+    "keep": "接戏保留", "cutReason": "切镜原因", "shotGroup": "镜头组", "visualMotif": "视觉呼应",
 }
 _GROUPS = {"scenes": "场次", "shots": "镜头", "sheets": "角色", "sections": "审读", "issues": "意见",
-           "dialogue": "对白", "riskShots": "风险镜头", "sequence": "片段", "appearance": "外观"}
+           "dialogue": "对白", "riskShots": "风险镜头", "sequence": "片段", "appearance": "外观",
+           "direction": "镜头调度", "sceneView": "视点", "beats": "节拍", "startFacts": "开场细节", "endFacts": "镜末细节"}
 
 
 def script_for_edit(value, episode: str) -> dict:
     """Normalize the authorable script when the original run is unavailable."""
     from little_crew.agent.messages import ScriptDraft
+    from little_crew.agent.scene_intent import adaptation
     from little_crew.agent.roles.script_rules import _parse_scenes
+    from little_crew.agent.manuscript import prose_dialogue, split_opening
+    from little_crew.agent.production_fit import script_size
 
-    if isinstance(value, str) and 0 < len(value.strip()) <= 12000:
-        value = {"scenes": list(_parse_scenes(value, episode))}
+    if isinstance(value, str) and 0 < len(value.strip()) <= MAX_EPISODE_SCRIPT:
+        parsed = _parse_scenes(value, episode)
+        if len(parsed) == 1 and parsed[0]["text"] == value.strip():
+            parsed = split_opening(parsed, episode)
+        value = {"scenes": list(parsed)}
     rows = value.get("scenes") if isinstance(value, dict) else None
     if not isinstance(rows, list) or not 1 <= len(rows) <= 999:
         raise ValueError("当前剧本没有可以编辑的场次")
@@ -46,15 +63,16 @@ def script_for_edit(value, episode: str) -> dict:
         heading, body = row.get("heading", ""), row.get("text", "")
         if (type(index) is not int or not 1 <= index <= 999 or index in indices
                 or not isinstance(scene_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", scene_id) or scene_id in ids
-                or not isinstance(heading, str) or len(heading) > 300 or not isinstance(body, str) or len(body) > 12000):
+                or not isinstance(heading, str) or len(heading) > 300 or not isinstance(body, str) or len(body) > MAX_EPISODE_SCRIPT):
             raise ValueError("剧本场次格式无效")
         ids.add(scene_id)
         indices.add(index)
-        dialogue = row.get("dialogue") or parse_dialogue(body)
+        dialogue = row.get("dialogue") or (prose_dialogue(body) if heading.startswith("原文段落 ") else parse_dialogue(body))
         dialogue = [{"character": line["character"], "line": line.get("line") or line.get("text")}
                     for line in dialogue if isinstance(line, dict) and isinstance(line.get("character"), str)
                     and isinstance(line.get("line") or line.get("text"), str)] if isinstance(dialogue, list) else []
         extras = {key: row[key] for key in ("summary", "action", "location", "timeOfDay") if isinstance(row.get(key), str)}
+        extras.update(adaptation(row))
         for alias in ("scene_id", "sceneId"):
             if row.get(alias) == scene_id:
                 extras[alias] = scene_id
@@ -63,7 +81,7 @@ def script_for_edit(value, episode: str) -> dict:
         scenes.append({**extras, "id": scene_id, "index": index, "heading": heading, "text": body, "dialogue": dialogue})
     title = value.get("title", "")
     return ScriptDraft(frm="user", to="*", episode_id=episode, title=title[:300] if isinstance(title, str) else "",
-                       scenes=tuple(scenes)).as_dict()
+                       scenes=tuple(scenes), estimated_seconds=script_size(scenes)["estimatedSec"]).as_dict()
 
 
 def workflow_scope(board, series, episode, node: dict) -> dict:
@@ -89,7 +107,14 @@ def _fields(value, path=(), key="", context=""):
         for field, item in value.items():
             if field == "dialogue" and isinstance(value.get("text"), str):
                 continue
-            if field in _LABELS or field in _GROUPS or field == "transitions":
+            if field in {"wardrobe", "pose", "injury", "position", "environment"} and key not in {"startFacts", "endFacts"}:
+                continue
+            if field in {"name", "aliases"} and (not path or path[0] != "sheets"):
+                continue
+            if field=="position" and value.get("character") and isinstance(item,str):
+                yield {"id":json.dumps((*path,field),ensure_ascii=False,separators=(",",":")),
+                       "value":item,"label":" · ".join(filter(None,(context,value["character"],"人物位置")))}
+            elif field in _LABELS or field in _GROUPS or field == "transitions":
                 yield from _fields(item, (*path, field), field, context)
     elif isinstance(value, list):
         prefix = _GROUPS.get(key) or _LABELS.get(key)
@@ -101,6 +126,11 @@ def _fields(value, path=(), key="", context=""):
 def editable_fields(product: str, value: dict) -> list[dict]:
     if product not in EDITABLE or not isinstance(value, dict):
         raise ValueError("这份产物没有可编辑的制作文字")
+    if product == "shot.list":
+        value = deepcopy(value)
+        for shot in value.get("shots", [])[1:]:
+            if isinstance(shot, dict) and isinstance(shot.get("direction", {}), dict):
+                shot.setdefault("direction", {}).setdefault("continuityChange", "")
     if product in {"script.draft", "script.final"}:
         value = deepcopy(value)
         for scene in value.get("scenes", []):
@@ -116,15 +146,17 @@ def editable_fields(product: str, value: dict) -> list[dict]:
 def editable_fields_meta(product: str, value: dict) -> list[dict]:
     """Return editable fields plus removable row group metadata when applicable."""
     fields = editable_fields(product, value)
-    if product == "character.sheet":
-        sheets = value.get("sheets") or []
+    group = "scenes" if product in SCRIPT_TYPES else "sheets" if product == "character.sheet" else None
+    if group:
+        rows = value.get(group) or []
+        label, title = ("场次", "heading") if group == "scenes" else ("角色", "name")
         for field in fields:
             path = json.loads(field["id"])
-            if len(path) >= 2 and path[0] == "sheets" and isinstance(path[1], int) and path[1] < len(sheets):
-                sheet = sheets[path[1]] if isinstance(sheets[path[1]], dict) else {}
+            if len(path) >= 2 and path[0] == group and isinstance(path[1], int) and path[1] < len(rows):
+                row = rows[path[1]] if isinstance(rows[path[1]], dict) else {}
                 field["groupIndex"] = path[1]
-                field["groupTitle"] = str(sheet.get("name") or f"角色 {path[1] + 1}")
-                field["removable"] = True
+                field["groupTitle"] = str(row.get(title) or f"{label} {path[1] + 1}")
+                field["removable"] = group == "sheets" or len(rows) > 1
     return fields
 
 
@@ -132,39 +164,69 @@ def apply_text_edit(product: str, source: dict, changes: dict | None = None, *, 
     changes = changes or {}
     if not isinstance(changes, dict):
         raise ValueError("请先修改要保存的文字")
-    removed: list[int] = []
+    removed: set[int] = set()
+    group = "scenes" if product in SCRIPT_TYPES else "sheets" if product == "character.sheet" else None
     if remove_indices is not None and remove_indices != []:
-        if product != "character.sheet":
+        if not group:
             raise ValueError("该产物暂不支持删除条目")
         if not isinstance(remove_indices, list) or any(type(idx) is not int for idx in remove_indices):
-            raise ValueError("删除的角色索引无效")
-        sheets = source.get("sheets") if isinstance(source, dict) else None
-        if not isinstance(sheets, list):
-            raise ValueError("角色设定数据格式无效")
-        removed = list(dict.fromkeys(remove_indices))
-        if any(not 0 <= idx < len(sheets) for idx in removed):
-            raise ValueError("删除的角色索引超出范围")
+            raise ValueError("删除的条目索引无效")
+        rows = source.get(group) if isinstance(source, dict) else None
+        if not isinstance(rows, list):
+            raise ValueError("产物条目格式无效")
+        removed = set(remove_indices)
+        if any(not 0 <= idx < len(rows) for idx in removed):
+            raise ValueError("删除的条目索引超出范围")
+        if group == "scenes" and len(removed) == len(rows):
+            raise ValueError("剧本至少保留一场")
     if not changes and not removed:
         raise ValueError("请先修改或删除要保存的内容")
     fields = {entry["id"] for entry in editable_fields(product, source)}
     result = deepcopy(source)
     for field, text in changes.items():
-        if field not in fields or not isinstance(text, str) or len(text) > 12000:
-            raise ValueError("编辑的字段已变化，或单个字段超过 12000 字")
+        if field not in fields or not isinstance(text, str) or len(text) > MAX_EPISODE_SCRIPT:
+            raise ValueError("编辑的字段已变化，或单个字段超过 60000 字")
         path = json.loads(field)
+        if len(path) >= 2 and path[0] == group and path[1] in removed:
+            continue
+        if len(path) >= 3 and path[-3] in {"startFacts", "endFacts"} and len(text.strip()) > 100:
+            raise ValueError("单项衔接细节最多 100 字")
+        if path[-1] == "sceneArc" and len(text.strip()) > 160:
+            raise ValueError("场内变化最多 160 字")
+        if len(path) > 1 and path[-2] == "sceneView" and len(text.strip()) > 80:
+            raise ValueError("单项视点说明最多 80 字")
+        if path[-1] == "cutReason" and len(text.strip()) > 300:
+            raise ValueError("切镜原因最多 300 字")
+        if path[-1] == "continuityChange" and len(text.strip()) > 300:
+            raise ValueError("切点变化依据最多 300 字")
+        if path[-1] in {"startState", "endState"} and len(text.strip()) > 300:
+            raise ValueError("镜头起止状态最多 300 字")
         if path[-1] in {"text", "description"} and not text.strip():
             raise ValueError("正文和镜头描述需要保留文字")
         row = result
         for part in path[:-1]:
-            row = row[part]
+            row = row.setdefault(part, {}) if part == "direction" and path[-1] == "continuityChange" else row[part]
+        if path[-1] == "continuityChange" and not text.strip():
+            row.pop("continuityChange", None)
+            continue
         row[path[-1]] = text.strip()
         if isinstance(row, dict) and path[-1] == "text" and product in {"script.final", "script.draft"}:
-            row["dialogue"] = [{"character": line["character"], "line": line["text"]} for line in parse_dialogue(text)]
-    if removed and product == "character.sheet":
-        drop_set = set(removed)
-        surviving = [row for idx, row in enumerate(result.get("sheets", [])) if idx not in drop_set]
-        result["sheets"] = surviving
-        result["count"] = len(surviving)
+            # User edits supersede the previous model's interpretation.
+            for key in ("subtext", "relationship", "sceneArc", "sourceExcerpts"):
+                row.pop(key, None)
+            if row.get("heading", "").startswith("原文段落 "):
+                from little_crew.agent.manuscript import prose_dialogue
+                row["dialogue"] = prose_dialogue(text)
+            else:
+                row["dialogue"] = [{"character": line["character"], "line": line["text"]} for line in parse_dialogue(text)]
+    if removed:
+        surviving = [row for idx, row in enumerate(result[group]) if idx not in removed]
+        if group == "scenes":
+            for index, row in enumerate(surviving, 1):
+                row["index"] = index
+        else:
+            result["count"] = len(surviving)
+        result[group] = surviving
     return result
 
 

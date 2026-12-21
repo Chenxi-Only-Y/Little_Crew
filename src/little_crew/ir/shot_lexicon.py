@@ -226,8 +226,27 @@ def amplitude_prompt(value: Any, language: str = "en") -> str:
     return _prompt(MOTION_AMPLITUDES, value, language, canonical_motion_amplitude)
 
 
-def angle_prompt(value: Any, language: str = "en") -> str:
-    return _prompt(CAMERA_ANGLES, value, language, canonical_angle)
+PITCHES = ("eye_level", "high_angle", "low_angle", "bird_eye", "worm_eye")
+
+
+def camera_pitch(angle, direction=None):
+    """A shoulder or subjective view can look up or down independently."""
+    if angle in PITCHES:
+        return angle
+    if angle in ("over_shoulder", "pov") and isinstance(direction, dict):
+        pitch = direction.get("pitch")
+        if pitch in PITCHES[:3]:
+            return pitch
+    return ""
+
+
+def angle_prompt(value: Any, language: str = "en", *, direction=None) -> str:
+    base = _prompt(CAMERA_ANGLES, value, language, canonical_angle)
+    pitch = camera_pitch(value, direction)
+    if value in ("over_shoulder", "pov") and pitch:
+        join = "，" if str(language).lower().startswith("zh") else ", "
+        return base + join + _prompt(CAMERA_ANGLES, pitch, language, canonical_angle)
+    return base
 
 
 def special_prompt(value: Any, language: str = "en") -> str:

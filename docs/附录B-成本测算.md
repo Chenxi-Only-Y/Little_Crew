@@ -1,5 +1,7 @@
 # 附录 B · 成本测算
 
+> **2026-12-13 对照**　工作台已取消全渠道预算和文本单次费用配置前置条件。系列 CLI 仍可限制图片与 Tier3。新样本应分列云端对话、职业讨论、生成、重试与缓存复用，供应商账单另核对。
+
 > **历史成本测算**。下文价格、样本和费用以所记日期为准。当前预算配置与预扣规则见 [系列预算](23-职业与画布工作流.md#系列预算与逐场终稿概念图)。
 
 > **类型**：附录
@@ -30,7 +32,7 @@
 
 ---
 
-## B.2 实测：真实 token 用量（`tools/measure_tokens.py`，2026-11-13）
+## B.2 实测：真实 token 用量（`tools/experiments/measure_tokens.py`，2026-11-13）
 
 | 调用 | 模型 | 输入 tok | 输出 tok | 单次成本 |
 |---|---|---|---|---|
@@ -96,5 +98,5 @@
 ---
 
 *数据源：`delivery/run.report.json`、`checkpoint/checkpoint.json`、`delivery/vision_review.json`、`delivery/token_usage.json`（服务端 usage 落盘）、运行日志墙钟。
-复核工具：`tools/cost_report.py`、`tools/measure_tokens.py`；原始 token 实测存档：`research/token-usage/2026-11-13-代表调用.json`。*
+复核工具：`tools/cost_report.py`、`tools/experiments/measure_tokens.py`；原始 token 实测存档：`research/token-usage/2026-11-13-代表调用.json`。*
 *2026-11-18 · 0.8.6 复核：删除混合路径的成本列与建议条目；单价与 token 实测沿用 2026-11-13 口径。*

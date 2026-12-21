@@ -31,7 +31,11 @@ import hashlib
 import re
 from typing import Any, Mapping, Sequence
 
-from little_crew.agent.shot_direction import PROP_DECLARATION, blocking_action, blocking_camera, declared_props, prop_refs_in_description
+from little_crew.agent.scene_design import group_beats, local_framing, plan_scenes
+from little_crew.agent.production_fit import script_size
+from little_crew.agent.shot_direction import (PROP_DECLARATION, blocking_action, blocking_camera,
+                                              blocking_framing, declared_props, default_angle, prop_refs_in_description)
+from little_crew.ir.visual_language import lens_for_size
 
 from little_crew.agent.messages import (
     MAX_SHOT_SECONDS,
@@ -50,6 +54,7 @@ from little_crew.agent.messages import (
     Verdict,
 )
 from little_crew.agent.protocol import CallEnvelope, CallResult, LayerRuntime
+from little_crew.agent.scene_intent import adaptation, scene_mode
 
 __all__ = [
     "ScreenwriterRules",
@@ -124,8 +129,9 @@ def _parse_scenes(source: str, episode_id: str) -> tuple[dict[str, Any], ...]:
             current["text"] = "\n".join(body).strip()
             scenes.append(current)
 
+    from little_crew.agent.manuscript import TIMED_SECTION, LOCATION_SECTION
     for raw in source.splitlines():
-        m = _SCENE_MARK.match(raw)
+        m = _SCENE_MARK.match(raw) or TIMED_SECTION.match(raw) or LOCATION_SECTION.match(raw)
         if m:
             flush()
             idx = int(m.group(1))
@@ -134,7 +140,9 @@ def _parse_scenes(source: str, episode_id: str) -> tuple[dict[str, Any], ...]:
                 "heading": (m.group(2) or "").strip(),
                 "index": idx,
             }
-            body = []
+            # Keep a title / author preface once, without creating a phantom scene.
+            if scenes:
+                body = []
         else:
             body.append(raw)
     flush()
@@ -147,6 +155,8 @@ def _parse_scenes(source: str, episode_id: str) -> tuple[dict[str, Any], ...]:
 
 def _flaws_of(scene: Mapping[str, Any]) -> list[str]:
     """检出一场戏缺哪些结构元素。**纯规则，确定性。**"""
+    if scene_mode(scene) not in ("", "drama"):
+        return []
     blob = f"{scene.get('heading', '')}\n{scene.get('text', '')}"
     return [key for key, _, _ in _STRUCTURE_RULES
             if not re.search(_STRUCTURE_PATTERNS[key], blob)]
@@ -174,13 +184,25 @@ _ACTION_SUBSTRINGS = (
 _ACTION_SUFFIX_CHARS = frozenset("看说问笑哭走站坐跑拿放低抬转摇点皱叹轻小大冷淡微突忽盯望回伸推拉打开关手脸眼心头身脚嘴眉气着了")
 
 
+_SHOT_LABEL = re.compile(
+    r"(?:(?:镜头?|分镜|场次?|图)\s*[-_#]?|第)\s*[0-9零〇一二两三四五六七八九十百]+\s*(?:镜头?|场|幕)?"
+    r"(?:[（(][\d\s.秒分:：—–~-]+[）)])?"
+)
+_AUDIO_LABEL = re.compile(r"(?:(?:站台|车站|机场|列车|车厢|校园|系统|背景)?广播(?:声|音)?|旁白|画外音|音效|配乐)")
+
+
+def nonvisual_label(name: str) -> bool:
+    """Exclude exact cue labels from casting without matching people like 广播员 or 镜一郎."""
+    return bool(_SHOT_LABEL.fullmatch(name.strip()) or _AUDIO_LABEL.fullmatch(name.strip()))
+
+
 def _is_valid_character_name(name: str, *, explicit: bool = False) -> bool:
     cleaned = name.strip()
-    if not cleaned or cleaned.isdigit():
+    if not cleaned or cleaned.isdigit() or _SHOT_LABEL.fullmatch(cleaned):
         return False
     if explicit:
         return len(cleaned) <= 20
-    if cleaned in _NON_CHARACTER_LABELS or cleaned.upper() in _NON_CHARACTER_LABELS:
+    if _AUDIO_LABEL.fullmatch(cleaned) or cleaned in _NON_CHARACTER_LABELS or cleaned.upper() in _NON_CHARACTER_LABELS:
         return False
     if re.match(r"^(?:第\d+|场\d+|镜\d+|图\d+|SC[-_]?\d+|SH[-_])", cleaned, re.I):
         return False
@@ -302,6 +324,15 @@ class ScreenwriterRules:
             self.received_critiques.append(critique)
 
         scenes = [dict(s) for s in _parse_scenes(source, episode_id)]
+        previous = p.get("script.draft")
+        rows = previous.get("scenes") if isinstance(previous, Mapping) else getattr(previous, "scenes", None)
+        if rows and len(rows) == len(scenes):
+            for row, old in zip(scenes, rows):
+                if isinstance(old, Mapping) and row["text"] == str(old.get("text", "")).strip():
+                    row.update(adaptation(old))
+        if self.introduce_flaw:
+            for row in scenes:
+                row.setdefault("sceneMode", "drama")
 
         # 先按返工指令修订 —— 修补要作用在**未注入缺陷**的文本上，
         # 否则"修好的"和"注入坏的"会互相覆盖，结果不可预测。
@@ -317,7 +348,7 @@ class ScreenwriterRules:
         #
         # 正确做法：只要该元素**还没被修补**，就持续缺失 ——
         # 这样"修订后通过"才有因果意义。
-        if self.introduce_flaw and "turn" not in done and scenes:
+        if self.introduce_flaw and "turn" not in done and scenes and scene_mode(scenes[-1]) == "drama":
             last = scenes[-1]
             if "turn" not in _flaws_of(last):
                 last["text"] = _inject_flaw(str(last.get("text", "")))
@@ -329,7 +360,7 @@ class ScreenwriterRules:
             title=str(p.get("title", "未命名")),
             scenes=tuple(scenes),
             revision=self.calls,
-            estimated_seconds=float(len(scenes)) * 45.0,
+            estimated_seconds=script_size(scenes)["estimatedSec"],
             note=("首稿" if self.calls == 1
                   else f"第 {self.calls} 稿（修补：{'、'.join(done) or '无'}）"),
         )
@@ -426,6 +457,8 @@ class ScreenwriterRules:
             sid = str(sc.get("id", ""))
             body = str(sc.get("text", ""))
             for key in sorted(need.get(sid) or ()):
+                if scene_mode(sc) != "drama":
+                    continue
                 sentence = _PATCH_SENTENCE[key]
                 if sentence in body:          # 幂等：已补过就不重复
                     continue
@@ -474,8 +507,25 @@ class DramaturgeRules:
         missing_total = 0
 
         for sc in draft.scenes:
-            sid = str(sc.get("id", ""))
-            flaws = _flaws_of(sc)
+            sid = str(sc.get("id") or sc.get("scene_id") or "")
+            # A location-only synopsis still needs a filmable beat. Leave an
+            # authored empty shot or a quiet observation alone.
+            body = str(sc.get("text") or "").strip()
+            if not sc.get("dialogue") and (not body or (
+                    not scene_mode(sc) and not sc.get("characters")
+                    and re.fullmatch(r"(?:故事|剧情|本片|本集|场景)(?:发生在|设定在|位于|设为)[^，。！？；、,.!?\n]+[。.]?", body))):
+                issues.append(ReviewIssue(
+                    severity=Severity.MAJOR, dimension=D.COMPLETENESS, location=IssueLocation(scene=sid),
+                    problem=f"{sid} 尚未交代镜头中可见的内容",
+                    suggestion="按原文补一个能看见的动作或环境细节，空镜也可。"))
+                hints.append(RepairHint(graph_id=f"G-{draft.episode_id}", op="adjust_prompt",
+                                        args={"scene": sid, "kind": "visibleBeat"},
+                                        from_issue=f"issue_{len(issues):03d}"))
+                missing_total += 1
+                continue
+            # The offline parser cannot infer genre from prose. Only apply the
+            # dramatic structure checklist to scenes designated as drama.
+            flaws = _flaws_of(sc) if scene_mode(sc) == "drama" else []
             missing_total += len(flaws)
             for key in flaws:
                 label = dict((k, l) for k, l, _ in _STRUCTURE_RULES)[key]
@@ -547,8 +597,6 @@ class DramaturgeRules:
             }, phase="draft"),
             issues=tuple(issues),
             repair_hints=tuple(hints),
-            reviewer_model="qwen3-max",       # 与编剧的 deepseek 跨族
-            generator_model="deepseek-flash",
             round_no=int(draft.revision),
         )
         return CallResult.success({"script.critique": fb})
@@ -624,8 +672,6 @@ class StoryEditorRules:
                                  "avoid": i.problem.split("「")[-1].rstrip("」")},
                            from_issue=f"issue_{k:03d}")
                 for k, i in enumerate(issues, 1)),
-            reviewer_model="qwen3-max",
-            generator_model="deepseek-flash",
             round_no=int(draft.revision),
         )
         return CallResult.success({"style.guard": fb})
@@ -636,21 +682,7 @@ class StoryEditorRules:
 # ==========================================================================
 
 class StoryboardArtistRules:
-    """分镜师（规则桩）。把定稿剧本切成镜头表。
-
-    **规则来自平台硬约束**，不是随手定的：
-
-    | 规则 | 依据 |
-    |---|---|
-    | 单镜 ≤ 10 秒 | 本机 H3 实测 12 秒必 OOM，10 秒是安全上限 |
-    | 一个场次至少 2 个镜头 | 单镜一场无法形成节奏 |
-    | 景别在对话场次轮换 | 避免同景别连排导致的视觉疲劳 |
-    """
-
-    #: 依据场次长度选景别序列（确定性轮换）
-    SIZE_CYCLE = ("full", "medium", "medium_close", "close", "medium_full")
-    #: 相机运动模板（与白模渲染的模板名一致）
-    MOVE_CYCLE = ("static", "dolly_in", "truck_left", "dolly_out", "static")
+    """本地分镜，先看本场的角色和动作，保留作者指定的镜头。"""
 
     def __call__(self, *, envelope: CallEnvelope, runtime: LayerRuntime) -> CallResult:
         p = dict(envelope.payload or {})
@@ -661,53 +693,72 @@ class StoryboardArtistRules:
             return CallResult.fail("F-INPUT", "分镜师未收到定稿剧本")
 
         shots: list[Shot] = []
-        for sc in draft.scenes:
-            sid = str(sc.get("id", "SC-000-000"))
+        budgets = {row["sceneId"]: row for row in (p.get("episode.plan") or {}).get("scenes", []) if row.get("sceneId")}
+        counts = p.get("workflow.shotCounts") or {}
+        scenes = [dict(sc, id=sc.get("scene_id") or sc.get("id") or "SC-000-000", characters=_characters_of(sc))
+                  for sc in draft.scenes]
+        designs = plan_scenes(scenes, budgets, counts)
+        for sc in scenes:
+            sid = str(sc["id"])
             text = str(sc.get("text", "")).strip()
-            chars = _characters_of(sc)
+            chars = sc["characters"]
             storyboard_driven = p.get("workflow.storyboardDriven") is True
             scene_props = []
             if storyboard_driven:
                 scene_props = declared_props(text)
                 text = re.sub(PROP_DECLARATION, "", text).strip()
-            # 按句号/问号/叹号切句 → 每句一镜；至少 2 镜
+            # 固定画布可只给一镜。没有固定配额时沿用原来的切句与镜数规则。
             sentences = [s for s in re.split(r"[。！？!?]\s*", text) if s.strip()]
-            requested = (p.get("workflow.shotCounts") or {}).get(sid)
+            requested = counts.get(sid)
             if storyboard_driven:
                 sentences = [sentence for sentence in sentences if re.search(r"\w", sentence)]
             natural_count = len(sentences) if storyboard_driven else min(len(sentences), 4)
-            k = requested if type(requested) is int and 2 <= requested <= 32 else max(2, natural_count)
+            k = requested if type(requested) is int and 1 <= requested <= 32 else max(2, natural_count)
+            if k == 1:
+                sentences = [text]
+            elif not storyboard_driven and not requested:
+                k = min(k, max(2, budgets.get(sid, {}).get("shotBudget", 4)))
+            if len(sentences) > k:
+                sentences = group_beats(text, k)
+                if not requested:
+                    k = len(sentences)
             pace = p.get("workflow.storyboardPace")
 
             for j in range(k):
-                sequence = j if storyboard_driven else len(shots)
                 desc = (sentences[j] if j < len(sentences) else text[:40]) or text[:40]
-                size = self.SIZE_CYCLE[sequence % len(self.SIZE_CYCLE)]
-                move = self.MOVE_CYCLE[sequence % len(self.MOVE_CYCLE)]
-                action = "walk" if (chars and j == 0) else "stand"
+                action = blocking_action(desc)
+                size, move = local_framing(designs[sid], opening=j == 0, closing=j == k - 1,
+                                           action=action, pace=pace, cast=chars)
+                authored_move = blocking_camera(desc)
+                move = authored_move or move
                 seconds = 6.0
+                direction = {}
                 if storyboard_driven:
-                    action = blocking_action(desc)
-                    if action in {"walk", "run"}:
-                        size, move = "medium_full", "follow"
-                    elif pace == "fast" and j > 0:
-                        size, move = "medium_close", "static"
-                    elif pace == "slow":
-                        size, move = "full", "pull_out" if j == 0 else "push_in"
-                    move = blocking_camera(desc) or move
-                    characters = re.sub(r"[@\s，、。！？：；「」]", "", desc)
                     seconds = round(min(MAX_SHOT_SECONDS, MIN_SHOT_SECONDS + 0.5 * j), 1)
+                source = desc
+                size, angle, lens, desc = blocking_framing(desc, size, direction=direction)
+                if desc == source:
+                    lens = lens_for_size(size)
+                    angle = default_angle(size, action, chars, opening=j == 0)
+                if desc != source or authored_move:
+                    direction["sceneView"] = {"authored": True}
+                if len(desc.strip()) > 280:
+                    direction["sourceOverflow"] = len(desc.strip())
+                if props := prop_refs_in_description(scene_props, desc):
+                    direction["propRefs"] = props
                 shots.append(Shot(
                     frm="storyboard_artist", to="cinematographer", stage="storyboard",
                     shot_id=f"SH-{draft.episode_id}-{sid[-3:]}-{j + 1:03d}",
                     scene_id=sid,
                     shot_size=size,
+                    camera_angle=angle,
+                    lens_mm=lens,
                     camera_movement=move,
                     action=action,
                     duration_sec=seconds,
                     characters=chars,
-                    description=desc.strip()[:120],
-                    direction={"propRefs": props} if (props := prop_refs_in_description(scene_props, desc)) else {},
+                    description=desc.strip()[:280],
+                    direction=direction,
                 ))
 
         total = round(sum(s.duration_sec for s in shots), 2)
@@ -716,6 +767,7 @@ class StoryboardArtistRules:
             episode_id=draft.episode_id,
             shots=tuple(shots),
             total_seconds=total,
+            scene_design=designs,
         )
         breakdown = {
             "shotCount": out.shot_count,

@@ -6,7 +6,7 @@
 provider vendors                     # 内置供应商目录（下拉框的选项）
 provider list                        # 已配置的供应商与模型（含 key 是否在）
 provider test <model_id>             # 只检查配置 + key + 端点可达，**不生成、不花钱**
-provider add --json '{...}'          # 往 config/providers.custom.json 追加一条（原子写）
+provider add --json '{...}'           # 往用户供应商配置追加一条（原子写）
 ```
 
 设计取舍：
@@ -166,7 +166,7 @@ def _cmd_test(model_id: str) -> int:
 
 def _cmd_add(payload: str, *, dry: bool) -> int:
     """往配置文件追加一条供应商。**先校验，非法不落盘。**"""
-    from little_crew.models.custom_providers import load_custom_providers, resolve_path
+    from little_crew.models.custom_providers import load_custom_providers, read_path, resolve_path
 
     if not payload.strip():
         _print("用法：little-crew provider add --json '<供应商 JSON>'")
@@ -184,10 +184,11 @@ def _cmd_add(payload: str, *, dry: bool) -> int:
         return 2
 
     path = resolve_path()
+    source = read_path()
     data: dict[str, Any] = {"version": 2, "providers": []}
-    if path.is_file():
+    if source.is_file():
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(source.read_text(encoding="utf-8"))
         except Exception as exc:                              # noqa: BLE001
             _print(f"❌ 现有配置不是合法 JSON，拒绝覆盖：{type(exc).__name__}: {exc}")
             return 2

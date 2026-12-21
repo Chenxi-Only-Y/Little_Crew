@@ -213,7 +213,9 @@ class CharacterSheetPainter:
 
     def _channel(self) -> tuple[Any, Any, Any]:
         """解析模型 → 后端 → 通道，并做**用途限定**校验。"""
+        from little_crew.compiler.router import route_execution
         from little_crew.models.registry import build_default_registry
+        from little_crew.models.spec import TaskKind
         from little_crew.runtime.backend_guard import assert_allowed
         from little_crew.runtime.channels.http import HttpChannel
 
@@ -227,14 +229,18 @@ class CharacterSheetPainter:
         backend = backends[0]
         # 用途限定：该通道若限定给某些职位，调用方必须是其中之一
         assert_allowed(backend, "character_designer", what="角色设定板")
+        backend = route_execution(spec, backend, TaskKind.IMAGE_T2I)
         return spec, backend, HttpChannel(backend, timeout_s=600)
 
     def _license_note(self) -> dict[str, Any]:
         """授权状态留痕（未核实也要写清楚，不能默认放行还假装核实过）。"""
         try:
             from little_crew.governance.license import LicenseGate
+            from little_crew.models.registry import build_default_registry
 
-            v = LicenseGate().check(self.model_id)
+            spec = build_default_registry().get(self.model_id)
+            license_id = spec.license_id if spec and spec.license_id else self.model_id
+            v = LicenseGate().check(license_id, verified=spec.license_verified if spec else None)
             return {"allowed": bool(getattr(v, "allowed", False)),
                     "reason": str(getattr(v, "reason", ""))[:200],
                     "rule": str(getattr(v, "triggered_rule", ""))}

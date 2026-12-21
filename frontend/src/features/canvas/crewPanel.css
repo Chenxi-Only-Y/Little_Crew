@@ -1,0 +1,35 @@
+.director-drawer .crew-toggle { position: relative; }
+.crew-toggle i { position: absolute; inset: -3px -4px auto auto; padding: 1px 4px; border-radius: 12px; font: 11px/14px var(--lc-sans); background: #23272d; color: white; }
+.crew-toggle[aria-pressed="true"] { background: var(--director-inset); }
+.director-drawer .crew-panel + .director-thread-wrap { display: none; }
+.crew-panel { min-height: 0; overflow: auto; padding: 0 20px 16px; line-height: 1.65; font-size: 14px; overflow-wrap: anywhere; }
+.director-drawer[data-view="compact"] .crew-panel { max-height: 40dvh; }
+.crew-panel header, .crew-row > span:first-child, .crew-panel li > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.crew-panel header { position: sticky; top: 0; background: var(--director-paper); padding: 8px 0; z-index: 1; border-bottom: 1px solid var(--director-rule); }
+.crew-panel button { display: inline-flex; align-items: center; gap: 4px; padding: 6px 10px; border: 0; border-radius: 9px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.crew-panel button:hover, .crew-actions button, .crew-panel button.crew-row:hover { background: #edf0f5; }
+.crew-panel button.crew-main { background: var(--director-ink); color: white; }
+.crew-panel button.crew-row { display: grid; gap: 4px; text-align: left; width: 100%; border-radius: 0; border-bottom: 1px solid var(--director-rule); padding: 14px 6px; }
+.crew-row > span:last-child { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.crew-row small, .crew-row > span:last-child, .crew-panel time, .crew-progress, .crew-panel label, .crew-panel p { color: var(--director-muted); font-size: 13px; }
+.crew-panel small { flex: none; }
+.crew-pair, .crew-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.crew-pair button { text-decoration: underline; text-underline-offset: 3px; padding-inline: 0; }
+.crew-pick { display: grid; gap: 10px; margin: 16px 0; }
+.crew-panel textarea, .crew-panel select { display: block; border: 1px solid var(--director-rule); border-radius: 10px; background: white; width: 100%; color: var(--director-ink); padding: 10px; font: inherit; box-sizing: border-box; }
+.crew-panel ol { padding-left: 14px; margin: 14px 4px; list-style: none; border-left: 1px solid var(--director-rule); }
+.crew-panel li { margin-bottom: 14px; white-space: pre-wrap; }
+.crew-panel li b { font-size: 12px; color: #4b5672; }
+.crew-panel li b::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #7886a4; margin: 0 11px 1px -18px; }
+.crew-panel fieldset { min-width: 0; margin: 0; border: 0; padding: 10px 0; }
+.crew-panel [role="alert"] { color: #ac383b; }
+.crew-suggestion { padding: 12px 0; margin-bottom: 12px; border-bottom: 1px solid var(--director-rule); overflow-wrap: anywhere; }
+.crew-suggestion small { display: block; margin-top: 8px; }
+.crew-fee { border-top: 1px solid var(--director-rule); margin-top: 12px; }
+.crew-lines { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
+.crew-lines path { fill: none; stroke: #f5c56f; stroke-width: 2px; stroke-dasharray: 5 6; }
+.crew-lines text { fill: #ffd787; stroke: #171820; stroke-width: 4px; paint-order: stroke; text-anchor: middle; font: 600 14px var(--lc-sans); }
+@keyframes crew-flow { to { stroke-dashoffset: -22; } }
+@media (prefers-reduced-motion: no-preference) {
+  .crew-lines [data-active="true"] path { animation: crew-flow 1s linear infinite; }
+}

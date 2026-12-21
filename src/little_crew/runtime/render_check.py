@@ -339,8 +339,9 @@ def _channel_exceptions() -> None:
     ch2 = FakeChannel(statuses=[JobStatus.RUNNING],
                       poll_raises=TimeoutError("poll timed out"))
     o2 = render_ir(_ok_ir(), ch2, _COMPILER)
-    check("D3 轮询抛异常归为 CHANNEL_ERROR",
-          o2.failure == FailureKind.CHANNEL_ERROR, o2.reason[:60])
+    check("D3 轮询异常保留已提交的任务编号并要求对账",
+          o2.failure == FailureKind.NEEDS_RECONCILE and o2.maybe_running
+          and bool(o2.handle and o2.handle.channel_id), o2.reason[:60])
 
 
 # ---------- E. 执行失败 ----------
@@ -358,7 +359,7 @@ def _job_failed() -> None:
 
     ch2 = FakeChannel(statuses=[JobStatus.CANCELLED])
     o2 = render_ir(_ok_ir(), ch2, _COMPILER)
-    check("E4 被取消也归为 JOB_FAILED", o2.failure == FailureKind.JOB_FAILED,
+    check("E4 已取消与普通失败分开归类", not o2.ok and o2.failure == FailureKind.CANCELLED,
           o2.failure.value)
 
 
@@ -538,7 +539,9 @@ def _zimage_backend():
     from little_crew.models.registry import build_default_registry
     from little_crew.models.spec import BackendKind
 
-    spec = build_default_registry().get("z-image-turbo")
+    from little_crew.models.image_test_profile import image_test_profile
+    with image_test_profile():
+        spec = build_default_registry().get("z-image-turbo")
     for b in spec.backends:
         if b.kind is BackendKind.HTTP:
             return b

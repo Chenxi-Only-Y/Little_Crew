@@ -200,7 +200,7 @@ def _run_wiring() -> None:
     check("W1 ★ video_mode **默认关闭**（打开它是决定，不是顺手）",
           EpisodeRunner.video_mode is False, str(EpisodeRunner.video_mode))
 
-    src = inspect.getsource(EpisodeRunner.run)
+    src = inspect.getsource(EpisodeRunner._run)
     i_render = src.find("self._render(")
     i_clip = src.find("_render_clip_stage(")
     i_assemble = src.find("self.assembler.assemble(")
@@ -259,7 +259,7 @@ def _audio_gate() -> None:
           rep2["ok"] is True and rep2["passed"] == 0, str(rep2)[:100])
 
     # ---- 结构：缺音轨要让交付失败 ----
-    src = inspect.getsource(EpisodeRunner.run)
+    src = inspect.getsource(EpisodeRunner._run)
     i_audio = src.find("_clip_audio")
     i_ok = src.find("ok = False", i_audio) if i_audio > 0 else -1
     check("X4 ★★ 缺音轨时 `run()` 把 `ok` 置 False（M3 要求含音轨）",
@@ -284,7 +284,7 @@ def _audio_gate() -> None:
     #
     # 断言方式：读 `run()` 的源码，检查那一次 `EpisodeResult(...)` 调用
     # 有没有把两个片段字段真的传进去。
-    src_run = inspect.getsource(EpisodeRunner.run)
+    src_run = inspect.getsource(EpisodeRunner._run)
     i_ret = src_run.find("return EpisodeResult(")
     tail = src_run[i_ret:] if i_ret >= 0 else ""
     check("X7 ★★ 构造 EpisodeResult 时**真的传了** clip_video / clip_audio",

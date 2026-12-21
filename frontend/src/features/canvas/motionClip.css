@@ -1,0 +1,26 @@
+.dialog-content.motion-dialog { width: min(560px, calc(100% - 24px)); }
+.motion-editor, .motion-summary { display: grid; gap: 12px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.motion-editor { padding: 16px; }
+.motion-editor video { width: 100%; max-height: 36dvh; border-radius: 10px; background: #101114; }
+.motion-steps { display: flex; justify-content: center; align-items: center; gap: 8px; margin-block: -6px; }
+.motion-steps output { min-width: 7ch; text-align: center; }
+.motion-editor small { color: var(--lc-color-muted); line-height: 1.6; font-size: 12px; }
+.motion-editor [role=alert] { color: var(--lc-status-failed); }
+.motion-row { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+.motion-marks { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.motion-marks > div { display: grid; gap: 4px; }
+.motion-marks input, .motion-editor select, .motion-marks button + button {
+  background: var(--lc-color-canvas); border: 1px solid var(--lc-color-border); border-radius: 8px;
+  color: inherit; min-width: 0; padding: 8px; font: inherit;
+}
+.motion-editor select { flex: 1; max-width: 100%; }
+.motion-scope { display: flex; gap: 2px; flex-wrap: wrap; }
+.motion-scope button, .motion-marks button {
+  background: transparent; border: 0; border-radius: 7px; padding: 7px 9px; color: inherit;
+  font: inherit; opacity: .72; cursor: pointer;
+}
+.motion-scope button[aria-pressed=true], .motion-scope button:hover, .motion-marks button:hover {
+  background: color-mix(in srgb, currentColor 10%, transparent); opacity: 1;
+}
+.motion-editor button:disabled { opacity: .5; cursor: default; }
+.motion-summary { gap: 4px; }

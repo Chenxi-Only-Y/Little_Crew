@@ -397,7 +397,9 @@ def pick_main_spec(render_model: str = "",
     `render_model` 为空时退到内置 `z-image-turbo`（与旧行为一致）。
     云端模型（自定义供应商）后端**不探活**：远端根路径通常 401。
     """
+    from little_crew.compiler.router import route_execution
     from little_crew.models.registry import build_default_registry
+    from little_crew.models.spec import TaskKind
     from little_crew.models.spec import BackendKind
 
     reg = build_default_registry()
@@ -413,7 +415,8 @@ def pick_main_spec(render_model: str = "",
                if b.kind is BackendKind.HTTP), None)
     if be is None:
         raise RuntimeError(f"模型 {mid!r} 未声明 HTTP 后端")
-    return spec, be
+    channel = None if str(render_model or "").strip() else ("api" if render_path == "cloud" else "local")
+    return spec, route_execution(spec, be, TaskKind.IMAGE_T2I, channel=channel)
 
 
 def is_local_backend(be: Any) -> bool:

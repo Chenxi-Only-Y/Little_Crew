@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { lazy, Suspense, useState } from "react";
+import { Component, lazy, Suspense, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import type { CharacterState } from "@aora-bot/react";
 import "@xyflow/react/dist/style.css";
@@ -10,11 +10,27 @@ import { NavigationActionHost } from "./app/NavigationAction";
 import { CustomSelectLayer } from "./shared/ui/CustomSelectLayer";
 import { DirectorCompanion } from "./app/DirectorCompanion";
 import "@aora-bot/react/styles.css";
+import "@fontsource-variable/inter";
+import "@fontsource-variable/stack-sans-headline";
 import "./shared/theme/styles.css";
 
 const Workspace = lazy(() => import("./app/workspace/Workspace").then(({ Workspace }) => ({ default: Workspace })));
 const Settings = lazy(() => import("./app/settings/Settings").then(({ Settings }) => ({ default: Settings })));
 const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: 5000, refetchOnWindowFocus: false } } });
+
+class AppBoundary extends Component<{ children: ReactNode }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return <main className="workspace-loading" role="alert">
+      <h2>页面未能加载</h2>
+      <p>可重新打开当前页面，或返回首页。已保存的项目会保留。</p>
+      <button type="button" onClick={() => window.location.reload()}>重新加载</button>
+      <a href="/">返回首页</a>
+    </main>;
+  }
+}
 
 function App() {
   const href = useWorkspaceLocation();
@@ -49,7 +65,9 @@ function App() {
     <AppNavigation actionHostRef={setActionHost} />
     <CustomSelectLayer />
     {!workspaceVisible && !settingsVisible && <Home />}
-    {settingsVisible && <Suspense fallback={<p className="workspace-loading" role="status">正在打开设置…</p>}><Settings /></Suspense>}
+    {settingsVisible && <Suspense fallback={<p className="workspace-loading" role="status">正在打开设置…</p>}>
+      <Settings plugin={surface.searchParams.get("plugin")} />
+    </Suspense>}
     {(workspaceVisible || directorOpen) && <Suspense fallback={<p className="workspace-loading" role="status">正在加载项目…</p>}>
       <Workspace surfaceHref={surfaceHref} visible={workspaceVisible}
         director={directorOpen ? { host: directorHost, view, onToggleView: toggleDirectorView, onClose: closeDirector,
@@ -62,5 +80,5 @@ function App() {
 
 const root = document.getElementById("root");
 if (!root) throw new Error("工作台根元素缺失");
-createRoot(root).render(<QueryClientProvider client={queryClient}><App /></QueryClientProvider>);
+createRoot(root).render(<AppBoundary><QueryClientProvider client={queryClient}><App /></QueryClientProvider></AppBoundary>);
 

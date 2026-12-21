@@ -30,10 +30,10 @@ def main() -> int:
 
     print(); print("A. 能力清单")
     st, cap = srv.route("GET", "/v1/capabilities", {})
-    check("A1 ★★★ 200 且带名册规模", st == 200 and cap.get("roster") == 15,
+    check("A1 ★★★ 200 且带名册规模", st == 200 and cap.get("roster") == 21,
           f"{st} {cap.get('roster')}")
     check("A2 ★★★ 给出「在链路」数量（不许只给名册数）",
-          cap.get("inChain") == 15, str(cap.get("inChain")))
+          cap.get("inChain") == 19, str(cap.get("inChain")))
     check("A3 ★★ 列出任务→模型（4 类）",
           len(cap.get("modelsByTask") or {}) == 4, str(cap.get("modelsByTask")))
     check("A4 ★★ 列出端点与 API 清单",
@@ -163,7 +163,7 @@ def main() -> int:
           st == 200 and plan.get("kind") == "canvas.plan" and plan.get("nodes"), str(st))
     check("I2 ★★★ 计划覆盖名册职位（合并职业按产物展开）",
           {n.get("roleId") for n in plan.get("nodes") or () if n.get("kind") == "crew"}
-          >= {"producer", "audio_engineer", "screenwriter"},
+          >= {"producer", "dialogue_editor", "composer", "screenwriter"},
           str(len(plan.get("nodes") or ())))
     # 计划非法 -> 开跑前就 400（依赖被拆断不能等跑到一半）
     broken = {"kind": "canvas.plan", "nodes": [
@@ -192,7 +192,7 @@ def main() -> int:
     st_g, live = srv.route("GET", f"/v1/runs/{run.run_id}/graph", {})
     check("I4 ★★★ GET /v1/runs/{id}/graph -> 实时图（含证据状态）",
           st_g == 200 and live.get("graph", {}).get("kind") == "pipeline.graph"
-          and live.get("graph", {}).get("summary", {}).get("positions") == 15,
+          and live.get("graph", {}).get("summary", {}).get("positions") == 21,
           f"{st_g} {live.get('graph', {}).get('summary')}")
     st_p, paused = srv.route("POST", f"/v1/runs/{run.run_id}/pause", {})
     check("I5 ★★★ 暂停请求与已生效分开（没有 runner 时只是请求）",
@@ -434,7 +434,7 @@ def main() -> int:
     check("I24 ★★★ 取消其中一版", st24 == 200 and cancelled.get("ok") is True,
           f"{st24} {cancelled}")
     st25, promoted = srv.route("POST", f"/v1/compare/{_gid}/promote", {"side": "b"})
-    check("I25 ★★★ 提升一版为交付", st25 == 200 and promoted.get("chosen") == "b",
+    check("I25 ★★★ 未完成的版本不得提升为交付", st25 == 409 and not promoted.get("chosen"),
           f"{st25} {promoted}")
     _ = (wd / "PAUSE").unlink(missing_ok=True) if False else None
 

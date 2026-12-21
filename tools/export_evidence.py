@@ -62,7 +62,7 @@ def build(workdir: Path, out: Path, *, with_images: bool = False) -> dict:
     if not docs:
         raise SystemExit(f"  没有找到证据文件：{workdir}/delivery/*.json")
     if out.exists():
-        shutil.rmtree(out)
+        raise FileExistsError(f"证据包目录已存在，请指定一个新目录：{out}")
     (out / "delivery").mkdir(parents=True)
     if arts:
         (out / "artifacts").mkdir()
@@ -169,22 +169,32 @@ def main(argv=None) -> int:
     except Exception:                                       # noqa: BLE001
         pass
 
-    workdir, out = Path(args.workdir), Path(args.out)
-    m = build(workdir, out, with_images=args.with_images)
-    print(f"  导出 {m['count']} 个文件 -> {out}")
+    from tempfile import TemporaryDirectory
 
-    ok = True
-    if (out / "verify.py").is_file():
-        r = subprocess.run([sys.executable, str(out / "verify.py"), str(out)],
-                           capture_output=True, text=True, encoding="utf-8",
-                           errors="replace")
-        tail = (r.stdout or "").strip().splitlines()
-        print("  导出即复核：" + (tail[-1] if tail else f"exit={r.returncode}"))
-        ok = r.returncode == 0
-    if not ok and not args.force:
-        print("  ❌ 自检未过，包不导出（加 --force 可强制）")
-        shutil.rmtree(out, ignore_errors=True)
+    workdir, out = Path(args.workdir).resolve(), Path(args.out).absolute()
+    if out.exists() or out.is_symlink():
+        print(f"证据包目录已存在，请指定一个新目录：{out}", file=sys.stderr)
         return 1
+    if out.resolve().is_relative_to(workdir):
+        print("请将证据包导出到源任务目录之外。", file=sys.stderr)
+        return 1
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".evidence-", dir=out.parent) as staging:
+        package = Path(staging) / "package"
+        manifest = build(workdir, package, with_images=args.with_images)
+        if (package / "verify.py").is_file():
+            result = subprocess.run([sys.executable, str(package / "verify.py"), str(package)],
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace")
+            tail = (result.stdout or "").strip().splitlines()
+            print("  导出即复核：" + (tail[-1] if tail else f"exit={result.returncode}"))
+            if result.returncode != 0 and not args.force:
+                print("  自检未过，未发布证据包（可用 --force 保留复核未通过的证据）")
+                return 1
+        if out.exists() or out.is_symlink():
+            print(f"证据包目录已存在，请指定一个新目录：{out}", file=sys.stderr)
+            return 1
+        package.rename(out)
+    print(f"  导出 {manifest['count']} 个文件 -> {out}")
     return 0
 
 

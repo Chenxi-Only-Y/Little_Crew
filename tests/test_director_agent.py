@@ -119,7 +119,7 @@ def test_real_multi_turn_history_and_default_reasoning_effort(board, monkeypatch
     assert any(role == "assistant" and "建议先补一场夜景特写" in content for role, content in roles)
 
 
-def test_tool_argument_error_triggers_self_correction(board, monkeypatch):
+def test_tool_argument_error_triggers_self_correction(blender_extension, board, monkeypatch):
     """工具参数校验错误或节点不存在时反馈具体错误信息给 LLM，下一轮自动修正后成功出提案卡。"""
     api, canvas = board
     session = _create(api, canvas)
@@ -212,7 +212,7 @@ def test_read_artifact_pagination_read_series_bible_and_search_project(board, mo
     assert any(ev["kind"] == "answer" and "【S1】" in ev["reply"] for ev in events), events[-5:]
 
 
-def test_propose_plan_changes_batch_with_refs_and_ack(board, monkeypatch):
+def test_propose_plan_changes_batch_with_refs_and_ack(blender_extension, board, monkeypatch):
     """propose_plan_changes 支持新建节点用 $ref 连线+改参数+改画风，合并为单张确认卡并完成回执闭环。"""
     api, canvas = board
     session = _create(api, canvas)
@@ -286,7 +286,7 @@ def test_propose_episode_brief_run_and_rerun_never_autorun(board, monkeypatch):
             }, automatic=True)
 
 
-def test_redline_batch_guards_reject_gate_mutations_script_injection_and_secret_fields(board):
+def test_redline_batch_guards_reject_gate_mutations_script_injection_and_secret_fields(film_extension, board):
     """红线硬锁：批处理中禁删/改/断连门禁、保成片时禁经由 plan.products 去门禁、禁代写剧本、禁改未授权字段。"""
     api, canvas = board
 
@@ -595,7 +595,7 @@ def test_bulk_remove_node_ids_over_20_and_by_artifacts_or_keep_artifacts(board):
             {"op": "remove", "artifacts": ["review.precompose"]},
         ])
 
-    # 3. keepArtifacts 保留成片时自动保护门禁；只留白模链（去掉成片）时允许一起清净其余节点
+    # 3. keepArtifacts 保留成片时自动保护门禁；缩小到白模链也保留独立审核节点
     p3 = director_batch.propose_batch_changes(api.director, large_canvas, [
         {"op": "remove", "keepArtifacts": ["shot.list", "episode.master"]},
     ])
@@ -608,7 +608,7 @@ def test_bulk_remove_node_ids_over_20_and_by_artifacts_or_keep_artifacts(board):
     ])
     req4 = api.route("POST", "/v1/director/confirm", {"id": p4["id"], "context": large_canvas, "confirmed": True})[1]["request"]
     rem_arts_4 = {node["artifact"] for node in build_engine_plan(req4)["nodes"]}
-    assert rem_arts_4 == {"shot.list", "previs.layouts"}
+    assert rem_arts_4 == {"shot.list", "previs.layouts", "review.precompose"}
 
 
 def test_bulk_edit_by_artifact_and_large_board_read_plan_over_60_nodes(board, monkeypatch):

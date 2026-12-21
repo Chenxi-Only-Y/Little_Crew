@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "little-crew"
 # 与 src/little_crew/version.py 的 PEP440_VERSION 同步。
-version = "0.9.1"
+version = "1.0.0rc1"
 description = "小剧组 · Little Crew —— 基于多智能体协作的 AIGC 漫剧生成平台（统一 IR、ComfyUI 编译层、三层智能体协议）"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -25,6 +25,21 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
+documents = [
+    "pypdf==6.21.4",
+    "defusedxml==0.7.1",
+    "olefile==0.47",
+    "striprtf==0.0.29",
+    "winrt-Windows.Data.Pdf==4!10.0.28000.3231; sys_platform == 'win32'",
+    "winrt-Windows.Media.Ocr==4!10.0.28000.3231; sys_platform == 'win32'",
+    "winrt-Windows.Graphics.Imaging==4!10.0.28000.3231; sys_platform == 'win32'",
+    "winrt-Windows.Storage.Streams==4!10.0.28000.3231; sys_platform == 'win32'",
+    "winrt-Windows.Globalization==4!10.0.28000.3231; sys_platform == 'win32'",
+    "winrt-Windows.Foundation==4!10.0.28000.3231; sys_platform == 'win32'",
+    "winrt-Windows.Foundation.Collections==4!10.0.28000.3231; sys_platform == 'win32'",
+]
+landmarks = ["mediapipe==0.10.32", "Pillow>=10.4"]
+pose = ["onnxruntime>=1.20", "opencv-contrib-python>=4.10", "numpy>=1.26", "Pillow>=10.4"]
 # 后续层（runtime / api / web）会引入的依赖，按需启用
 dev = [
     "pytest>=8.0",
@@ -62,12 +77,20 @@ packages = ["src/little_crew"]
 # （editable 安装靠"回退到源码树"侥幸能跑，所以这个坑只在打包后才显形）。
 [tool.hatch.build.targets.wheel.force-include]
 "contracts/workflow_contracts.json" = "little_crew/runtime/workflow_contracts.json"
+"contracts/director_workflows.json" = "little_crew/runtime/director_workflows.json"
 "contracts/engines.json" = "little_crew/runtime/engines.json"
+"contracts/skills" = "little_crew/runtime/skills"
+"contracts/role_params.json" = "little_crew/runtime/role_params.json"
+"contracts/comfy_profiles.json" = "little_crew/runtime/comfy_profiles.json"
 
 [tool.pytest.ini_options]
 testpaths = ["src/little_crew", "tests"]
 pythonpath = ["src"]
 addopts = "-q"
+markers = [
+    "requires_ffmpeg: uses the FFmpeg or ffprobe binary for media processing",
+    "live_comfy: explicitly requested local ComfyUI integration",
+]
 
 [tool.ruff]
 line-length = 110

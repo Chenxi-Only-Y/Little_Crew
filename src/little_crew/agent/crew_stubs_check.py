@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from typing import Any
 
 from little_crew.agent.crew_demo import DEMO_SOURCE
@@ -177,9 +178,11 @@ def _dramaturge() -> None:
     check("C6 返工指令的 op 在平台白名单内",
           all(h.op in h.KNOWN_OPS for h in fb.repair_hints),
           str([h.op for h in fb.repair_hints]))
-    check("C7 跨族声明（qwen 审 deepseek）",
-          fb.cross_family_ok and fb.reviewer_model != fb.generator_model,
-          f"{fb.reviewer_model} vs {fb.generator_model}")
+    # A local rule run has no provider identity. Exercise family checks with explicit fixtures.
+    cross = replace(fb, reviewer_model="qwen-plus", generator_model="deepseek-flash")
+    same = replace(cross, reviewer_model="deepseek-pro")
+    check("C7 本地审读不冒充云端，显式模型区分同族与跨族",
+          not fb.reviewer_model and not fb.generator_model and cross.cross_family_ok and not same.cross_family_ok)
     check("C8 未收到 ScriptDraft 时明确失败（不静默）",
           not _call(dr, "script.critique", {}).ok)
 
@@ -236,7 +239,7 @@ def _story_editor() -> None:
           any(str(x).startswith("avoid:") for x in done), str(done))
 
     # 结构类修补不得因此回归（两条协议并存）
-    sc2 = [{"id": "SC-E001-001", "text": "她走了。"}]
+    sc2 = [{"id": "SC-E001-001", "sceneMode": "drama", "text": "她走了。"}]
     done2 = sw_probe._apply_critique(
         sc2, {"repairHints": [{"op": "add_turn",
                                "args": {"purpose": "转折",
@@ -270,7 +273,7 @@ def _storyboard() -> None:
           str(sorted({s.shot_size for s in sl.shots})))
     check("E6 运镜模板名与白模渲染一致（可直驱预演）",
           all(s.camera_movement in ("static", "dolly_in", "dolly_out",
-                                    "truck_left", "truck_right")
+                                    "truck_left", "truck_right", "follow")
               for s in sl.shots),
           str(sorted({s.camera_movement for s in sl.shots})))
     check("E7 动作模板名与白模动作库一致",
@@ -555,7 +558,7 @@ def _completeness_length_independent() -> None:
         scenes = []
         for i in range(n):
             text = FLAT if i < bad else RICH
-            scenes.append({"id": f"S{i+1:02d}", "heading": "内景",
+            scenes.append({"id": f"S{i+1:02d}", "heading": "内景", "sceneMode": "drama",
                            "characters": ("甲",), "text": text})
         return ScriptDraft(frm="screenwriter", to="dramaturge",
                            episode_id="E900", title="T",

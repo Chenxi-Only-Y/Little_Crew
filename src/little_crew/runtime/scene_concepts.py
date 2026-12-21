@@ -112,7 +112,7 @@ def _make(workdir, scene_id, heading, prompt, reference, t2i, edit, budget, cred
         if isinstance(old, dict) and old.get("promptHash") == key and _is_png(out):
             return {**row, "status": "reused", "out": out.relative_to(workdir).as_posix()}
         if not credentials:
-            return {**row, "reason": "缺少 SUDORELAY_API_KEY"}
+            return {**row, "reason": "未配置云端图片 API 密钥"}
         with TemporaryDirectory(prefix=".concept-", dir=directory) as temporary:
             source = Path(temporary) / "render.png"
             if budget:

@@ -1,9 +1,10 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { BlenderLive } from "./BlenderLive";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Box, Camera, Clapperboard, Film, FolderOpen, Image, Layers, PackagePlus, Plus, RotateCcw,
   SlidersHorizontal, Trash2, UserRoundPlus, Video, X } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
 import { NavigationAction } from "../../app/NavigationAction";
-import { renderPrevisPreview, seriesAssetsKey, uploadWorkflowFrame, type AssetSource, type PrevisCamera,
+import { renderPrevisPreview, seriesAssetsKey, sharedSceneGeometry, uploadWorkflowFrame, type AssetSource, type PrevisCamera,
   type PrevisEdit, type PrevisLayout, type PrevisProp, type PrevisSubject } from "../../shared/api/client";
 import { MediaPreview } from "../../shared/media/MediaPreview";
 import { Button } from "../../shared/ui/primitives";
@@ -31,7 +32,7 @@ type Panel = keyof typeof panelTitles;
 type UpdateSession = (update: (previous?: PrevisSession) => PrevisSession | undefined) => void;
 export type PrevisReference = { url: string; label: string };
 
-function makeShot(): PrevisLayout {
+export function makeShot(): PrevisLayout {
   return { shotId: "SH-" + crypto.randomUUID(), subjects: [], set: [],
     shot: { shot_size: "medium_full", camera_movement: "static", lens_mm: 38, azimuth_deg: 0, angle_deg: 8, duration_sec: 3 } };
 }
@@ -71,13 +72,35 @@ export function PrevisEditor({ basis, layouts, session, updateSession, shotOptio
   const base = baseLayouts.find(row => row.shotId === (selectedShot ?? session?.selected)) ?? baseLayouts[0];
   const id = base.shotId;
   const edit = session?.edits[id];
-  const layout = applyPrevisEdit(base, edit);
+  const binding = base.sceneBinding;
+  const geometryKey = ["series-scene-geometry", assetSource?.seriesKey, binding?.id, binding?.version];
+  const shared = useQuery({ queryKey: geometryKey, enabled: !!(assetSource && binding),
+    queryFn: async () => (await sharedSceneGeometry(assetSource!, binding!)).geometry });
+  const geometry = shared.data;
+  const layout = applyPrevisEdit(geometry ? {
+    ...base, ...geometry,
+    set: [...geometry.set, ...(base.sharedObjectCount ? (base.set ?? []).slice(base.sharedObjectCount) : [])].slice(0, 64),
+    sharedObjectCount: geometry.set.length,
+  } : base, geometry && edit ? { ...edit, placement: geometry.placement,
+    ...(edit.set ? { set: [...geometry.set, ...(base.sharedObjectCount ? edit.set.slice(base.sharedObjectCount) : [])].slice(0, 64) } : {}),
+  } : edit);
   const placement = previsPlacement(layout);
   const props = layout.set ?? [];
+  const sharedObjectCount = layout.sharedObjectCount ?? 0;
+  const selectedSharedObject = selection?.kind === "prop" && selection.index < sharedObjectCount;
   const selected = selection && (selection.kind === "subject" ? layout.subjects[selection.index] : props[selection.index]);
   const media = previsMedia(session, id);
   const previousRender = session?.previews[id];
-  const disabled = running || rendering;
+  const lockGeometry = useMutation({
+    mutationFn: () => sharedSceneGeometry(assetSource!, binding!, { ...layout, placement }),
+    onSuccess: ({ geometry }) => {
+      setError("");
+      client.setQueryData(geometryKey, geometry);
+      if (assetSource) void client.invalidateQueries({ queryKey: seriesAssetsKey(assetSource.seriesKey) });
+    },
+    onError: failure => setError(failure.message),
+  });
+  const disabled = running || rendering || lockGeometry.isPending;
   const canRender = !!(layout.subjects.length || props.length);
   const choices = [...new Map([...(base.referenceImage ? [{ url: base.referenceImage, label: "原始构图参考" }] : []), ...references]
     .map(reference => [reference.url, reference])).values()];
@@ -107,8 +130,10 @@ export function PrevisEditor({ basis, layouts, session, updateSession, shotOptio
     patchEdit({ placement, shot: { ...edit?.shot, [key]: value } });
   const changeSubject = (index: number, patch: Partial<PrevisSubject>) =>
     patchEdit({ placement, subjects: layout.subjects.map((item, i) => i === index ? { ...item, ...patch } : item) });
-  const changeProp = (index: number, patch: Partial<PrevisProp>) =>
+  const changeProp = (index: number, patch: Partial<PrevisProp>) => {
+    if (index < sharedObjectCount) return;
     patchEdit({ placement, set: props.map((item, i) => i === index ? { ...item, ...patch } : item) });
+  };
   const select = (entry?: PrevisSelection) => {
     setSelection(entry);
     if (entry) setPanel("objects");
@@ -206,8 +231,8 @@ export function PrevisEditor({ basis, layouts, session, updateSession, shotOptio
         {!canRender && <Button type="button" variant="ghost" onClick={() => setView("scene")}>返回三维视口</Button>}
       </div>)}
     </div>
-    <div className="previs-topbar studio-glass">
-      <label className="previs-shot-control">镜头<select value={id} disabled={disabled} onChange={event => selectShot(event.target.value)}>
+    <div className="previs-topbar">
+      <label className="previs-shot-control"><select aria-label="镜头" value={id} disabled={disabled} onChange={event => selectShot(event.target.value)}>
         {baseLayouts.map((row, index) => {
           const text = shotOptions?.find(shot => shot.shotId === row.shotId)?.description?.slice(0, 42);
           return <option key={row.shotId} value={row.shotId}>镜头 {String(index + 1).padStart(2, "0")}{text ? " · " + text : ""}</option>;
@@ -219,6 +244,7 @@ export function PrevisEditor({ basis, layouts, session, updateSession, shotOptio
         <Button variant="ghost" aria-pressed={view === "image"} onClick={() => setView("image")}><Image size={14} />白模首帧</Button>
       </div>
       <div className="previs-header-actions">
+        <BlenderLive layout={layout} disabled={disabled} onEdit={patchEdit} />
         {controls}
         <Button variant="ghost" aria-label="场景物件" title="场景物件" aria-pressed={panel === "objects" && view === "scene"}
           onClick={() => togglePanel("objects")}><SlidersHorizontal size={16} /></Button>
@@ -263,7 +289,8 @@ export function PrevisEditor({ basis, layouts, session, updateSession, shotOptio
           {layout.subjects.map((actor, i) => <option key={i} value={"subject:" + i}>{actor.who}</option>)}
           {props.map((prop, i) => <option key={i} value={"prop:" + i}>{prop.label}</option>)}
         </select></label>
-        {selected && selection && <div className="previs-fields previs-field-wide" key={id + selection.kind + selection.index}>
+        {selectedSharedObject && <p className="previs-field-wide">系列场景 v{layout.sceneBinding?.version} · 固定结构</p>}
+        {selected && selection && !selectedSharedObject && <div className="previs-fields previs-field-wide" key={id + selection.kind + selection.index}>
           <label className="previs-field-wide">名称<input type="text" maxLength={80} key={"who" in selected ? selected.who : selected.label}
             defaultValue={"who" in selected ? selected.who : selected.label} onBlur={event => {
               const name = event.target.value.trim();
@@ -287,6 +314,8 @@ export function PrevisEditor({ basis, layouts, session, updateSession, shotOptio
         </div>}
       </fieldset>}
       {panel === "environment" && <div className="previs-inspector-actions">
+        {assetSource && binding && !sharedObjectCount && <Button type="button" disabled={disabled || !props.length || shared.isFetching}
+          onClick={() => lockGeometry.mutate()}>锁定为系列白模 v{binding.version}</Button>}
         <Button disabled={disabled} onClick={() => addProps([
           propAt("室内地面", 0, .75, 8, 6, .12, -.12), propAt("背墙", 0, 3.75, 8, .16, 3.2), propAt("侧墙", -4, .75, .16, 6, 3.2),
         ])}>添加室内空间</Button>

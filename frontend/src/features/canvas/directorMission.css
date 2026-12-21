@@ -1,0 +1,49 @@
+.mission-history {
+  display: grid;
+  gap: 14px;
+  padding: 16px 22px 24px;
+  max-height: min(68vh, 660px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+  line-height: 1.55;
+}
+.mission-history > * { min-width: 0; }
+.mission-history section, .mission-score {
+  border-top: 1px solid #80808032;
+  padding-top: 12px;
+}
+.mission-history p, .mission-plan p { margin: 0; }
+.mission-history select, .mission-history textarea {
+  width: 100%;
+  max-width: 100%;
+  color: inherit;
+  background: #8881;
+  border: 1px solid #80808040;
+  padding: 9px 12px;
+  border-radius: 10px;
+  font: inherit;
+}
+.mission-history select { text-overflow: ellipsis; }
+.mission-history option { color: CanvasText; background: Canvas; }
+.mission-history textarea { margin: 10px 0; resize: vertical; }
+.mission-actions, .mission-outcome { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 8px; }
+.mission-outcome > div { flex: 1; min-width: 110px; }
+.mission-history small, .mission-plan small { margin-inline-start: 8px; opacity: .72; }
+.mission-actions select { width: auto; }
+.mission-history button, .mission-plan button {
+  background: transparent; color: inherit; font: inherit; text-align: left;
+  cursor: pointer; border: none; padding: 0;
+}
+.mission-actions button, .mission-outcome > button, .mission-history > button {
+  border-radius: 20px; padding: 7px 12px; background: #8882;
+  justify-self: start;
+}
+.mission-history button:hover, .mission-plan button:hover { text-decoration: underline; }
+.mission-history button[aria-pressed="true"] { background: #222428; color: white; }
+.mission-history button:disabled { opacity: .55; cursor: default; }
+.mission-history summary, .mission-plan summary { cursor: pointer; }
+.mission-plan ol { list-style: none; padding: 0; margin: 10px 0; }
+.mission-plan li { display: flex; gap: 12px; margin-top: 8px; }
+.mission-plan li > span { opacity: .65; font-variant-numeric: tabular-nums; }
+.mission-plan p { font-size: 12px; opacity: .75; }

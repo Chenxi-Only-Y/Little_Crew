@@ -741,12 +741,14 @@ def cmd_serve(args: Any) -> int:
 
     web = str(getattr(args, "web", "") or "")
     try:
-        httpd = serve(host=args.host, port=args.port, web_root=web or None)
+        httpd = serve(host=args.host, port=args.port, web_root=web or None,
+                      tls_cert=getattr(args, "tls_cert", None), tls_key=getattr(args, "tls_key", None))
     except ValueError as exc:
         print(f"启动服务参数无效：{exc}", file=sys.stderr)
         return ExitCode.USAGE
     display_host = f"[{args.host}]" if ":" in str(args.host) and not str(args.host).startswith("[") else args.host
-    address = f"http://{display_host}:{httpd.server_port}"
+    scheme = "https" if httpd.tls_enabled else "http"
+    address = f"{scheme}://{display_host}:{httpd.server_port}"
     print(f"  启动 API：{address}")
     print("  端点：POST /v1/episode · GET /v1/runs/{id} · "
           "GET /v1/runs/{id}/artifacts · GET /v1/capabilities")

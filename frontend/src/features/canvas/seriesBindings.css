@@ -1,0 +1,14 @@
+.series-bindings { padding-block: 8px; font-size: 13px; }
+.series-bindings summary { cursor: pointer; color: var(--lc-color-text); overflow-wrap: anywhere; }
+.series-bindings fieldset, .clip-fields { display: grid; gap: 10px; min-width: 0; padding: 12px 0; border: none; }
+.binding-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.binding-row span { overflow-wrap: anywhere; }
+.binding-row input { min-width: 0; flex: 1; }
+.binding-row button, .series-bindings select, .binding-row input, .clip-fields input {
+  color: inherit; background: #ffffff0c; border-radius: 8px; padding: 8px 10px; font-size: 13px; min-width: 0;
+}
+.binding-row button { cursor: pointer; flex-shrink: 0; }
+.binding-row button:disabled { opacity: .4; cursor: default; }
+.series-bindings select { width: 100%; }
+.series-bindings small { color: var(--lc-color-muted); }
+.series-bindings option { background: #202028; }
